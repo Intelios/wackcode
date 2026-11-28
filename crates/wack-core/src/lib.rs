@@ -107,5 +107,5 @@ pub mod llm {
 
 /// Pictures: recognising them, viewing copies and a chat's saved originals.
 pub mod images {
-    pub use wack_agent::images::{Images, reference, store::SHORT, view::{MAX_EDGE, decode, dimensions, encode, media_type}};
+    pub use wack_agent::images::{Images, reference, store::{SHORT, content_id}, view::{MAX_EDGE, decode, dimensions, dimensions_of, encode, media_type}};
 }

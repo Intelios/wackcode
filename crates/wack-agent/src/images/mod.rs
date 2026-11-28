@@ -75,6 +75,43 @@ pub fn prepare(messages: &mut [Message], accepts_images: bool) {
             _ => {}
         }
     }
+    annotate_attachments(messages);
+}
+
+/// Gives each picture the user attached a line naming it: its `img:` reference and its name, so
+/// the model can show it in a reply without searching. Runs on the request's copy only; the
+/// session never grows these lines, so every request derives the same text from the same image.
+fn annotate_attachments(messages: &mut [Message]) {
+    for message in messages.iter_mut().filter(|message| message.role == Role::User) {
+        let mut notes: Vec<String> = Vec::new();
+        for block in &message.content {
+            if let Block::Image { label, id: Some(id), .. } = block {
+                let what = label.as_deref().map(|label| format!(" ({label})")).unwrap_or_default();
+                notes.push(format!("[Attached picture: {}{what}]", reference(id)));
+            }
+        }
+        if notes.is_empty() {
+            continue;
+        }
+        // Skip a note the message already carries, so an older message the user sent twice in a
+        // row doesn't read twice.
+        let existing: std::collections::HashSet<&str> = message
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                Block::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let notes: Vec<String> = notes.into_iter().filter(|note| !existing.contains(note.as_str())).collect();
+        if notes.is_empty() {
+            continue;
+        }
+        // At the message's end, so the lines read as part of it rather than interrupting the
+        // user's words; the newline keeps them off the user's last line, since `Message::text`
+        // joins blocks without one.
+        message.content.push(Block::Text { text: format!("\n{}", notes.join("\n")) });
+    }
 }
 
 /// Keeps one turn's results within the budget, newest pictures last to go: past [`MAX_IMAGES`]
@@ -126,19 +163,25 @@ fn reopen(id: Option<&str>) -> String {
 /// that cannot be read is left out with a line saying why. Decoding is slow, so it runs off the
 /// async threads.
 pub async fn ingest(store: &Images, output: ToolOutput) -> ToolOutput {
+    ingest_as(store, output, None).await
+}
+
+/// [`ingest`] for a tool's result, so the pictures' index can say which tool they came from.
+pub async fn ingest_as(store: &Images, output: ToolOutput, tool: Option<&str>) -> ToolOutput {
     if output.images.is_empty() {
         return output;
     }
     let text = output.text.clone();
     let store = store.clone();
-    tokio::task::spawn_blocking(move || ingest_now(&store, output)).await.unwrap_or_else(|_| {
+    let tool = tool.map(str::to_string);
+    tokio::task::spawn_blocking(move || ingest_now(&store, output, tool.as_deref())).await.unwrap_or_else(|_| {
         let mut text = text;
         append(&mut text, "[The pictures could not be prepared.]");
         text.into()
     })
 }
 
-fn ingest_now(store: &Images, output: ToolOutput) -> ToolOutput {
+fn ingest_now(store: &Images, output: ToolOutput, tool: Option<&str>) -> ToolOutput {
     let ToolOutput { mut text, images } = output;
     let several = images.len() > 1;
     let mut kept = Vec::with_capacity(images.len());
@@ -153,6 +196,10 @@ fn ingest_now(store: &Images, output: ToolOutput) -> ToolOutput {
             Ok((viewing, id)) => {
                 if let Some(note) = viewing.note() {
                     append(&mut text, &format!("{which}{note}"));
+                }
+                if let Some(id) = &id {
+                    append(&mut text, &format!("{which}[Picture reference: {}]", reference(id)));
+                    store.record(&store::Indexed { id: id.clone(), label: image.label.clone(), tool: tool.map(str::to_string) });
                 }
                 kept.push(Image { id, label: image.label, ..viewing.image });
             }
@@ -429,6 +476,7 @@ mod tests {
         assert_eq!(std::fs::read(store.find(id).unwrap()).unwrap(), big, "the original is saved as it was");
         assert_eq!(view::dimensions(&view::decode(&image.data).unwrap()), Some((1568, 784)));
         assert!(output.text.contains("Picture 1: [Picture resized: original 2000 × 1000"));
+        assert!(output.text.contains(&format!("[Picture reference: {}]", reference(image.id.as_deref().unwrap()))));
         assert!(output.text.contains("[Picture 2: left out. It is not a picture"));
     }
 
@@ -438,5 +486,33 @@ mod tests {
         cap_turn(&mut results);
         let Block::ToolResult { images, .. } = &results[0] else { panic!() };
         assert_eq!(images.len(), 1);
+    }
+
+    #[test]
+    fn attached_pictures_are_named_by_reference_in_the_request() {
+        let attached = Block::Image { media_type: "image/png".into(), data: "mine".into(), label: Some("design.png".into()), id: Some("3f2a9c01b4d7e5f6".into()) };
+        let mut messages = vec![turn(vec![Block::Text { text: "look".into() }, attached.clone()])];
+        prepare(&mut messages, true);
+        let last = messages[0].content.last().unwrap();
+        assert_eq!(last, &Block::Text { text: "\n[Attached picture: img:3f2a9c01b4d7 (design.png)]".into() });
+        // The image block itself is untouched, and the session copy is unchanged.
+        assert_eq!(messages[0].content[1], attached);
+    }
+
+    #[test]
+    fn several_attached_pictures_get_one_line_each() {
+        let one = Block::Image { media_type: "image/png".into(), data: "a".into(), label: None, id: Some("3f2a9c01b4d7e5f6".into()) };
+        let two = Block::Image { media_type: "image/png".into(), data: "b".into(), label: Some("second.png".into()), id: Some("0123456789abcdef".into()) };
+        let mut messages = vec![turn(vec![one, two])];
+        prepare(&mut messages, true);
+        let texts: Vec<&str> = messages[0]
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                Block::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, ["\n[Attached picture: img:3f2a9c01b4d7]\n[Attached picture: img:0123456789ab (second.png)]"]);
     }
 }

@@ -867,7 +867,7 @@ impl Agent {
                 };
                 let (content, images, is_error) = match result {
                     Ok(output) => {
-                        let ToolOutput { text, images } = images::ingest(pictures, output).await;
+                        let ToolOutput { text, images } = images::ingest_as(pictures, output, Some(name)).await;
                         (text, images, false)
                     }
                     Err(content) => (content, Vec::new(), true),
@@ -2480,9 +2480,9 @@ mod tests {
         let steps = vec![call(&[("s1", "shot", json!({}))]), say("I see it.")];
         let mut rig = rig(steps, vec![Arc::new(Shot)]);
         assert_eq!(rig.run("look", &Control::new()).await, Ok(Outcome::Done));
-        assert_eq!(sent_result(&rig.provider.requests()[1]), ("The page.".to_string(), 1));
+        assert_eq!(sent_result(&rig.provider.requests()[1]), ("The page.\n[Picture reference: img:4d44c07cf62f]".to_string(), 1));
         // The transcript gets the text; the picture travels only in the conversation.
-        assert_eq!(rig.results(), [("The page.".to_string(), false)]);
+        assert_eq!(rig.results(), [("The page.\n[Picture reference: img:4d44c07cf62f]".to_string(), false)]);
 
         let reopened = Session::open(rig.agent.session().path()).unwrap();
         assert_eq!(reopened.messages(), rig.agent.session().messages());
@@ -2502,7 +2502,7 @@ mod tests {
         assert_eq!(label.as_deref(), Some("duck.png"));
         let store = crate::images::Images::for_session(rig.agent.session().path());
         assert_eq!(std::fs::read(store.find(id.as_deref().unwrap()).unwrap()).unwrap(), png);
-        assert_eq!(sent.last().unwrap().text(), "What is this?");
+        assert_eq!(sent.last().unwrap().text(), "What is this?\n[Attached picture: img:abeb1f5e8afc (duck.png)]");
     }
 
     #[tokio::test]
@@ -2513,7 +2513,7 @@ mod tests {
         assert_eq!(rig.run("look", &Control::new()).await, Ok(Outcome::Done));
         let (text, images) = sent_result(&rig.provider.requests()[1]);
         assert_eq!(images, 0);
-        assert_eq!(text, "The page.\n[1 image left out: this model does not accept images.]");
+        assert!(text.starts_with("The page.\n[Picture reference: img:") && text.ends_with("\n[1 image left out: this model does not accept images.]"), "{text}");
         // Saved as it came, so a model that reads pictures sees it after a switch.
         assert!(matches!(&rig.agent.session().messages()[2].content[0], Block::ToolResult { images, .. } if images.len() == 1));
     }

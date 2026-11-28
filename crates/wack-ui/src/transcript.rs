@@ -43,6 +43,7 @@
 use std::{
     collections::HashMap,
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -82,10 +83,11 @@ pub enum Item {
     Earlier { key: SharedString, label: SharedString, open: bool },
     /// A `git commit` call, lifted out of the work log as its own milestone row.
     Commit(crate::commit::CommitRow),
-    /// A reply's prose. `live`: still streaming in, so its newest words are fresh ink.
-    Reply { blocks: Rc<Vec<markdown::Block>>, live: bool },
-    /// The pictures a reply named (`![…](img:…)`), under it, and the references nothing answered.
-    ReplyPictures { key: SharedString, pictures: Vec<crate::pictures::Picture>, missing: Vec<SharedString> },
+    /// A reply's prose. `live`: still streaming in, so its newest words are fresh ink. `images`
+    /// are what the reply's pictures resolved to (`crate::pictures::ReplyImage`), which its
+    /// `Pictures` blocks draw inline, where the model wrote them. `key` makes the figures' element
+    /// ids the reply's own: block keys repeat from one reply to the next.
+    Reply { key: SharedString, blocks: Rc<Vec<markdown::Block>>, images: Vec<crate::pictures::ReplyImage>, live: bool },
     /// Facts about a finished turn: time, tokens.
     Footer(SharedString),
     Notice { text: SharedString, failed: bool },
@@ -107,7 +109,7 @@ pub enum Item {
     /// The duck and the agent's name over a reply.
     ChatSpeaker { live: bool },
     /// Some of a reply's prose; `copy` holds the words of a settled reply's last bubble.
-    ChatBubble { blocks: Rc<Vec<markdown::Block>>, copy: Option<SharedString> },
+    ChatBubble { key: SharedString, blocks: Rc<Vec<markdown::Block>>, images: Vec<crate::pictures::ReplyImage>, copy: Option<SharedString> },
     /// "Thought it over", folded.
     ChatThought { key: SharedString, text: SharedString, open: bool },
     /// What the agent did, as chips.
@@ -596,14 +598,7 @@ pub fn item(item: &Item, previous: Option<&Item>, theme: &Theme, handlers: &Hand
         Item::Work(work) => work_log(work, theme, handlers),
         Item::Earlier { key, label, open } => fold_line(key, label, *open, theme, handlers),
         Item::Commit(commit) => crate::commit::view(commit, theme, handlers),
-        Item::Reply { blocks, live } => reply_inked(blocks, *live && !handlers.still, theme, handlers).into_any_element(),
-        Item::ReplyPictures { key, pictures, missing } => div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .when(!pictures.is_empty(), |column| column.child(crate::pictures::Strip { pictures: pictures.clone(), key: key.clone(), align_end: false }))
-            .children(missing.iter().map(|reference| crate::pictures::missing(reference, theme)))
-            .into_any_element(),
+        Item::Reply { key, blocks, images, live } => reply_inked(key, blocks, images, *live && !handlers.still, theme, handlers).into_any_element(),
         Item::Plan(card) => crate::plan_card::plan_card(card, theme, handlers).into_any_element(),
         Item::Changes(card) => crate::changes_card::view(card, theme, handlers).into_any_element(),
         Item::Suggestions(tray) => crate::suggestion::tray(tray, theme, handlers).into_any_element(),
@@ -1442,15 +1437,40 @@ pub fn diff_line(line: &DiffLine, theme: &Theme) -> AnyElement {
 }
 
 pub(crate) fn reply(blocks: &[markdown::Block], theme: &Theme, handlers: &Handlers) -> impl IntoElement {
-    reply_inked(blocks, false, theme, handlers)
+    reply_inked("reply", blocks, &[], false, theme, handlers)
+}
+
+/// A reply with the pictures it shows resolved (the Chat area's bubbles).
+pub(crate) fn reply_inked_pub(key: &str, blocks: &[markdown::Block], images: &[crate::pictures::ReplyImage], fresh: bool, theme: &Theme, handlers: &Handlers) -> impl IntoElement {
+    reply_inked(key, blocks, images, fresh, theme, handlers)
+}
+
+/// What `reference` resolves to in `images`, with where it sits among the reply's distinct
+/// pictures (the lightbox's set, so ← → step through all of them).
+fn resolved<'a>(images: &'a [crate::pictures::ReplyImage], reference: &str, set: &[crate::pictures::Picture]) -> Option<(&'a crate::pictures::ReplyImage, usize)> {
+    let image = images.iter().find(|image| image.reference == reference)?;
+    let index = image.picture.as_ref().and_then(|picture| set.iter().position(|in_set| in_set.key == picture.key)).unwrap_or(0);
+    Some((image, index))
+}
+
+/// The reply's distinct pictures in the order it first shows them: the lightbox's set.
+fn lightbox_set(images: &[crate::pictures::ReplyImage]) -> Vec<crate::pictures::Picture> {
+    let mut out: Vec<crate::pictures::Picture> = Vec::new();
+    for picture in images.iter().filter_map(|image| image.picture.clone()) {
+        if !out.iter().any(|in_set| in_set.key == picture.key) {
+            out.push(picture);
+        }
+    }
+    out
 }
 
 /// A reply; `fresh`, while it streams in, its newest words are fresh ink (`freshen`).
-fn reply_inked(blocks: &[markdown::Block], fresh: bool, theme: &Theme, handlers: &Handlers) -> impl IntoElement {
+fn reply_inked(key: &str, blocks: &[markdown::Block], images: &[crate::pictures::ReplyImage], fresh: bool, theme: &Theme, handlers: &Handlers) -> impl IntoElement {
+    let set = Arc::new(lightbox_set(images));
     let mut column = div().flex().flex_col().gap(px(12.));
     for (index, block) in blocks.iter().enumerate() {
         let last = index + 1 == blocks.len();
-        column = column.child(block_view(block, &format!("b{index}"), fresh && last, theme, handlers));
+        column = column.child(block_view(block, &format!("{key}-b{index}"), fresh && last, images, &set, theme, handlers));
     }
     column
 }
@@ -1496,14 +1516,44 @@ fn freshen(text: &str, runs: Vec<TextRun>, accent: Hsla) -> Vec<TextRun> {
     out
 }
 
-/// `fresh`: the block is the newest of a streaming reply, so its tail is fresh ink.
-fn block_view(block: &markdown::Block, key: &str, fresh: bool, theme: &Theme, handlers: &Handlers) -> AnyElement {
+/// `fresh`: the block is the newest of a streaming reply, so its tail is fresh ink. `images` and
+/// `set` are the reply's resolved pictures and their distinct lightbox set, for `Pictures` blocks.
+fn block_view(
+    block: &markdown::Block,
+    key: &str,
+    fresh: bool,
+    images: &[crate::pictures::ReplyImage],
+    set: &Arc<Vec<crate::pictures::Picture>>,
+    theme: &Theme,
+    handlers: &Handlers,
+) -> AnyElement {
     use markdown::Block;
     match block {
-        // A paragraph of nothing but pictures: they show under the reply.
-        Block::Paragraph(spans) if spans.iter().all(|span| span.picture.is_some() || span.text.trim().is_empty()) => div().into_any_element(),
         Block::Paragraph(spans) => {
             div().typography(Type::Body).text_color(theme.text_body).child(rich(spans, key, fresh, theme, handlers)).into_any_element()
+        }
+        // One picture stands as a figure, framed and captioned; several adjacent ones as a strip.
+        Block::Pictures(pictures) => {
+            if pictures.len() == 1 {
+                let reference = &pictures[0].reference;
+                match resolved(images, reference, set) {
+                    Some((image, index)) => crate::pictures::Figure { image: image.clone(), pictures: set.clone(), index, key: format!("{key}-figure").into() }.into_any_element(),
+                    None => crate::pictures::missing(reference, theme).into_any_element(),
+                }
+            } else {
+                let mut row = div().flex().flex_col().gap(px(6.));
+                let resolved_pictures: Vec<crate::pictures::Picture> = pictures
+                    .iter()
+                    .filter_map(|reference| resolved(images, &reference.reference, set).and_then(|(image, _)| image.picture.clone()))
+                    .collect();
+                if !resolved_pictures.is_empty() {
+                    row = row.child(crate::pictures::Strip { pictures: resolved_pictures, key: format!("{key}-pictures").into(), align_end: false });
+                }
+                for reference in pictures.iter().filter(|reference| resolved(images, &reference.reference, set).and_then(|(image, _)| image.picture.as_ref()).is_none()) {
+                    row = row.child(crate::pictures::missing(&reference.reference, theme));
+                }
+                row.into_any_element()
+            }
         }
         Block::Heading(level, spans) => div()
             .pt(px(6.))
@@ -1523,7 +1573,7 @@ fn block_view(block: &markdown::Block, key: &str, fresh: bool, theme: &Theme, ha
                 let mut body = div().flex_1().min_w_0().flex().flex_col().gap(px(6.));
                 for (inner, block) in item.blocks.iter().enumerate() {
                     let newest = fresh && index + 1 == items.len() && inner + 1 == item.blocks.len();
-                    body = body.child(block_view(block, &format!("{key}-{index}-{inner}"), newest, theme, handlers));
+                    body = body.child(block_view(block, &format!("{key}-{index}-{inner}"), newest, images, set, theme, handlers));
                 }
                 list = list.child(
                     div()
@@ -1545,7 +1595,7 @@ fn block_view(block: &markdown::Block, key: &str, fresh: bool, theme: &Theme, ha
         Block::Quote(blocks) => {
             let mut quote = div().pl(px(14.)).border_l_2().border_color(theme.border_strong).flex().flex_col().gap(px(8.));
             for (index, block) in blocks.iter().enumerate() {
-                quote = quote.child(block_view(block, &format!("{key}-q{index}"), fresh && index + 1 == blocks.len(), theme, handlers));
+                quote = quote.child(block_view(block, &format!("{key}-q{index}"), fresh && index + 1 == blocks.len(), images, set, theme, handlers));
             }
             quote.into_any_element()
         }

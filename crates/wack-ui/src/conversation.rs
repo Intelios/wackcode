@@ -708,7 +708,9 @@ impl Conversation {
         self.entries.push(Entry::Turn(Turn::new(Some(now), true)));
     }
 
-    /// Keeps the saved pictures among `pictures` for replies to name.
+    /// Keeps the saved pictures among `pictures` for replies to name. Live attachments know the
+    /// id they will save as (`Attachment::image`), so a reply can name a picture from the very
+    /// turn it arrived in.
     fn remember(&mut self, pictures: &[Picture]) {
         for picture in pictures {
             if picture.id.is_some() && !self.pictures.iter().any(|known| known.key == picture.key) {
@@ -750,6 +752,7 @@ impl Conversation {
             self.started.insert(started.id.clone());
             self.suggestion_view.queued.remove(&started.id);
         }
+        self.remember(&pictures);
         self.entries.push(Entry::Prompt { text, steered, command, suggestion, pictures, files, refs });
         let mut turn = Turn::new(at, live);
         turn.notices = std::mem::take(&mut self.held_notices);
@@ -1411,5 +1414,48 @@ mod tests {
         conversation.apply(&Event::Reply { usage: Some(Usage { input: 500, output: 50, cache_read: 9_000, cache_write: 500 }) }, 3);
         // 9,000 read of 20,000 sent.
         assert_eq!(conversation.cache_rate(), Some(0.45));
+    }
+
+    fn picture(data: &str, id: &str) -> crate::pictures::Picture {
+        crate::pictures::Picture::new(data, Some("shot"), Some(id))
+    }
+
+    #[test]
+    fn the_pictures_the_user_attached_live_are_remembered() {
+        let mut conversation = Conversation::default();
+        conversation.send_pictures("What do you see?", None, vec![picture("AAAA", "3f2a9c01b4d7e5f6")], 1);
+        assert_eq!(conversation.pictures.len(), 1);
+        assert_eq!(conversation.pictures[0].id.as_deref(), Some("3f2a9c01b4d7e5f6"));
+        // One without an id (a read of an unsaved file is not one) is not kept.
+        conversation.send_pictures("And this?", None, vec![crate::pictures::Picture::new("BBBB", None, None)], 2);
+        assert_eq!(conversation.pictures.len(), 1);
+    }
+
+    #[test]
+    fn the_newest_read_of_a_picture_answers_its_reference() {
+        // A file read again after it changed is remembered twice under different ids; the
+        // reference's prefix answers with the newest only (`ReplyImage::resolved` reads
+        // backwards).
+        let mut conversation = Conversation::default();
+        conversation.send("go", 1);
+        for (data, id) in [("AAAA", "aaaaaaaaaaaaaaaa"), ("BBBB", "bbbbbbbbbbbbbbbb")] {
+            conversation.apply(&Event::ToolResult {
+                id: format!("t-{id}"),
+                name: "read".into(),
+                content: "ok".into(),
+                is_error: false,
+                images: vec![{
+                    let mut image = wack_core::llm::Image::new("image/png", data).labelled("design/banner.png");
+                    image.id = Some(id.into());
+                    image
+                }],
+            }, 2);
+        }
+        assert_eq!(conversation.pictures.len(), 2);
+        let resolved = crate::pictures::ReplyImage::resolved(
+            &crate::markdown::PictureRef { reference: "banner.png".into(), alt: String::new(), caption: None },
+            &conversation.pictures,
+        );
+        assert_eq!(resolved.picture.unwrap().data.as_str(), "BBBB", "the newest read wins");
     }
 }

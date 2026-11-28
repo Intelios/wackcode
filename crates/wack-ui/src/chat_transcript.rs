@@ -561,7 +561,9 @@ fn turn_items(conversation: &Conversation, index: usize, turn: &Turn, scratchpad
                 flush_run(&mut run, items);
                 flush_thought(&mut thought, items);
                 if !text.trim().is_empty() {
-                    items.push(Item::ChatBubble { blocks: cache.piece(index, pieces, text), copy: None });
+                    let blocks = cache.piece(index, pieces, text);
+                    let images: Vec<_> = crate::pictures::referenced(&blocks).iter().map(|reference| crate::pictures::ReplyImage::resolved(reference, &conversation.pictures)).collect();
+                    items.push(Item::ChatBubble { key: format!("bubble-{index}-{pieces}").into(), blocks, images, copy: None });
                     pieces += 1;
                 }
             }
@@ -609,19 +611,8 @@ fn turn_items(conversation: &Conversation, index: usize, turn: &Turn, scratchpad
 
     if !turn.reply.trim().is_empty() {
         let blocks = cache.piece(index, pieces, &turn.reply);
-        let named = crate::pictures::referenced(&blocks);
-        items.push(Item::ChatBubble { blocks, copy: (!turn.live).then(|| turn.reply.trim().to_string().into()) });
-        if !named.is_empty() {
-            let (found, missing): (Vec<_>, Vec<_>) = named
-                .into_iter()
-                .map(|reference| conversation.pictures.iter().find(|picture| picture.answers_to(&reference)).cloned().ok_or(reference))
-                .partition(Result::is_ok);
-            items.push(Item::ReplyPictures {
-                key: format!("reply-pictures-{index}").into(),
-                pictures: found.into_iter().flatten().collect(),
-                missing: missing.into_iter().filter_map(Result::err).map(Into::into).collect(),
-            });
-        }
+        let images: Vec<_> = crate::pictures::referenced(&blocks).iter().map(|reference| crate::pictures::ReplyImage::resolved(reference, &conversation.pictures)).collect();
+        items.push(Item::ChatBubble { key: format!("bubble-{index}-{pieces}").into(), blocks, images, copy: (!turn.live).then(|| turn.reply.trim().to_string().into()) });
     }
     if let Some(retrying) = &turn.retrying {
         items.push(Item::Notice { text: retrying.clone().into(), failed: false });
@@ -677,7 +668,7 @@ pub fn item(item: &Item, theme: &Theme, handlers: &Handlers, still: bool) -> Opt
             .child(div().typography(Type::Small).text_color(theme.text_faint).child(divider_label(*at, crate::chat::now_millis())))
             .into_any_element(),
         Item::ChatSpeaker { live } => speaker(*live, still, theme).into_any_element(),
-        Item::ChatBubble { blocks, copy } => div()
+        Item::ChatBubble { key, blocks, images, copy } => div()
             .pl(px(INDENT))
             .flex()
             .flex_col()
@@ -693,7 +684,7 @@ pub fn item(item: &Item, theme: &Theme, handlers: &Handlers, still: bool) -> Opt
                     .rounded_bl(px(RADIUS))
                     .rounded_br(px(RADIUS))
                     .bg(theme.hover)
-                    .child(crate::transcript::reply(blocks, theme, handlers)),
+                    .child(crate::transcript::reply_inked_pub(key, blocks, images, false, theme, handlers)),
             )
             .when_some(copy.clone(), |column, copy| column.child(copy_button(copy)))
             .into_any_element(),

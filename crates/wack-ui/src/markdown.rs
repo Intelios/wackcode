@@ -2,10 +2,11 @@
 //!
 //! CommonMark plus tables, strikethrough and task lists (pulldown-cmark). Raw HTML is shown as
 //! text, never interpreted. An image whose address is a picture reference (`![the page](img:3f2a…)`)
-//! or a local path becomes a span with `picture` set and no text: the transcript shows that
-//! picture of the conversation under the reply (`crate::pictures`). An image on the web reads as
-//! a link: nothing a reply names is fetched. A reply is parsed again while it streams; an unfinished construct
-//! (an open code fence) simply parses as what it is so far.
+//! or a local path leaves its paragraph and stands as a `Pictures` block where the model wrote it,
+//! with its alt text and caption: the transcript draws that picture of the conversation inline
+//! (`crate::pictures`). An image on the web reads as a link: nothing a reply names is fetched.
+//! A reply is parsed again while it streams; an unfinished construct (an open code fence) simply
+//! parses as what it is so far.
 
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
@@ -19,6 +20,18 @@ pub enum Block {
     Quote(Vec<Block>),
     Rule,
     Table { header: Vec<Vec<Span>>, rows: Vec<Vec<Vec<Span>>> },
+    /// Pictures of the conversation the reply shows where they were written, one or several
+    /// adjacent ones. Only ever inside a reply's flow, never in a heading or a table cell.
+    Pictures(Vec<PictureRef>),
+}
+
+/// A picture a reply shows: its `img:` reference or the path it was read from, what the model
+/// wrote it as (the alt text), and its caption (the title after the reference).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PictureRef {
+    pub reference: String,
+    pub alt: String,
+    pub caption: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -36,8 +49,9 @@ pub struct Span {
     pub strike: bool,
     pub code: bool,
     pub link: Option<String>,
-    /// A picture of the conversation the reply shows, by its `img:` reference.
-    pub picture: Option<String>,
+    /// A picture of the conversation the reply shows. Never survives in a `Paragraph`:
+    /// `paras` lifts it into a `Pictures` block; a heading or table cell keeps only its alt text.
+    pub picture: Option<PictureRef>,
 }
 
 /// One open container while parsing.
@@ -59,8 +73,8 @@ struct Style {
     italic: u32,
     strike: u32,
     links: Vec<String>,
-    /// Inside `![…](img:…)`: its reference, and its words (the alt text) are not drawn.
-    picture: Option<String>,
+    /// Inside `![…](img:…)`: what is being gathered; its words go to the alt text, not the prose.
+    picture: Option<PictureRef>,
 }
 
 pub fn parse(text: &str) -> Vec<Block> {
@@ -77,7 +91,7 @@ pub fn parse(text: &str) -> Vec<Block> {
                     && let Some(Open::Item(item, spans)) = stack.last_mut()
                     && !spans.is_empty()
                 {
-                    item.blocks.push(Block::Paragraph(std::mem::take(spans)));
+                    item.blocks.extend(paras(std::mem::take(spans)));
                 }
                 match tag {
                     Tag::Paragraph => stack.push(Open::Paragraph(Vec::new())),
@@ -106,7 +120,10 @@ pub fn parse(text: &str) -> Vec<Block> {
                     Tag::Strikethrough => style.strike += 1,
                     // A picture of the conversation, by reference or by the path it was read from;
                     // anything on the web stays a link (the app fetches nothing a reply names).
-                    Tag::Image { dest_url, .. } if !dest_url.contains("://") && !dest_url.starts_with("data:") => style.picture = Some(dest_url.to_string()),
+                    Tag::Image { dest_url, title, .. } if !dest_url.contains("://") && !dest_url.starts_with("data:") => {
+                        let caption = if title.is_empty() { None } else { Some(title.to_string()) };
+                        style.picture = Some(PictureRef { reference: dest_url.to_string(), alt: String::new(), caption });
+                    }
                     Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. } => style.links.push(dest_url.to_string()),
                     _ => {}
                 }
@@ -141,14 +158,12 @@ pub fn parse(text: &str) -> Vec<Block> {
                     if let Some(Open::Cell(spans)) = stack.pop()
                         && let Some(Open::Row(cells)) = stack.last_mut()
                     {
-                        cells.push(spans);
+                        cells.push(inline_alts(spans));
                     }
                 }
                 TagEnd::Item => {
                     if let Some(Open::Item(mut item, spans)) = stack.pop() {
-                        if !spans.is_empty() {
-                            item.blocks.push(Block::Paragraph(spans));
-                        }
+                        item.blocks.extend(paras(spans));
                         if let Some(Open::List(_, items)) = stack.last_mut() {
                             items.push(item);
                         }
@@ -160,20 +175,32 @@ pub fn parse(text: &str) -> Vec<Block> {
                 | TagEnd::CodeBlock
                 | TagEnd::List(_)
                 | TagEnd::Table => {
-                    let block = match stack.pop() {
-                        Some(Open::Paragraph(spans)) => Block::Paragraph(spans),
-                        Some(Open::Heading(level, spans)) => Block::Heading(level, spans),
-                        Some(Open::Quote(blocks)) => Block::Quote(blocks),
-                        Some(Open::Code(language, text)) => Block::Code { language, text: text.trim_end_matches('\n').to_string() },
-                        Some(Open::List(start, items)) => Block::List { start, items },
-                        Some(Open::Table(header, rows, _)) => Block::Table { header, rows },
-                        _ => continue,
-                    };
-                    place(&mut stack, &mut done, block);
+                    match stack.pop() {
+                        Some(Open::Paragraph(spans)) => {
+                            for block in paras(spans) {
+                                place(&mut stack, &mut done, block);
+                            }
+                        }
+                        other => {
+                            let block = match other {
+                                Some(Open::Heading(level, spans)) => Block::Heading(level, inline_alts(spans)),
+                                Some(Open::Quote(blocks)) => Block::Quote(blocks),
+                                Some(Open::Code(language, text)) => Block::Code { language, text: text.trim_end_matches('\n').to_string() },
+                                Some(Open::List(start, items)) => Block::List { start, items },
+                                Some(Open::Table(header, rows, _)) => Block::Table { header, rows },
+                                _ => continue,
+                            };
+                            place(&mut stack, &mut done, block);
+                        }
+                    }
                 }
                 _ => {}
             },
-            Event::Text(_) if style.picture.is_some() => {}
+            Event::Text(text) if style.picture.is_some() => {
+                if let Some(picture) = &mut style.picture {
+                    picture.alt.push_str(&text);
+                }
+            }
             Event::Text(text) => {
                 if let Some(Open::Code(_, code)) = stack.last_mut() {
                     code.push_str(&text);
@@ -183,6 +210,11 @@ pub fn parse(text: &str) -> Vec<Block> {
             }
             Event::Code(text) => push_span(&mut stack, &mut done, span(&text, &style, true)),
             Event::Html(text) | Event::InlineHtml(text) => push_span(&mut stack, &mut done, span(&text, &style, false)),
+            Event::SoftBreak if style.picture.is_some() => {
+                if let Some(picture) = &mut style.picture {
+                    picture.alt.push(' ');
+                }
+            }
             Event::SoftBreak => push_span(&mut stack, &mut done, span(" ", &style, false)),
             Event::HardBreak => push_span(&mut stack, &mut done, span("\n", &style, false)),
             Event::Rule => place(&mut stack, &mut done, Block::Rule),
@@ -196,22 +228,30 @@ pub fn parse(text: &str) -> Vec<Block> {
     }
     // Close whatever an unfinished stream left open.
     while let Some(open) = stack.pop() {
-        let block = match open {
-            Open::Paragraph(spans) => Block::Paragraph(spans),
-            Open::Heading(level, spans) => Block::Heading(level, spans),
-            Open::Quote(blocks) => Block::Quote(blocks),
-            Open::Code(language, text) => Block::Code { language, text },
-            Open::List(start, items) => Block::List { start, items },
-            Open::Item(mut item, spans) => {
-                if !spans.is_empty() {
-                    item.blocks.push(Block::Paragraph(spans));
+        match open {
+            Open::Paragraph(spans) => {
+                for block in paras(spans) {
+                    place(&mut stack, &mut done, block);
                 }
-                Block::List { start: None, items: vec![item] }
+                continue;
             }
-            Open::Table(header, rows, _) => Block::Table { header, rows },
-            Open::Row(_) | Open::Cell(_) => continue,
-        };
-        place(&mut stack, &mut done, block);
+            open => {
+                let block = match open {
+                    Open::Paragraph(_) => unreachable!(),
+                    Open::Heading(level, spans) => Block::Heading(level, inline_alts(spans)),
+                    Open::Quote(blocks) => Block::Quote(blocks),
+                    Open::Code(language, text) => Block::Code { language, text },
+                    Open::List(start, items) => Block::List { start, items },
+                    Open::Item(mut item, spans) => {
+                        item.blocks.extend(paras(spans));
+                        Block::List { start: None, items: vec![item] }
+                    }
+                    Open::Table(header, rows, _) => Block::Table { header, rows },
+                    Open::Row(_) | Open::Cell(_) => continue,
+                };
+                place(&mut stack, &mut done, block);
+            }
+        }
     }
     done
 }
@@ -225,6 +265,61 @@ fn heading_level(level: HeadingLevel) -> u8 {
         HeadingLevel::H5 => 5,
         HeadingLevel::H6 => 6,
     }
+}
+
+/// A paragraph's spans as blocks: prose stays paragraphs, and each picture leaves the prose for
+/// a `Pictures` block where it was written, adjacent ones joining. Prose ends are trimmed against
+/// a picture — the whitespace between one and the words around it only ever separated them.
+fn paras(spans: Vec<Span>) -> Vec<Block> {
+    if !spans.iter().any(|span| span.picture.is_some()) {
+        return if spans.is_empty() { Vec::new() } else { vec![Block::Paragraph(spans)] };
+    }
+    let mut out: Vec<Block> = Vec::new();
+    let mut prose: Vec<Span> = Vec::new();
+    let flush = |prose: &mut Vec<Span>, out: &mut Vec<Block>| {
+        if prose.is_empty() {
+            return;
+        }
+        if let Some(first) = prose.first_mut() {
+            first.text = first.text.trim_start().to_string();
+        }
+        if let Some(last) = prose.last_mut() {
+            last.text = last.text.trim_end().to_string();
+        }
+        prose.retain(|span| !span.text.is_empty());
+        if !prose.is_empty() {
+            out.push(Block::Paragraph(std::mem::take(prose)));
+        } else {
+            prose.clear();
+        }
+    };
+    for span in spans {
+        match span.picture {
+            Some(picture) => {
+                flush(&mut prose, &mut out);
+                if let Some(Block::Pictures(pictures)) = out.last_mut() {
+                    pictures.push(picture);
+                } else {
+                    out.push(Block::Pictures(vec![picture]));
+                }
+            }
+            None => prose.push(span),
+        }
+    }
+    flush(&mut prose, &mut out);
+    out
+}
+
+/// Spans for a place pictures can't stand in (a heading, a table cell): a picture keeps only
+/// its alt text, as if the model had written the words.
+fn inline_alts(spans: Vec<Span>) -> Vec<Span> {
+    spans
+        .into_iter()
+        .map(|span| match span.picture {
+            Some(picture) => Span { text: picture.alt, ..Span::default() },
+            None => span,
+        })
+        .collect()
 }
 
 fn span(text: &str, style: &Style, code: bool) -> Span {
@@ -245,7 +340,8 @@ fn place(stack: &mut [Open], done: &mut Vec<Block>, block: Block) {
         Some(Open::Quote(blocks)) => blocks.push(block),
         Some(Open::Item(item, spans)) => {
             if !spans.is_empty() {
-                item.blocks.push(Block::Paragraph(std::mem::take(spans)));
+                let pending = paras(std::mem::take(spans));
+                item.blocks.extend(pending);
             }
             item.blocks.push(block);
         }
@@ -264,7 +360,9 @@ fn push_span(stack: &mut Vec<Open>, done: &mut Vec<Block>, span: Span) {
             let Some(Open::Paragraph(spans)) = stack.last_mut() else { unreachable!() };
             spans.push(span);
             if let Some(Open::Paragraph(spans)) = stack.pop() {
-                place(stack, done, Block::Paragraph(spans));
+                for block in paras(spans) {
+                    place(stack, done, block);
+                }
             }
             return;
         }
@@ -334,5 +432,57 @@ mod tests {
     fn html_is_text() {
         let blocks = parse("<script>alert(1)</script>");
         assert!(matches!(&blocks[0], Block::Paragraph(spans) if spans[0].text.contains("<script>")));
+    }
+
+    fn picture(reference: &str, alt: &str, caption: Option<&str>) -> PictureRef {
+        PictureRef { reference: reference.into(), alt: alt.into(), caption: caption.map(str::to_string) }
+    }
+
+    #[test]
+    fn a_picture_stands_where_it_was_written_with_its_caption() {
+        let blocks = parse("The login page now:\n\n![the login page](img:3f2a9c01b4d7 \"Centred form, full-width button\")\n\nThe button spans the card.");
+        assert_eq!(blocks.len(), 3);
+        let Block::Paragraph(before) = &blocks[0] else { panic!("{blocks:?}") };
+        assert_eq!(before[0].text, "The login page now:");
+        assert_eq!(blocks[1], Block::Pictures(vec![picture("img:3f2a9c01b4d7", "the login page", Some("Centred form, full-width button"))]));
+        let Block::Paragraph(after) = &blocks[2] else { panic!("{blocks:?}") };
+        assert_eq!(after[0].text, "The button spans the card.");
+    }
+
+    #[test]
+    fn a_picture_inside_prose_splits_the_paragraph_and_adjacent_ones_join() {
+        let blocks = parse("Before ![a](img:aaaaaaaaaaaa) after ![b](img:bbbbbbbbbbbb) ![c](img:cccccccccccc) end.");
+        assert_eq!(blocks.len(), 5);
+        let Block::Paragraph(first) = &blocks[0] else { panic!("{blocks:?}") };
+        assert_eq!(first.iter().map(|span| span.text.as_str()).collect::<String>(), "Before");
+        assert_eq!(blocks[1], Block::Pictures(vec![picture("img:aaaaaaaaaaaa", "a", None)]));
+        let Block::Paragraph(middle) = &blocks[2] else { panic!("{blocks:?}") };
+        assert_eq!(middle.iter().map(|span| span.text.as_str()).collect::<String>(), "after");
+        assert_eq!(blocks[3], Block::Pictures(vec![picture("img:bbbbbbbbbbbb", "b", None), picture("img:cccccccccccc", "c", None)]));
+        let Block::Paragraph(last) = &blocks[4] else { panic!("{blocks:?}") };
+        assert_eq!(last.iter().map(|span| span.text.as_str()).collect::<String>(), "end.");
+    }
+
+    #[test]
+    fn pictures_split_inside_list_items_but_not_headings_or_web_images() {
+        let blocks = parse("- one ![x](img:aaaaaaaaaaaa)\n\n## A ![heading](img:bbbbbbbbbbbb) here\n\n![web](https://example.com/a.png)");
+        let Block::List { items, .. } = &blocks[0] else { panic!("{blocks:?}") };
+        assert_eq!(items[0].blocks.len(), 2);
+        assert!(matches!(&items[0].blocks[0], Block::Paragraph(spans) if spans[0].text.trim_end() == "one"));
+        assert_eq!(items[0].blocks[1], Block::Pictures(vec![picture("img:aaaaaaaaaaaa", "x", None)]));
+        let Block::Heading(_, spans) = &blocks[1] else { panic!("{blocks:?}") };
+        assert!(spans.iter().all(|span| span.picture.is_none()));
+        assert_eq!(spans.iter().map(|span| span.text.as_str()).collect::<String>(), "A heading here");
+        // A web image stays inline as a link: nothing a reply names is fetched.
+        let Block::Paragraph(spans) = &blocks[2] else { panic!("{blocks:?}") };
+        assert!(spans.iter().all(|span| span.picture.is_none()));
+    }
+
+    #[test]
+    fn a_streaming_picture_parses_before_its_reference_is_whole() {
+        let blocks = parse("Look:\n\n![the pa");
+        assert!(blocks.iter().all(|block| !matches!(block, Block::Pictures(_))));
+        let whole = parse("Look:\n\n![the page](img:3f2a9c01b4d7)");
+        assert_eq!(whole.len(), 2);
     }
 }

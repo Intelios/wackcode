@@ -56,12 +56,10 @@ impl Tool for Read {
         }
         let bytes = tokio::fs::read(&path).await.map_err(|error| format!("Could not read {}: {error}.", input.path))?;
         if let Some(media) = view::media_type(&bytes) {
-            // The agent makes the viewing copy and saves the original (`images::ingest`).
+            // The agent makes the viewing copy and saves the original (`images::ingest`), and
+            // leaves the picture out of the request when this model cannot view it.
             let (width, height) = view::dimensions(&bytes).unwrap_or_default();
             let text = format!("{} is a picture, {width} × {height} pixels.", input.path);
-            if !context.seen.settings.is_none_or(|settings| settings.accepts_images) {
-                return Ok(format!("{text} This model can't view pictures.").into());
-            }
             return Ok(ToolOutput::with_images(text, vec![Image::new(media, view::encode(&bytes)).labelled(input.path.clone())]));
         }
         if looks_binary(&bytes) {

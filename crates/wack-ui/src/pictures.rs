@@ -1,11 +1,13 @@
 //! Pictures in the transcript: the user's attachments on their bubble, a tool's under its step,
-//! and the ones a reply names (`![what](img:3f2a9c01b4d7)`) under the reply; and the lightbox a
-//! click opens.
+//! and the ones a reply names (`![what](img:3f2a9c01b4d7 "A caption")`) standing inline as figures
+//! where the model wrote them; and the lightbox a click opens.
 //!
 //! A [`Picture`] is plain data (the base64 the model was sent, which every message keeps), so the
 //! transcript's items stay cheap to build. Decoding happens once per picture, off the main
-//! thread, into a shared cache ([`Decoded`]): a strip draws a quiet placeholder until its
-//! thumbnail is ready, then the window redraws. The cache keeps the most recent pictures only.
+//! thread, into a shared cache ([`Decoded`]): a strip or figure draws a quiet placeholder until
+//! its decode is ready, then the window redraws. The cache keeps the most recent pictures only.
+//! The lightbox decodes the saved original at full size when the chat's store has one, never the
+//! smaller copy the model was sent.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -34,19 +36,49 @@ const KEPT: usize = 96;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Picture {
-    /// A hash of the data: the cache's key, and the element ids'.
+    /// A hash of the data (or of the id for one only on disk): the cache's key, and the element
+    /// ids'.
     pub key: u64,
     /// The saved original's id, which a reply names it by.
     pub id: Option<String>,
     pub label: Option<SharedString>,
+    /// The base64 viewing copy the model was sent. Empty for one only ever seen on disk (a
+    /// sub-agent's, which the transcript still shows).
     pub data: Arc<String>,
+    /// Where the saved original sits, when the chat's store could name it: the lightbox decodes
+    /// it at full size.
+    pub original: Option<std::path::PathBuf>,
+    /// The original's pixels, read from its header without decoding it, so a figure keeps its
+    /// aspect ratio while its decode is still running.
+    pub dimensions: Option<(u32, u32)>,
 }
 
 impl Picture {
     pub fn new(data: &str, label: Option<&str>, id: Option<&str>) -> Self {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         data.hash(&mut hasher);
-        Self { key: hasher.finish(), id: id.map(str::to_string), label: label.map(|label| label.to_string().into()), data: Arc::new(data.to_string()) }
+        Self {
+            key: hasher.finish(),
+            id: id.map(str::to_string),
+            label: label.map(|label| label.to_string().into()),
+            data: Arc::new(data.to_string()),
+            original: None,
+            dimensions: None,
+        }
+    }
+
+    /// One known only as a file in the chat's store: nothing of it is in memory yet.
+    pub fn of_file(id: &str, path: &std::path::Path, dimensions: Option<(u32, u32)>, label: Option<&str>) -> Self {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        id.hash(&mut hasher);
+        Self {
+            key: hasher.finish(),
+            id: Some(id.to_string()),
+            label: label.map(|label| label.to_string().into()),
+            data: Arc::new(String::new()),
+            original: Some(path.to_path_buf()),
+            dimensions,
+        }
     }
 
     pub fn of_image(image: &Image) -> Self {
@@ -113,9 +145,18 @@ fn decoded(picture: &Picture, full: bool, cx: &mut App) -> Option<Arc<RenderImag
             if was_full { cache.full.remove(&key) } else { cache.thumbs.remove(&key) };
         }
     }
-    let (key, data) = (picture.key, picture.data.clone());
+    // At full size the saved original decodes instead of the smaller copy the model was sent;
+    // for a picture only ever seen on disk (a sub-agent's) it is all there is. A thumbnail comes
+    // from the copy when there is one, which is already small.
+    let from_disk = full && picture.original.is_some() || picture.data.is_empty();
+    let (key, data, original) = (picture.key, picture.data.clone(), picture.original.clone());
     let decoding = cx.background_spawn(async move {
-        let bytes = wack_core::images::decode(&data).ok()?;
+        let bytes = if from_disk {
+            let path = original.as_ref()?;
+            std::fs::read(path).ok().or_else(|| wack_core::images::decode(&data).ok())?
+        } else {
+            wack_core::images::decode(&data).ok()?
+        };
         let picture = image::load_from_memory(&bytes).ok()?;
         Some(Arc::new(crate::attachments::render_image(&picture, if full { u32::MAX } else { THUMB_EDGE })))
     });
@@ -818,32 +859,121 @@ pub fn missing(reference: &str, theme: &Theme) -> impl IntoElement {
     div().typography(Type::Small).text_color(theme.text_faint).child(format!("Picture {reference} isn't in this chat."))
 }
 
-/// The picture references (`img:…`) a reply's Markdown shows as pictures, in order, each once.
-pub fn referenced(blocks: &[crate::markdown::Block]) -> Vec<String> {
-    fn walk(blocks: &[crate::markdown::Block], out: &mut Vec<String>) {
+/// A picture a reply shows where it wrote it, resolved against the conversation. `picture` is
+/// `None` when nothing answers the reference, which draws as the quiet line.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReplyImage {
+    pub reference: String,
+    pub alt: String,
+    pub caption: Option<String>,
+    pub picture: Option<Picture>,
+}
+
+impl ReplyImage {
+    /// What a reference resolves to, or `None` for the quiet line.
+    pub fn resolved(reference: &crate::markdown::PictureRef, pictures: &[Picture]) -> Self {
+        // The newest matching picture wins: a file read again after it changed shows as it is.
+        let picture = pictures.iter().rev().find(|picture| picture.answers_to(&reference.reference)).cloned();
+        Self { reference: reference.reference.clone(), alt: reference.alt.clone(), caption: reference.caption.clone(), picture }
+    }
+}
+
+/// The room a figure's picture keeps: tall enough to read a screenshot, narrow enough to sit in
+/// the text.
+const MAX_FIGURE_HEIGHT: f32 = 260.;
+const MIN_FIGURE_WIDTH: f32 = 120.;
+const MAX_FIGURE_WIDTH: f32 = 520.;
+
+/// One picture standing in a reply where the model wrote it: framed like the transcript's own,
+/// sized by its aspect ratio, its caption under it, opening the lightbox on a click. `pictures`
+/// is the reply's whole set, so the lightbox steps through all of them; `index` where this one
+/// sits in it. While its decode is still running the frame already holds the right shape, from
+/// the original's header or the thumbnail once it is ready.
+#[derive(IntoElement)]
+pub struct Figure {
+    pub image: ReplyImage,
+    pub pictures: Arc<Vec<Picture>>,
+    pub index: usize,
+    pub key: SharedString,
+}
+
+impl RenderOnce for Figure {
+    fn render(self, _: &mut gpui::Window, cx: &mut App) -> impl IntoElement {
+        let theme = Theme::get(cx).clone();
+        figure(&self.image, self.pictures, self.index, &self.key, &theme, cx)
+    }
+}
+
+fn figure(image: &ReplyImage, pictures: Arc<Vec<Picture>>, index: usize, key: &str, theme: &Theme, cx: &mut App) -> gpui::AnyElement {
+    let Some(picture) = image.picture.clone() else {
+        return missing(&image.reference, theme).into_any_element();
+    };
+    let decoded = full(&picture, cx).or_else(|| thumb(&picture, cx));
+    let aspect = decoded
+        .as_ref()
+        .map(|decoded| {
+            let size = decoded.size(0);
+            size.width.0 as f32 / (size.height.0.max(1)) as f32
+        })
+        .or_else(|| picture.dimensions.map(|(width, height)| width as f32 / (height.max(1)) as f32))
+        .unwrap_or(1.6);
+    // Width first, then height fits the cap either way: a tall picture narrows instead of
+    // growing past the room a figure keeps.
+    let mut width = (MAX_FIGURE_HEIGHT * aspect).clamp(MIN_FIGURE_WIDTH, MAX_FIGURE_WIDTH);
+    let mut height = width / aspect;
+    if height > MAX_FIGURE_HEIGHT {
+        height = MAX_FIGURE_HEIGHT;
+        width = height * aspect;
+    }
+    let label = picture.label.clone().unwrap_or_else(|| if image.alt.is_empty() { "Picture".into() } else { image.alt.clone().into() });
+    let accent = theme.accent_line;
+    let mut frame = div()
+        .id(SharedString::from(format!("{key}-figure")))
+        .flex_none()
+        .w(px(width))
+        .h(px(height))
+        .rounded(px(12.))
+        .overflow_hidden()
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.raised)
+        .cursor_pointer()
+        .hover(move |frame| frame.border_color(accent))
+        .tooltip(tip(label))
+        .on_click(move |_, window, cx| {
+            window.dispatch_action(Box::new(OpenPicture { pictures: pictures.clone(), index }), cx);
+        });
+    if let Some(decoded) = decoded {
+        frame = frame.child(img(decoded).size_full().rounded(px(12.)).object_fit(ObjectFit::Cover));
+    }
+    div()
+        .flex()
+        .flex_col()
+        .items_start()
+        .gap(px(6.))
+        .child(frame)
+        .when_some(image.caption.as_ref().filter(|caption| !caption.trim().is_empty()), |figure, caption| {
+            figure.child(div().w(px(width)).typography(Type::Small).text_color(theme.text_dim).child(caption.clone()))
+        })
+        .tag("figure")
+        .into_any_element()
+}
+
+/// The picture references (`img:…` or paths) a reply's Markdown shows as pictures, in order, each
+/// with what the model wrote of it.
+pub fn referenced(blocks: &[crate::markdown::Block]) -> Vec<crate::markdown::PictureRef> {
+    fn walk(blocks: &[crate::markdown::Block], out: &mut Vec<crate::markdown::PictureRef>) {
         use crate::markdown::Block;
         for block in blocks {
-            let spans: Vec<&crate::markdown::Span> = match block {
-                Block::Paragraph(spans) | Block::Heading(_, spans) => spans.iter().collect(),
-                Block::Table { header, rows } => header.iter().flatten().chain(rows.iter().flatten().flatten()).collect(),
+            match block {
+                Block::Pictures(pictures) => out.extend(pictures.iter().cloned()),
                 Block::List { items, .. } => {
                     for item in items {
                         walk(&item.blocks, out);
                     }
-                    Vec::new()
                 }
-                Block::Quote(inner) => {
-                    walk(inner, out);
-                    Vec::new()
-                }
-                _ => Vec::new(),
-            };
-            for span in spans {
-                if let Some(reference) = &span.picture
-                    && !out.contains(reference)
-                {
-                    out.push(reference.clone());
-                }
+                Block::Quote(inner) => walk(inner, out),
+                _ => {}
             }
         }
     }
@@ -927,8 +1057,9 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_names_its_pictures_once_in_order() {
+    fn a_reply_names_its_pictures_where_it_wrote_them() {
         let blocks = crate::markdown::parse("Before ![the page](img:aaaaaaaaaaaa) and\n\n- ![x](img:bbbbbbbbbbbb)\n\n![again](img:aaaaaaaaaaaa) ![web](https://example.com/a.png) ![file](banner.png)");
-        assert_eq!(referenced(&blocks), ["img:aaaaaaaaaaaa", "img:bbbbbbbbbbbb", "banner.png"]);
+        let references: Vec<_> = referenced(&blocks).into_iter().map(|reference| reference.reference).collect();
+        assert_eq!(references, ["img:aaaaaaaaaaaa", "img:bbbbbbbbbbbb", "img:aaaaaaaaaaaa", "banner.png"]);
     }
 }

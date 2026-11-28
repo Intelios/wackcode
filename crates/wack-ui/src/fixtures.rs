@@ -608,6 +608,28 @@ pub fn chat_area_turns(open: &[&str]) -> Vec<Item> {
     items
 }
 
+/// A Chat chat whose reply shows a picture inline: the chart it made, standing in the bubble
+/// where the words name it, captioned.
+pub fn chat_area_pictures() -> Vec<Item> {
+    let open: HashSet<String> = HashSet::new();
+    let mut conversation = Conversation::default();
+    conversation.send("Chart this week's steps from my notes.", START - 40_000);
+    call(&mut conversation, "w1", "write", json!({ "path": "steps.py", "content": "# chart" }), Some("ok"), START - 30_000);
+    call(&mut conversation, "b1", "bash", json!({ "command": "python3 steps.py" }), Some("wrote steps.png"), START - 25_000);
+    let shots = saved_pictures(1, "steps.png");
+    let reference = wack_core::images::reference(shots[0].id.as_deref().unwrap());
+    conversation.apply(&Event::ToolResult { id: "r1".into(), name: "read".into(), content: "steps.png is a picture, 1200 × 800 pixels.".into(), is_error: false, images: shots }, START - 20_000);
+    let reply = format!("Here's the week — Wednesday is when you started walking home:\n\n![Steps by day]({reference} \"Steps by day, Monday to Sunday\")\n\nWant it as a line instead?");
+    conversation.apply(&Event::Text(reply), START - 10_000);
+    conversation.finish(&Ok(wack_core::Outcome::Done), START - 8_000);
+    let mut items = Vec::new();
+    let mut cache = ReplyCache::default();
+    for index in 0..conversation.entries.len() {
+        crate::chat_transcript::entry_items(&conversation, index, Path::new(SCRATCHPAD), &open, &mut cache, &mut items);
+    }
+    items
+}
+
 /// A finished turn with its work log open on the edit's diff.
 pub fn finished_turn() -> Vec<Item> {
     let mut conversation = Conversation::default();
@@ -1696,7 +1718,12 @@ pub fn pictures_turn() -> Vec<Item> {
         },
         START + 6_000,
     );
-    conversation.apply(&Event::Text(format!("The page now matches the mockups: the form is centred and the button is full width.\n\n![The login page now]({reference})")), START + 9_000);
+    conversation.apply(
+        &Event::Text(format!(
+            "The page now matches the mockups: the form is centred and the button is full width.\n\n![The login page now]({reference} \"Centred form with a full-width button\")\n\nThe error state still needs work."
+        )),
+        START + 9_000,
+    );
     conversation.apply(&Event::Reply { usage: None }, START + 9_000);
     conversation.finish(&Ok(wack_core::Outcome::Done), START + 9_000);
     items(&conversation, &["turn-1"], START + 10_000)

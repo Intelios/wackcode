@@ -105,6 +105,14 @@ pub enum ChatEvent {
     Summarise(Vec<work::SummaryJob>),
 }
 
+/// A picture's saved original in the chat's store: where it is, and its pixels read from its
+/// header without decoding it.
+#[derive(Clone, Debug)]
+struct PictureOriginal {
+    path: std::path::PathBuf,
+    dimensions: Option<(u32, u32)>,
+}
+
 pub struct ChatSession {
     pub id: String,
     cwd: PathBuf,
@@ -191,6 +199,11 @@ pub struct ChatSession {
     /// What canvas cards show of each artboard (its name, its newest small picture), found once
     /// and kept until the canvases next signal, so rebuilding a live turn never reads the disk.
     canvas_faces: std::collections::HashMap<(String, String), crate::canvas_card::Face>,
+    /// Where the chat's store keeps a picture's original, looked up once per picture id or
+    /// reference: `Some` finds the file (with its size, read from its header), `None` when no
+    /// file answers, retried after a moment in case a live turn just wrote it. Kept between
+    /// rebuilds so a streaming reply never re-reads the disk.
+    picture_originals: std::collections::HashMap<String, (std::time::Instant, Option<PictureOriginal>)>,
     /// Comments drafted on the canvases and not sent yet, by canvas: the composer's chip. Found
     /// when the canvases signal.
     pub comment_drafts: Vec<(String, usize)>,
@@ -379,6 +392,7 @@ impl ChatSession {
             comment_drafts: canvases.drafts(),
             canvases,
             canvas_faces: Default::default(),
+            picture_originals: Default::default(),
             _canvases_watch: canvases_watch,
             _tasks_watch: tasks_watch,
             _agents_watch: agents_watch,
@@ -1400,6 +1414,24 @@ impl ChatSession {
         self.tell_list(start, old_end - start, self.items.len() - start);
     }
 
+    /// The saved original answering a picture id or `img:` reference in this chat's store,
+    /// looked up once and remembered (`picture_originals`); `None` when nothing answers yet,
+    /// retried after a moment in case a live turn is still writing it. Never called for a
+    /// reference that is not `img:`: a plain path is the picture's label, not a file to open —
+    /// nothing a reply names is read from the disk.
+    fn original(&mut self, id_or_reference: &str) -> Option<PictureOriginal> {
+        const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+        if let Some((at, found)) = self.picture_originals.get(id_or_reference)
+            && (found.is_some() || at.elapsed() < RETRY_AFTER)
+        {
+            return found.clone();
+        }
+        let store = wack_core::images::Images::for_session(&self.session_path);
+        let found = store.find(id_or_reference).ok().map(|path| PictureOriginal { dimensions: wack_core::images::dimensions_of(&path), path });
+        self.picture_originals.insert(id_or_reference.to_string(), (std::time::Instant::now(), found.clone()));
+        found
+    }
+
     /// Gives the canvas cards from item `from` on their artboards' names and pictures.
     fn fill_canvas_cards(&mut self, from: usize) {
         let mut items = std::mem::take(&mut self.items);
@@ -1410,14 +1442,41 @@ impl ChatSession {
 
     fn fill_faces(&mut self, items: &mut [Item]) {
         for item in items {
-            let Item::Canvas(card) = item else { continue };
-            for board in &mut card.boards {
-                let key = (card.canvas.clone(), board.id.clone());
-                if !self.canvas_faces.contains_key(&key) {
-                    let face = crate::canvas_card::face(&self.canvases, &card.canvas, &board.id);
-                    self.canvas_faces.insert(key.clone(), face);
+            match item {
+                Item::Canvas(card) => {
+                    for board in &mut card.boards {
+                        let key = (card.canvas.clone(), board.id.clone());
+                        if !self.canvas_faces.contains_key(&key) {
+                            let face = crate::canvas_card::face(&self.canvases, &card.canvas, &board.id);
+                            self.canvas_faces.insert(key.clone(), face);
+                        }
+                        board.wear(&self.canvas_faces[&key]);
+                    }
                 }
-                board.wear(&self.canvas_faces[&key]);
+                // A reply's pictures get the path to their original (so the lightbox decodes it
+                // at full size), and one nothing in the conversation answers to is sought in the
+                // chat's store itself: a sub-agent's screenshots are saved there too.
+                Item::Reply { images, .. } | Item::ChatBubble { images, .. } => {
+                    for image in images.iter_mut() {
+                        if let Some(picture) = &mut image.picture {
+                            if picture.original.is_none()
+                                && let Some(id) = picture.id.clone()
+                                && let Some(found) = self.original(&id)
+                            {
+                                picture.original = Some(found.path);
+                                if picture.dimensions.is_none() {
+                                    picture.dimensions = found.dimensions;
+                                }
+                            }
+                        } else if let Some(id) = image.reference.strip_prefix("img:").map(str::to_string)
+                            && let Some(found) = self.original(&image.reference)
+                        {
+                            let label = if image.alt.is_empty() { None } else { Some(image.alt.as_str()) };
+                            image.picture = Some(crate::pictures::Picture::of_file(&id, &found.path, found.dimensions, label));
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }

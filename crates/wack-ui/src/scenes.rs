@@ -145,6 +145,20 @@ pub fn all() -> Vec<Scene> {
             },
         },
         Scene {
+            name: "chat-area-pictures",
+            description: "A Chat chat whose reply shows the chart it made inline in the bubble, captioned, where the words name it.",
+            size: WINDOW,
+            build: |_, cx| {
+                let screen = Screen::Chat {
+                    title: "Steps this week".into(),
+                    project: crate::shell::ProjectInfo { name: "".into(), path: "".into(), branch: None },
+                    body: crate::shell::Body::Items(fixtures::chat_area_pictures()),
+                    composer: fixtures::composer_after_turn(Input::Drawn { text: None, placeholder: crate::app::CHAT_FOLLOW_UP_PLACEHOLDER.into() }),
+                };
+                cx.new(|_| Shell::showing_tabs(fixtures::chat_sidebar(true, false), screen, fixtures::chat_strip(Some("Steps this week")))).into()
+            },
+        },
+        Scene {
             name: "chat-area-empty",
             description: "The Chat area with no chats yet: the sidebar says what a chat here is.",
             size: WINDOW,

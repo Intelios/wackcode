@@ -482,9 +482,12 @@ impl Attachment {
         Ok(Self { name: name.to_string().into(), media_type, size: (picture.width(), picture.height()), thumb: Arc::new(render_image(&picture, THUMB_EDGE)), bytes: Arc::new(bytes) })
     }
 
-    /// The picture as the agent takes it: the original, labelled with its name.
+    /// The picture as the agent takes it: the original, labelled with its name, already knowing
+    /// the id it will save as — so the transcript can name it before the agent has written it.
     pub fn image(&self) -> Image {
-        Image::new(self.media_type, images::encode(&self.bytes)).labelled(self.name.to_string())
+        let mut image = Image::new(self.media_type, images::encode(&self.bytes)).labelled(self.name.to_string());
+        image.id = Some(wack_core::images::content_id(&self.bytes));
+        image
     }
 }
 

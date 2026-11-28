@@ -186,19 +186,8 @@ pub fn entry_items(
                 };
                 if !reply.trim().is_empty() {
                     let blocks = cache.get(index, &reply);
-                    let named = crate::pictures::referenced(&blocks);
-                    items.push(Item::Reply { blocks, live: turn.live });
-                    if !named.is_empty() {
-                        let (found, missing): (Vec<_>, Vec<_>) = named
-                            .into_iter()
-                            .map(|reference| conversation.pictures.iter().find(|picture| picture.answers_to(&reference)).cloned().ok_or(reference))
-                            .partition(Result::is_ok);
-                        items.push(Item::ReplyPictures {
-                            key: format!("reply-pictures-{index}").into(),
-                            pictures: found.into_iter().flatten().collect(),
-                            missing: missing.into_iter().filter_map(Result::err).map(Into::into).collect(),
-                        });
-                    }
+                    let images: Vec<_> = crate::pictures::referenced(&blocks).iter().map(|reference| crate::pictures::ReplyImage::resolved(reference, &conversation.pictures)).collect();
+                    items.push(Item::Reply { key: format!("reply-{index}").into(), blocks, images, live: turn.live });
                 }
                 if let Some(proposal) = &turn.proposal {
                     let current = conversation.awaiting == Some(index);
@@ -331,7 +320,9 @@ fn turn_work_items(
                 )));
             }
             Chunk::Prose(step_index, text) => {
-                items.push(Item::Reply { blocks: cache.piece(index, step_index, text.trim()), live: false });
+                let blocks = cache.piece(index, step_index, text.trim());
+                let images: Vec<_> = crate::pictures::referenced(&blocks).iter().map(|reference| crate::pictures::ReplyImage::resolved(reference, &conversation.pictures)).collect();
+                items.push(Item::Reply { key: format!("reply-{index}-{step_index}").into(), blocks, images, live: false });
             }
             Chunk::Work(steps) => {
                 // First work group keeps `turn-{index}`; later ones use `turn-{index}.{n}` (no
@@ -2622,7 +2613,7 @@ mod tests {
         conversation.finish(&Ok(wack_core::Outcome::Done), 20_000);
         let items = items(&conversation, Path::new("/w"), &HashSet::new(), 30_000, &mut ReplyCache::default());
         assert!(matches!(&items[0], Item::Prompt { .. }));
-        assert!(matches!(&items[1], Item::Reply { blocks, live: false } if blocks.len() == 1));
+        assert!(matches!(&items[1], Item::Reply { blocks, live: false, .. } if blocks.len() == 1));
         assert_eq!(items.len(), 2, "the owner found the in/out footer noise: {items:?}");
     }
 

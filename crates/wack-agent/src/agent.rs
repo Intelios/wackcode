@@ -51,10 +51,12 @@ use crate::{
     usage::{self, CallOutcome, Purpose, Recorder},
 };
 
-/// Compaction starts when the conversation fills this share of the model's context window.
-pub const COMPACT_AT_PERCENT: u64 = 80;
-/// The conversation text sent to the summariser when the window's size is unknown.
-const DEFAULT_SUMMARY_BUDGET_CHARS: usize = 300_000;
+/// The conversation text sent to the summariser when the window's size is unknown (~20k tokens,
+/// safe on 32k local models).
+const DEFAULT_SUMMARY_BUDGET_CHARS: usize = 80_000;
+const MIN_SUMMARY_BUDGET_CHARS: usize = 4_000;
+const MAX_SUMMARY_BUDGET_CHARS: usize = 400_000;
+const NOTHING_TO_COMPACT: &str = "There is nothing to compact yet.";
 const STOPPED: &str = "Stopped by the user before this tool finished.";
 
 /// What kind of agent this is: the coding agent, or the Chat area's assistant. Sub-agent roles
@@ -520,14 +522,25 @@ impl Agent {
     /// Asks the model and runs its tools until it stops.
     async fn turns(&mut self, control: &Control, events: EventSink<'_>) -> Result<Outcome, String> {
         let mut compacted_for_overflow = false;
+        let mut threshold_compaction_failed = false;
         loop {
             if control.stopped() {
                 return Ok(Outcome::Stopped);
             }
-            if self.over_threshold() {
+            if self.over_threshold() && !threshold_compaction_failed {
                 // A failure here is not fatal: the request is still tried, and if it really is
-                // too long the overflow path below reports why.
-                let _ = self.compact(None, false, control, events).await;
+                // too long the overflow path below reports why. Surface the failure once so the
+                // user knows why context wasn't trimmed and avoid retrying on every subsequent step.
+                match self.compact_inner(None, false, control, events).await {
+                    Ok(_) => {}
+                    Err(_) if control.stopped() => return Ok(Outcome::Stopped),
+                    Err(reason) => {
+                        threshold_compaction_failed = true;
+                        events(Event::Notice(format!(
+                            "Auto-compaction failed ({reason}); continuing with the full conversation."
+                        )));
+                    }
+                }
                 if control.stopped() {
                     return Ok(Outcome::Stopped);
                 }
@@ -544,7 +557,7 @@ impl Agent {
             let request = self.request();
             {
                 let measured = if self.session.counted() { self.session.context_tokens() } else { 0 };
-                let parts = crate::context::breakdown(&request, measured);
+                let parts = crate::context::breakdown_with_notes(&request, self.session.notes(), measured);
                 let tokens = if measured > 0 { measured } else { parts.iter().map(|part| part.tokens).sum() };
                 events(Event::Context { parts, tokens });
             }
@@ -758,14 +771,17 @@ impl Agent {
             effort: None,
             session_id: None,
         };
+        images::prepare(&mut request.messages, self.settings.accepts_images);
         for feature in &self.features {
             feature.before_request(&mut request);
         }
-        crate::context::breakdown(&request, self.session.context_tokens())
+        crate::context::breakdown_with_notes(&request, self.session.notes(), self.session.context_tokens())
     }
 
     fn over_threshold(&self) -> bool {
-        self.settings.context_window.is_some_and(|window| self.session.context_tokens() > window * COMPACT_AT_PERCENT / 100)
+        self.settings
+            .context_window
+            .is_some_and(|window| self.session.context_tokens() >= compaction::compact_threshold(window))
     }
 
     /// Decides what happens to each call, runs the ones that run, and returns one result per
@@ -915,21 +931,55 @@ impl Agent {
         control: &Control,
         events: EventSink<'_>,
     ) -> Result<(), String> {
+        match self.compact_inner(focus, forced, control, events).await? {
+            true => Ok(()),
+            false => Err(NOTHING_TO_COMPACT.to_string()),
+        }
+    }
+
+    /// Returns `Ok(true)` when a compaction ran, `Ok(false)` when there was nothing to compact
+    /// yet (without emitting `Event::Compacting`), or `Err` when an attempted compaction failed.
+    async fn compact_inner(
+        &mut self,
+        focus: Option<&str>,
+        forced: bool,
+        control: &Control,
+        events: EventSink<'_>,
+    ) -> Result<bool, String> {
         let messages = self.session.messages();
         // The first message of a compacted session is the previous summary, which is updated
         // from its stored body rather than summarised again.
         let start = usize::from(self.session.summary().is_some());
+        if start >= messages.len() {
+            return Ok(false);
+        }
         // On a small model the usual tail would be most of the window, leaving nothing to gain.
         let keep_tokens = self.settings.context_window.map_or(compaction::KEEP_TOKENS, |window| compaction::KEEP_TOKENS.min(window / 4));
+        let has_conversation = |end: usize| (start..end).any(|index| !self.session.is_note(index));
         let mut cut = compaction::cut_index(messages, start, keep_tokens);
-        if cut <= start && forced {
-            cut = messages.len();
+        if forced {
+            let total = compaction::estimate_tokens(&messages[start..]);
+            let compacted = if cut > start { compaction::estimate_tokens(&messages[start..cut]) } else { 0 };
+            if cut <= start || !has_conversation(cut) || compacted * 4 < total {
+                let tighter = compaction::cut_index(messages, start, total / 3);
+                if tighter > start
+                    && has_conversation(tighter)
+                    && compaction::estimate_tokens(&messages[start..tighter]) * 4 >= total
+                {
+                    cut = tighter;
+                } else {
+                    cut = messages.len();
+                }
+            }
         }
-        if cut <= start {
-            return Err("There is nothing to compact yet.".to_string());
+        if cut <= start || !has_conversation(cut) {
+            return Ok(false);
         }
+        let split_turn = compaction::is_mid_turn_cut(messages, cut);
         events(Event::Compacting);
-        let budget = self.settings.context_window.map_or(DEFAULT_SUMMARY_BUDGET_CHARS, |window| window as usize * 2);
+        let budget = self.settings.context_window.map_or(DEFAULT_SUMMARY_BUDGET_CHARS, |window| {
+            (window as usize).saturating_mul(2).clamp(MIN_SUMMARY_BUDGET_CHARS, MAX_SUMMARY_BUDGET_CHARS)
+        });
         // The app's own notes are neither the conversation nor the user's words.
         let conversation: Vec<Message> =
             (start..cut).filter(|index| !self.session.is_note(*index)).map(|index| messages[index].clone()).collect();
@@ -940,6 +990,7 @@ impl Agent {
             focus,
             budget,
             self.settings.compaction_prompt.as_deref(),
+            split_turn,
         );
         // The summary's own cap never asks for more than the model can write.
         request.output_limit = self.settings.output_limit;
@@ -973,7 +1024,7 @@ impl Agent {
         let keep = messages.len() - cut;
         let (tokens_before, tokens_after) = self.session.compact(summary.clone(), keep, response.usage)?;
         events(Event::Compacted { usage: response.usage, summary, tokens_before, tokens_after });
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -1633,6 +1684,135 @@ mod tests {
             Event::Compacted { summary, tokens_before, tokens_after, .. }
                 if summary.body == "Summary body." && *tokens_before > *tokens_after && *tokens_after > 0
         )));
+    }
+
+    #[tokio::test]
+    async fn mid_turn_threshold_compaction_keeps_recent_tool_steps_verbatim() {
+        let tool_reply = |id: &str, text: &str, input: u64| {
+            Step::Reply(Response {
+                message: Message {
+                    role: Role::Assistant,
+                    content: vec![Block::ToolUse { id: id.into(), name: "echo".into(), input: json!({ "text": text }) }],
+                },
+                stop: StopReason::ToolUse,
+                usage: Some(Usage { input, output: 10, cache_read: 0, cache_write: 0 }),
+            })
+        };
+        // Window 2_000 → threshold 1_300, keep_tokens = 2_000 / 4 = 500 (~2_000 chars).
+        // Step 1 returns 2_400 chars (~600 tok); step 2 returns 400 chars (~100 tok) and reports
+        // input=1_400 so threshold compaction fires mid-turn before step 3.
+        let big = "a".repeat(2_400);
+        let small = "b".repeat(400);
+        let steps = vec![
+            tool_reply("t1", &big, 200),
+            tool_reply("t2", &small, 1_400),
+            say("## Goal\nKeep recent step."),
+            say("Finished after mid-turn compaction."),
+        ];
+        let mut rig = rig_with(ScriptedProvider::new(steps), vec![Arc::new(Echo("echo", Loading::Always))], Some(2_000));
+        assert_eq!(rig.run("Investigate the build", &Control::new()).await, Ok(Outcome::Done));
+
+        let requests = rig.provider.requests();
+        assert_eq!(requests.len(), 4);
+        // The summariser got mid-turn framing and saw step 1, not step 2.
+        let summary_prompt = requests[2].messages[0].text();
+        assert!(summary_prompt.contains("cuts in the middle of an active turn"));
+        assert!(summary_prompt.contains(&big[..100]));
+        assert!(!summary_prompt.contains(&small[..100]));
+        // The resumed request has [Summary, Assistant(t2), User(ToolResult t2)] — step 2 stayed verbatim!
+        let resumed = &requests[3].messages;
+        assert_eq!(resumed.len(), 3);
+        assert!(resumed[0].text().contains("Keep recent step."));
+        assert!(resumed[0].text().contains("<user-message>\nInvestigate the build\n</user-message>"));
+        assert_eq!(resumed[1].role, Role::Assistant);
+        assert!(resumed[2].content.iter().any(|b| matches!(b, Block::ToolResult { tool_use_id, content, .. } if tool_use_id == "t2" && content == &small)));
+        assert_calls_answered(rig.agent.session().messages());
+    }
+
+    #[tokio::test]
+    async fn threshold_compaction_failure_emits_notice_once_and_carries_on() {
+        let tool_reply = |id: &str, input: u64| {
+            Step::Reply(Response {
+                message: Message {
+                    role: Role::Assistant,
+                    content: vec![Block::ToolUse { id: id.into(), name: "echo".into(), input: json!({ "text": "x".repeat(1_200) }) }],
+                },
+                stop: StopReason::ToolUse,
+                usage: Some(Usage { input, output: 10, cache_read: 0, cache_write: 0 }),
+            })
+        };
+        // Window 1_000 → threshold 650, keep_tokens 250.
+        // Call 1 returns a big result and reports 900 input; before call 2, auto-compaction fails
+        // with an empty summary, emits one Notice, and does not re-attempt compaction before call 3.
+        let steps = vec![
+            tool_reply("t1", 900),
+            say("   "), // empty summary -> auto-compaction fails
+            tool_reply("t2", 950),
+            say("All done anyway."),
+        ];
+        let mut rig = rig_with(ScriptedProvider::new(steps), vec![Arc::new(Echo("echo", Loading::Always))], Some(1_000));
+        assert_eq!(rig.run("go", &Control::new()).await, Ok(Outcome::Done));
+        // Exactly 4 provider calls: call 1, failed compaction, call 2 (no second compaction), final reply.
+        assert_eq!(rig.provider.requests().len(), 4);
+        let notices: Vec<String> = rig
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                Event::Notice(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("Auto-compaction failed"), "{:?}", notices);
+    }
+
+    #[tokio::test]
+    async fn note_only_prefix_does_not_trigger_empty_compaction() {
+        // Window 1_000 → keep_tokens 250 (~1_000 chars). A 400-char note plus an 800-char user
+        // prompt has `cut_index == 1`, leaving only the note in `0..1`. Compaction must not send
+        // an empty conversation to the summariser.
+        struct LongNote;
+        impl Feature for LongNote {
+            fn notes(&self, session: &Session) -> Vec<Note> {
+                if session.latest_note("long").is_some() {
+                    return Vec::new();
+                }
+                vec![Note { tag: "long".into(), text: "n".repeat(600) }]
+            }
+        }
+        let mut rig = rig_with(ScriptedProvider::new(vec![say("ok")]), vec![], Some(1_000));
+        rig.agent = rig.agent.with_feature(Box::new(LongNote));
+        rig.agent.session.push_note(Note { tag: "long".into(), text: "n".repeat(600) }).unwrap();
+        rig.agent.session.push(Message::user("u".repeat(800)), None).unwrap();
+        let err = rig.agent.compact(None, false, &Control::new(), &|_| {}).await.unwrap_err();
+        assert_eq!(err, NOTHING_TO_COMPACT);
+        assert!(rig.provider.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn forced_overflow_on_multi_step_turn_preserves_recent_steps() {
+        let overflow = LlmError::new(ErrorKind::ContextOverflow, "prompt is too long");
+        let chunk = "z".repeat(4_000); // ~1,000 tokens per step (well under default 20k keep_tokens)
+        let steps = vec![
+            call(&[("t1", "echo", json!({ "text": chunk }))]),
+            call(&[("t2", "echo", json!({ "text": chunk }))]),
+            call(&[("t3", "echo", json!({ "text": chunk }))]),
+            call(&[("t4", "echo", json!({ "text": chunk }))]),
+            Step::Fail(overflow),
+            say("## Goal\nRecovered from overflow."),
+            say("Done."),
+        ];
+        let mut rig = rig(steps, vec![Arc::new(Echo("echo", Loading::Always))]);
+        assert_eq!(rig.run("Run four steps", &Control::new()).await, Ok(Outcome::Done));
+        let requests = rig.provider.requests();
+        // Requests: 0..=3 (four tool turns), 4 (overflow), 5 (summary), 6 (resumed).
+        let resumed = &requests[6].messages;
+        assert!(resumed.len() >= 3, "latest tool step should survive forced overflow: len={}", resumed.len());
+        assert!(resumed[0].text().contains("Recovered from overflow."));
+        assert_eq!(resumed[1].role, Role::Assistant);
+        assert_calls_answered(resumed);
     }
 
     #[tokio::test]

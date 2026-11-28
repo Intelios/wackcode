@@ -111,28 +111,49 @@ fn drawn(text: Option<&'static str>, placeholder: &'static str) -> Input {
 /// from a quarter full (shell::meter), so not at these levels.
 fn meter(percent: u64) -> Option<Meter> {
     let tokens = CONTEXT_WINDOW * percent / 100;
-    Some(Meter { tokens, window: Some(CONTEXT_WINDOW), high: percent >= 80, can_compact: percent >= 25, parts: context_parts(tokens), cache: Some(0.924), spent: 3_840_000 })
+    Some(Meter {
+        tokens,
+        window: Some(CONTEXT_WINDOW),
+        high: tokens >= wack_core::context::compact_threshold(CONTEXT_WINDOW),
+        can_compact: percent >= 25,
+        parts: context_parts(tokens),
+        cache: Some(0.924),
+        spent: 3_840_000,
+    })
 }
 
 pub const CONTEXT_WINDOW: u64 = 200_000;
 
-/// A coding chat's context, part by part, scaled to `tokens`.
+/// A coding chat's context, part by part, apportioned to `tokens`.
 pub fn context_parts(tokens: u64) -> Vec<wack_core::context::Part> {
-    use wack_core::context::{Kind, Part};
-    let parts: [(Kind, &[(&str, u64)]); 6] = [
+    use wack_core::context::{Kind, Part, apportion};
+    let parts: [(Kind, &[(&str, usize)]); 8] = [
         (Kind::Instructions, &[("How WackCode works", 2_100), ("Guide to this chat", 1_400)]),
         (Kind::Tools, &[("14 built-in tools", 6_300), ("6 MCP tools", 1_400)]),
         (Kind::Project, &[("wackcode/AGENTS.md", 3_400)]),
-        (Kind::Skills, &[("6 skills", 1_200)]),
+        (Kind::Skills, &[("pdf", 620), ("review", 340), ("release-notes", 240)]),
+        (Kind::Memory, &[("Run cargo test first", 260), ("Keep GPUI in wack-ui", 180)]),
+        (Kind::AppNotes, &[("Mode contract", 520), ("Background tasks", 180)]),
         (Kind::Messages, &[("You", 1_900), ("Replies", 3_100), ("Thinking", 600), ("Tool calls", 500)]),
         (Kind::ToolResults, &[("read", 13_800), ("bash", 5_600), ("grep", 1_500), ("Other", 600)]),
     ];
-    let total: u64 = parts.iter().flat_map(|(_, pieces)| pieces.iter().map(|(_, tokens)| tokens)).sum();
+    let group_weights: Vec<usize> = parts.iter().map(|(_, pieces)| pieces.iter().map(|(_, w)| *w).sum()).collect();
+    let group_tokens = apportion(&group_weights, tokens);
     parts
         .iter()
-        .map(|(kind, pieces)| {
-            let pieces: Vec<(String, u64)> = pieces.iter().map(|(name, part)| (name.to_string(), part * tokens / total)).collect();
-            Part { kind: *kind, tokens: pieces.iter().map(|(_, tokens)| tokens).sum(), pieces }
+        .zip(group_tokens)
+        .filter_map(|((kind, pieces), group_total)| {
+            if group_total == 0 {
+                return None;
+            }
+            let weights: Vec<usize> = pieces.iter().map(|(_, w)| *w).collect();
+            let piece_tokens = apportion(&weights, group_total);
+            let pieces: Vec<(String, u64)> = pieces
+                .iter()
+                .zip(piece_tokens)
+                .filter_map(|((name, _), t)| (t > 0).then_some(((*name).to_string(), t)))
+                .collect();
+            Some(Part { kind: *kind, tokens: group_total, pieces })
         })
         .collect()
 }
@@ -2300,6 +2321,10 @@ pub fn compaction_turn() -> Vec<Item> {
         omitted_user_messages: 1,
         read_files: vec!["crates/wack-llm/src/http.rs".into()],
         modified_files: vec!["crates/wack-llm/src/sse.rs".into(), "crates/wack-llm/src/retry.rs".into()],
+        skills: vec![wack_core::compaction::SkillRef {
+            name: "rust-http".into(),
+            path: "/Users/me/.agents/skills/rust-http/SKILL.md".into(),
+        }],
         sections: Vec::new(),
     };
     conversation.apply(&Event::Compacting, t2 + 4_000);

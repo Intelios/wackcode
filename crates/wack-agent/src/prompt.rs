@@ -91,7 +91,7 @@ The user set this chat to Ultra: you are running at your highest reasoning effor
 
 /// An instruction file larger than this is cut: it is sent with every request.
 const MAX_CONTEXT_FILE_CHARS: usize = 60_000;
-const CONTEXT_FILE_NAMES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
+const CONTEXT_FILE_NAMES: [&str; 3] = ["AGENTS.override.md", "AGENTS.md", "CLAUDE.md"];
 
 /// The noreply address of the WackCode Agent GitHub App's bot account. GitHub links a co-author
 /// by email, so commits carrying it show the bot. The app has no key and no permissions; nothing
@@ -443,6 +443,24 @@ mod tests {
         assert_eq!(parts[0].text, "Core");
         assert!(parts[1].text.contains("it is a Git repository"));
         assert!(parts[2].text.contains("App rules"));
+
+        // `AGENTS.override.md` wins over `AGENTS.md` and `CLAUDE.md` in its folder.
+        std::fs::write(folder.path().join("AGENTS.override.md"), "Override rules").unwrap();
+        let overridden: Vec<String> = context_files(&inner)
+            .into_iter()
+            .filter(|(path, _)| path.starts_with(folder.path()))
+            .map(|(_, text)| text)
+            .collect();
+        assert_eq!(overridden, ["Override rules", "App rules"]);
+
+        // An empty `AGENTS.override.md` suppresses `AGENTS.md` in that folder without falling back.
+        std::fs::write(folder.path().join("AGENTS.override.md"), "   \n").unwrap();
+        let suppressed: Vec<String> = context_files(&inner)
+            .into_iter()
+            .filter(|(path, _)| path.starts_with(folder.path()))
+            .map(|(_, text)| text)
+            .collect();
+        assert_eq!(suppressed, ["App rules"]);
     }
 
     #[test]

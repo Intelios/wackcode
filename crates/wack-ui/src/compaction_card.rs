@@ -74,6 +74,14 @@ pub fn format_summary(summary: &Summary) -> String {
             sections.push(trimmed.to_string());
         }
     }
+    if !summary.skills.is_empty() {
+        let lines: Vec<String> = summary
+            .skills
+            .iter()
+            .map(|skill| format!("- {}: {}", skill.name, inline_code(&skill.path)))
+            .collect();
+        sections.push(format!("## Skills in use\n{}", lines.join("\n")));
+    }
     if !summary.modified_files.is_empty() {
         sections.push(format!("## Files changed\n{}", file_bullets(&summary.modified_files)));
     }
@@ -374,11 +382,16 @@ mod tests {
             omitted_user_messages: 2,
             read_files: vec!["crates/wack-ui/src/work.rs".into()],
             modified_files: vec!["crates/wack-ui/src/transcript.rs".into()],
+            skills: vec![wack_core::compaction::SkillRef {
+                name: "pdf".into(),
+                path: "/Users/me/.agents/skills/pdf/SKILL.md".into(),
+            }],
             sections: vec!["## Todo list\n- #1 completed: Inspect code".into()],
         };
         let md = format_summary(&summary);
         assert!(md.starts_with("## Goal\nFix compaction disclosure."));
         assert!(md.contains("## Todo list\n- #1 completed: Inspect code"));
+        assert!(md.contains("## Skills in use\n- pdf: `/Users/me/.agents/skills/pdf/SKILL.md`"));
         assert!(md.contains("## Files changed\n- `crates/wack-ui/src/transcript.rs`"));
         assert!(md.contains("## Files read\n- `crates/wack-ui/src/work.rs`"));
         assert!(md.contains("## The user's messages\n\n> First request\n\n*2 earlier messages left out to save space*\n\n> Line one\n>\n> Line two"));

@@ -5,7 +5,10 @@
 //! sits in a user-role message, so its opening line says who wrote it and which parts are the
 //! user's words; without that, text a tool or file returned could later read as an instruction.
 
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use wack_llm::{Block, Message, Request, Role, SystemPart};
 
 /// One quoted message: enough for a long instruction, not for a pasted log.
@@ -13,8 +16,32 @@ const MAX_USER_MESSAGE_CHARS: usize = 3_000;
 /// All quoted messages together, roughly 5,000 tokens.
 const MAX_USER_MESSAGES_CHARS: usize = 20_000;
 const MAX_FILES: usize = 200;
+const MAX_SKILLS: usize = 50;
 /// How much recent conversation stays word for word after a compaction.
 pub const KEEP_TOKENS: u64 = 20_000;
+/// Floor and ceiling on the auto-compaction headroom kept clear of a model's context window.
+const RESERVE_MIN: u64 = 16_384;
+const RESERVE_MAX: u64 = 32_768;
+/// Never reserve more than this share of a small window (32k → 65% threshold / 11.5k reserve).
+const MAX_RESERVE_PERCENT: u64 = 35;
+
+/// Tokens kept clear of `window` before auto-compaction runs: 20% of the window, clamped to
+/// `[16_384, 32_768]`, and capped at 35% for small windows.
+pub fn compact_reserve(window: u64) -> u64 {
+    (window / 5).clamp(RESERVE_MIN, RESERVE_MAX).min(window.saturating_mul(MAX_RESERVE_PERCENT) / 100)
+}
+
+/// Context size at which auto-compaction fires for a model with a `window`-token context window.
+pub fn compact_threshold(window: u64) -> u64 {
+    window.saturating_sub(compact_reserve(window))
+}
+
+/// A skill used in compacted turns, carried forward so the model knows where to re-read it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillRef {
+    pub name: String,
+    pub path: String,
+}
 
 /// A compaction's result, stored in the session so the next compaction can build on it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -26,6 +53,9 @@ pub struct Summary {
     pub omitted_user_messages: usize,
     pub read_files: Vec<String>,
     pub modified_files: Vec<String>,
+    /// Skills invoked as `/name` or read via `SKILL.md` in compacted turns, deduplicated by path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<SkillRef>,
     /// Sections features add in code, each with its own heading: what must survive exactly but is
     /// not in the conversation's text, such as the todo list. Rebuilt at every compaction.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -42,9 +72,21 @@ impl Summary {
 
         let mut read_files = previous.map(|summary| summary.read_files.clone()).unwrap_or_default();
         let mut modified_files = previous.map(|summary| summary.modified_files.clone()).unwrap_or_default();
+        let mut skills = previous.map(|summary| summary.skills.clone()).unwrap_or_default();
         for message in messages {
+            if message.role == Role::User {
+                let text = message.text();
+                if let Some((skill, _)) = parse_skill_block(text.trim()) {
+                    push_skill(&mut skills, skill);
+                }
+            }
             for (_, name, input) in message.tool_uses() {
                 let Some(path) = input["path"].as_str() else { continue };
+                if name == "read"
+                    && let Some(skill) = skill_from_read_path(path)
+                {
+                    push_skill(&mut skills, skill);
+                }
                 let list = match name {
                     "read" => &mut read_files,
                     "write" | "edit" => &mut modified_files,
@@ -61,7 +103,9 @@ impl Summary {
             let extra = list.len().saturating_sub(MAX_FILES);
             list.drain(..extra);
         }
-        Self { body, user_messages, omitted_user_messages, read_files, modified_files, sections: Vec::new() }
+        let extra_skills = skills.len().saturating_sub(MAX_SKILLS);
+        skills.drain(..extra_skills);
+        Self { body, user_messages, omitted_user_messages, read_files, modified_files, skills, sections: Vec::new() }
     }
 
     /// The text that stands in for the compacted messages.
@@ -73,6 +117,14 @@ impl Summary {
             self.body.trim().to_string(),
         ];
         sections.extend(self.sections.iter().map(|section| section.trim().to_string()));
+        if !self.skills.is_empty() {
+            let mut lines = vec![
+                "## Skills in use".to_string(),
+                "Their instructions were compacted away. Read a skill's file again before relying on it.".to_string(),
+            ];
+            lines.extend(self.skills.iter().map(|skill| format!("- {}: {}", skill.name, skill.path)));
+            sections.push(lines.join("\n"));
+        }
         if !self.modified_files.is_empty() {
             sections.push(format!("## Files changed\n{}", bullets(&self.modified_files)));
         }
@@ -97,8 +149,219 @@ impl Summary {
     }
 }
 
+fn push_skill(skills: &mut Vec<SkillRef>, skill: SkillRef) {
+    if !skills.iter().any(|known| known.path == skill.path) {
+        skills.push(skill);
+    }
+}
+
 fn bullets(items: &[String]) -> String {
     items.iter().map(|item| format!("- {item}")).collect::<Vec<_>>().join("\n")
+}
+
+/// Extracts `name` and `location` from a leading `<skill name="…" location="…">\n…\n</skill>`
+/// block (matching `skills::expand`), returning the skill ref and any text after `</skill>`.
+fn parse_skill_block(text: &str) -> Option<(SkillRef, &str)> {
+    let rest = text.strip_prefix("<skill ")?;
+    let open_end = rest.find(">\n")?;
+    let attrs = &rest[..open_end];
+    let name = xml_attr(attrs, "name")?;
+    let path = xml_attr(attrs, "location")?;
+    if name.is_empty() || path.is_empty() {
+        return None;
+    }
+    let after_open = &rest[open_end + 2..];
+    let close_tag = "\n</skill>";
+    let mut offset = 0;
+    while let Some(pos) = after_open[offset..].find(close_tag) {
+        let end = offset + pos + close_tag.len();
+        let trailing = &after_open[end..];
+        if trailing.is_empty() {
+            return Some((SkillRef { name, path }, ""));
+        }
+        if let Some(after) = trailing.strip_prefix("\n\n") {
+            return Some((SkillRef { name, path }, after));
+        }
+        offset += pos + 1;
+    }
+    None
+}
+
+fn xml_attr(attrs: &str, key: &str) -> Option<String> {
+    let needle = format!("{key}=\"");
+    let start = attrs.find(&needle)? + needle.len();
+    let end = attrs[start..].find('"')?;
+    Some(unescape_attr(&attrs[start..start + end]))
+}
+
+fn unescape_attr(value: &str) -> String {
+    value
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+fn skill_from_read_path(path: &str) -> Option<SkillRef> {
+    let trimmed = path.trim();
+    if trimmed != "SKILL.md" && !trimmed.ends_with("/SKILL.md") {
+        return None;
+    }
+    let name = Path::new(trimmed)
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("skill")
+        .to_string();
+    Some(SkillRef { name, path: trimmed.to_string() })
+}
+
+/// Replaces generated XML tail sections at the end of a user message (`<attached-files>`,
+/// `<pasted-files>`, `<referenced-chats-v1>`, `<suggested-task-v1>`) with short markers so they
+/// do not burn the quoted-message budget. Lookalikes in the middle of user prose stay untouched.
+fn strip_tail_sections(text: &str) -> String {
+    let mut body = text.trim_end();
+    let mut markers: Vec<String> = Vec::new();
+    for _ in 0..8 {
+        if let Some((prefix, marker)) = peel_attached_files(body, "<attached-files>", "</attached-files>")
+            .or_else(|| peel_attached_files(body, "<pasted-files>", "</pasted-files>"))
+            .or_else(|| peel_referenced_chats(body))
+            .or_else(|| peel_suggested_task(body))
+        {
+            body = prefix.trim_end();
+            markers.push(marker);
+        } else {
+            break;
+        }
+    }
+    markers.reverse();
+    let mut parts = Vec::with_capacity(1 + markers.len());
+    if !body.is_empty() {
+        parts.push(body.to_string());
+    }
+    parts.extend(markers);
+    parts.join("\n\n")
+}
+
+/// Validates and peels an `<attached-files>` or `<pasted-files>` tail using exact `lines="N"`
+/// counts (the same invariant as `wack-ui::attachments`), so a pasted file containing
+/// `</attached-files>` can never swallow user prose.
+fn peel_attached_files<'a>(text: &'a str, open_tag: &str, close_tag: &str) -> Option<(&'a str, String)> {
+    if !text.ends_with(close_tag) {
+        return None;
+    }
+    let head = format!("\n\n{open_tag}\n");
+    let mut end = text.len();
+    while let Some(at) = text[..end].rfind(&head) {
+        if let Some(names) = parse_attached_file_names(&text[at + 2..], open_tag, close_tag) {
+            return Some((&text[..at], format_attached_marker(&names)));
+        }
+        end = at + head.len() - 1;
+    }
+    let leading = format!("{open_tag}\n");
+    if text.starts_with(&leading)
+        && let Some(names) = parse_attached_file_names(text, open_tag, close_tag)
+    {
+        return Some(("", format_attached_marker(&names)));
+    }
+    None
+}
+
+fn parse_attached_file_names(section: &str, open_tag: &str, close_tag: &str) -> Option<Vec<String>> {
+    let lines: Vec<&str> = section.split('\n').collect();
+    if lines.first().copied() != Some(open_tag) {
+        return None;
+    }
+    let mut names = Vec::new();
+    let mut index = 1;
+    while index < lines.len() && lines[index] != close_tag {
+        let line = lines[index];
+        let attrs = line.strip_prefix("<file ")?.strip_suffix('>')?;
+        let name = xml_attr(attrs, "name")?;
+        let count: usize = xml_attr(attrs, "lines")?.parse().ok()?;
+        index += 1;
+        if index + count >= lines.len() {
+            return None;
+        }
+        index += count;
+        if lines[index] != "</file>" {
+            return None;
+        }
+        index += 1;
+        names.push(name);
+    }
+    (index + 1 == lines.len() && lines[index] == close_tag && !names.is_empty()).then_some(names)
+}
+
+fn format_attached_marker(names: &[String]) -> String {
+    const SHOWN: usize = 5;
+    if names.is_empty() {
+        return "[attached files]".to_string();
+    }
+    let listed: Vec<&str> = names.iter().take(SHOWN).map(String::as_str).collect();
+    let extra = names.len().saturating_sub(SHOWN);
+    if extra > 0 {
+        format!("[attached files: {}, +{extra} more]", listed.join(", "))
+    } else {
+        format!("[attached files: {}]", listed.join(", "))
+    }
+}
+
+fn peel_json_tail<'a>(text: &'a str, open_tag: &str, close_tag: &str) -> Option<(&'a str, Value)> {
+    let close_suffix = format!("\n{close_tag}");
+    if !text.ends_with(&close_suffix) {
+        return None;
+    }
+    let before_close = &text[..text.len() - close_suffix.len()];
+    let head = format!("\n\n{open_tag}\n");
+    let (prefix, inner) = if let Some(at) = before_close.rfind(&head) {
+        (&text[..at], &before_close[at + head.len()..])
+    } else if let Some(inner) = before_close.strip_prefix(&format!("{open_tag}\n")) {
+        ("", inner)
+    } else {
+        return None;
+    };
+    let payload = inner
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| line.starts_with('{'))
+        .and_then(|line| serde_json::from_str::<Value>(line).ok())?;
+    (payload.get("version").and_then(Value::as_u64) == Some(1)).then_some((prefix, payload))
+}
+
+fn peel_referenced_chats(text: &str) -> Option<(&str, String)> {
+    let (prefix, payload) = peel_json_tail(text, "<referenced-chats-v1>", "</referenced-chats-v1>")?;
+    let chats = payload.get("chats").and_then(Value::as_array)?;
+    (!chats.is_empty()).then(|| (prefix, "[referenced chats]".to_string()))
+}
+
+fn peel_suggested_task(text: &str) -> Option<(&str, String)> {
+    let (prefix, payload) = peel_json_tail(text, "<suggested-task-v1>", "</suggested-task-v1>")?;
+    let title = payload.get("title").and_then(Value::as_str).map(str::trim).filter(|title| !title.is_empty());
+    let marker = match title {
+        Some(title) => format!("[started suggested task: {title}]"),
+        None => "[started a suggested task]".to_string(),
+    };
+    Some((prefix, marker))
+}
+
+/// Collapses a leading `<skill>` block and strips generated XML tails from a user message before
+/// quoting it in `## The user's messages`.
+fn sanitize_user_text(text: &str) -> String {
+    let trimmed = text.trim();
+    if let Some((skill, after)) = parse_skill_block(trimmed) {
+        let rest = strip_tail_sections(after);
+        if rest.is_empty() {
+            format!("[skill: {}]", skill.name)
+        } else {
+            format!("[skill: {}]\n\n{rest}", skill.name)
+        }
+    } else {
+        strip_tail_sections(trimmed)
+    }
 }
 
 /// The user's own words in a message, if it holds any. A message that carries tool results can
@@ -107,8 +370,7 @@ fn user_words(message: &Message) -> Option<String> {
     if message.role != Role::User {
         return None;
     }
-    let text = message.text();
-    let text = text.trim();
+    let text = sanitize_user_text(&message.text());
     // Pictures the user attached are named by reference, so the summary can still point at them
     // (`read_image` reopens them after the compaction drops the pictures themselves).
     let pictures: Vec<String> = message
@@ -119,7 +381,7 @@ fn user_words(message: &Message) -> Option<String> {
             _ => None,
         })
         .collect();
-    let mut words = shorten(text, MAX_USER_MESSAGE_CHARS);
+    let mut words = shorten(&text, MAX_USER_MESSAGE_CHARS);
     if !pictures.is_empty() {
         if !words.is_empty() {
             words.push('\n');
@@ -191,11 +453,16 @@ fn starts_turn(message: &Message) -> bool {
     message.role == Role::User && !message.content.iter().any(|block| matches!(block, Block::ToolResult { .. }))
 }
 
-/// Where to cut: messages from the returned index on stay word for word. The cut always falls on
-/// the start of a turn, so a tool call is never separated from its result; when even the last
-/// turn is too large to keep, everything is summarised and the index is the length.
+/// Where to cut: messages from the returned index on stay word for word.
+///
+/// Prefers a turn boundary (`Role::User` without tool results) so an earlier finished turn is
+/// never split when a recent turn fits. When the active turn itself exceeds `keep_tokens`, falls
+/// back to the earliest `Role::Assistant` boundary that fits, keeping recent tool call/result
+/// pairs verbatim without ever orphaning a tool result. Returns `messages.len()` only when even
+/// the latest step exceeds `keep_tokens`.
 pub fn cut_index(messages: &[Message], start: usize, keep_tokens: u64) -> usize {
-    let mut cut = messages.len();
+    let mut turn_cut = None;
+    let mut mid_turn_cut = None;
     let mut tail = 0;
     for index in (start..messages.len()).rev() {
         tail += estimate_tokens(&messages[index..=index]);
@@ -203,13 +470,22 @@ pub fn cut_index(messages: &[Message], start: usize, keep_tokens: u64) -> usize 
             break;
         }
         if starts_turn(&messages[index]) {
-            cut = index;
+            turn_cut = Some(index);
+        } else if messages[index].role == Role::Assistant {
+            mid_turn_cut = Some(index);
         }
     }
-    cut
+    turn_cut.or(mid_turn_cut).unwrap_or(messages.len())
+}
+
+/// True when `cut` splits an active turn rather than falling on a user turn start.
+pub fn is_mid_turn_cut(messages: &[Message], cut: usize) -> bool {
+    messages.get(cut).is_some_and(|message| message.role == Role::Assistant)
 }
 
 const SUMMARY_SYSTEM: &str = "You write the summary that replaces the older part of a coding conversation, so the same assistant can carry on the work without it. Do not call tools, write tool-call syntax, solve the task or continue the work. Reply with the summary and nothing else.";
+
+const SPLIT_TURN_NOTE: &str = "This compaction cuts in the middle of an active turn: the most recent assistant steps and tool results from this turn follow your summary verbatim. Summarise the earlier conversation and the compacted prefix of the current turn without treating the active turn as finished.";
 
 pub const SUMMARY_FORMAT: &str = "Summarise the conversation using exactly these headings, leaving a section out only when it would be empty:
 
@@ -240,10 +516,11 @@ pub fn request(
     focus: Option<&str>,
     budget_chars: usize,
 ) -> Request {
-    request_with(model, previous, messages, focus, budget_chars, None)
+    request_with(model, previous, messages, focus, budget_chars, None, false)
 }
 
-/// [`request`] with an optional custom summary format instruction (Settings › Prompts).
+/// [`request`] with an optional custom summary format instruction (Settings › Prompts) and
+/// mid-turn framing when `split_turn` is true.
 pub fn request_with(
     model: &str,
     previous: Option<&Summary>,
@@ -251,6 +528,7 @@ pub fn request_with(
     focus: Option<&str>,
     budget_chars: usize,
     format: Option<&str>,
+    split_turn: bool,
 ) -> Request {
     let mut text = format!("<conversation>\n{}\n</conversation>\n\n", transcript(messages, budget_chars));
     if let Some(previous) = previous {
@@ -260,6 +538,9 @@ pub fn request_with(
         ));
     }
     text.push_str(format.unwrap_or(SUMMARY_FORMAT));
+    if split_turn {
+        text.push_str(&format!("\n\n{SPLIT_TURN_NOTE}"));
+    }
     if let Some(focus) = focus.map(str::trim).filter(|focus| !focus.is_empty()) {
         text.push_str(&format!("\n\nThe user asked this summary to focus on: {focus}"));
     }
@@ -276,13 +557,21 @@ pub fn request_with(
 }
 
 /// The conversation as plain text for the summariser. Tool output is shortened first, since it is
-/// the bulk and the least needed; if the whole is still over budget the middle is dropped.
+/// the bulk and the least needed; expanded `<skill>` bodies collapse to a marker (their paths are
+/// carried under `## Skills in use`); if the whole is still over budget the middle is dropped.
 fn transcript(messages: &[Message], budget_chars: usize) -> String {
     let mut parts = Vec::new();
     for message in messages {
         for block in &message.content {
             match (block, message.role) {
-                (Block::Text { text }, Role::User) if !text.trim().is_empty() => parts.push(format!("[user]\n{text}")),
+                (Block::Text { text }, Role::User) if !text.trim().is_empty() => {
+                    let body = match parse_skill_block(text.trim()) {
+                        Some((skill, after)) if after.trim().is_empty() => format!("[skill: {} ({})]", skill.name, skill.path),
+                        Some((skill, after)) => format!("[skill: {} ({})]\n\n{}", skill.name, skill.path, after.trim()),
+                        None => text.clone(),
+                    };
+                    parts.push(format!("[user]\n{body}"));
+                }
                 (Block::Text { text }, Role::Assistant) if !text.trim().is_empty() => {
                     parts.push(format!("[assistant]\n{text}"));
                 }
@@ -329,7 +618,7 @@ mod tests {
     }
 
     #[test]
-    fn the_cut_falls_on_the_start_of_a_turn() {
+    fn the_cut_prefers_a_turn_boundary_and_falls_back_to_mid_turn_assistant() {
         let big = "x".repeat(40_000);
         let messages = vec![
             Message::user("first"),
@@ -340,11 +629,113 @@ mod tests {
             assistant(vec![call("read", "b.rs")]),
             results("small"),
         ];
+        // Clean turn boundary fits: Turn 1 is not split to keep its trailing reply.
         assert_eq!(cut_index(&messages, 0, 5_000), 4);
-        // Nothing fits: everything is summarised.
-        assert_eq!(cut_index(&messages[..4], 0, 5_000), 4);
+        assert!(!is_mid_turn_cut(&messages, 4));
+        // Active turn exceeds `keep_tokens`: falls back to the trailing assistant message.
+        assert_eq!(cut_index(&messages[..4], 0, 5_000), 3);
+        assert!(is_mid_turn_cut(&messages[..4], 3));
+        // Even the final tool result alone exceeds `keep_tokens`: summarize everything.
+        assert_eq!(cut_index(&messages[..3], 0, 5_000), 3);
         // Everything fits: there is nothing to summarise.
         assert_eq!(cut_index(&messages, 0, 1_000_000), 0);
+    }
+
+    #[test]
+    fn mid_turn_cut_keeps_recent_tool_pairs_without_orphaning_results() {
+        let chunk = "x".repeat(16_000); // ~4,000 tokens
+        let messages = vec![
+            Message::user("Investigate the flaky tests"),
+            assistant(vec![call("read", "a.rs")]),
+            results(&chunk),
+            assistant(vec![call("read", "b.rs")]),
+            results(&chunk),
+            assistant(vec![call("read", "c.rs")]),
+            results(&chunk),
+            assistant(vec![call("read", "d.rs")]),
+            results(&chunk),
+        ];
+        // 10k budget fits the last two assistant+result pairs (~8k), not the third (~12k).
+        let cut = cut_index(&messages, 0, 10_000);
+        assert_eq!(cut, 5);
+        assert!(is_mid_turn_cut(&messages, cut));
+        assert_eq!(messages[cut].role, Role::Assistant);
+
+        // After compacting [0..5], a second mid-turn compaction starts at index 1 (past Summary).
+        let mut after = vec![Message::user("summary")];
+        after.extend_from_slice(&messages[cut..]);
+        after.push(assistant(vec![call("read", "e.rs")]));
+        after.push(results(&chunk));
+        after.push(assistant(vec![call("read", "f.rs")]));
+        after.push(results(&chunk));
+        let cut2 = cut_index(&after, 1, 10_000);
+        assert_eq!(cut2, 5);
+        assert_eq!(after[cut2].role, Role::Assistant);
+    }
+
+    #[test]
+    fn adaptive_compaction_threshold_scales_across_window_sizes() {
+        assert_eq!(compact_threshold(1_000), 650);
+        assert_eq!(compact_threshold(32_768), 32_768 - (32_768 * 35 / 100));
+        assert_eq!(compact_threshold(65_536), 65_536 - 16_384);
+        assert_eq!(compact_threshold(128_000), 102_400);
+        assert_eq!(compact_threshold(200_000), 200_000 - 32_768);
+        assert_eq!(compact_threshold(1_000_000), 1_000_000 - 32_768);
+        assert_eq!(compact_threshold(0), 0);
+    }
+
+    #[test]
+    fn skills_in_use_are_tracked_deduplicated_and_rendered() {
+        let invoked = Message::user(
+            "<skill name=\"pdf\" location=\"/Users/me/.agents/skills/pdf/SKILL.md\">\nReferences are relative to /Users/me/.agents/skills/pdf.\n\nFill forms.\n</skill>\n\nFill out W-9.pdf",
+        );
+        let read_skill = assistant(vec![call("read", "/Users/me/.agents/skills/review/SKILL.md"), call("read", "src/lib.rs")]);
+        let first = Summary::build(None, &[invoked, read_skill], "Body".into());
+        assert_eq!(
+            first.skills,
+            [
+                SkillRef { name: "pdf".into(), path: "/Users/me/.agents/skills/pdf/SKILL.md".into() },
+                SkillRef { name: "review".into(), path: "/Users/me/.agents/skills/review/SKILL.md".into() },
+            ]
+        );
+        assert_eq!(first.user_messages, ["[skill: pdf]\n\nFill out W-9.pdf"]);
+        let rendered = first.render();
+        assert!(rendered.contains("## Skills in use"));
+        assert!(rendered.contains("- pdf: /Users/me/.agents/skills/pdf/SKILL.md"));
+        assert!(rendered.contains("- review: /Users/me/.agents/skills/review/SKILL.md"));
+
+        // Re-reading the same skill in a later compaction does not duplicate it.
+        let second = Summary::build(Some(&first), &[assistant(vec![call("read", "/Users/me/.agents/skills/pdf/SKILL.md")])], "Body 2".into());
+        assert_eq!(second.skills, first.skills);
+    }
+
+    #[test]
+    fn user_words_strips_generated_tails_and_collapses_skill_bodies() {
+        let attached = "Fix this build error.\n\n<attached-files>\n<file name=\"a.log\" lines=\"2\">\n</file>\n</attached-files>\n</file>\n<file name=\"b.rs\" lines=\"1\">\nfn main() {}\n</file>\n</attached-files>";
+        assert_eq!(user_words(&Message::user(attached)).unwrap(), "Fix this build error.\n\n[attached files: a.log, b.rs]");
+
+        let refs = "Compare with @\"Trip\"\n\n<referenced-chats-v1>\nChats the user referenced.\n{\"version\":1,\"chats\":[{\"id\":\"c1\",\"name\":\"Trip\"}]}\n</referenced-chats-v1>";
+        assert_eq!(user_words(&Message::user(refs)).unwrap(), "Compare with @\"Trip\"\n\n[referenced chats]");
+
+        let suggested = "Fix the button\n\n<suggested-task-v1>\nStarted from a suggested task.\n{\"version\":1,\"id\":\"t1\",\"kind\":\"bug\",\"title\":\"Dismiss button disabled\"}\n</suggested-task-v1>";
+        assert_eq!(user_words(&Message::user(suggested)).unwrap(), "Fix the button\n\n[started suggested task: Dismiss button disabled]");
+
+        let combo = "<skill name=\"pdf\" location=\"/s/pdf/SKILL.md\">\nHuge body.\n</skill>\n\nCheck form\n\n<attached-files>\n<file name=\"form.txt\" lines=\"1\">\ndata\n</file>\n</attached-files>\n\n<referenced-chats-v1>\n{\"version\":1,\"chats\":[{\"id\":\"c1\",\"name\":\"Tax\"}]}\n</referenced-chats-v1>";
+        assert_eq!(user_words(&Message::user(combo)).unwrap(), "[skill: pdf]\n\nCheck form\n\n[attached files: form.txt]\n\n[referenced chats]");
+
+        // Lookalike tags in the middle of prose stay untouched.
+        let prose = "Look at <attached-files>\n<file name=\"x\" lines=\"1\">\nhi\n</file>\n</attached-files> in the docs.";
+        assert_eq!(user_words(&Message::user(prose)).unwrap(), prose);
+    }
+
+    #[test]
+    fn split_turn_request_adds_mid_turn_note_and_collapses_skill_body_in_transcript() {
+        let huge_skill = format!("<skill name=\"pdf\" location=\"/s/pdf/SKILL.md\">\n{}\n</skill>\n\nFill it in", "rule ".repeat(2_000));
+        let req = request_with("m", None, &[Message::user(huge_skill)], None, 100_000, None, true);
+        let text = req.messages[0].text();
+        assert!(text.contains(SPLIT_TURN_NOTE));
+        assert!(text.contains("[skill: pdf (/s/pdf/SKILL.md)]\n\nFill it in"));
+        assert!(!text.contains("rule rule rule"));
     }
 
     #[test]

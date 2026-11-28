@@ -449,22 +449,34 @@ impl Session {
     }
 
     /// The text of the user's latest message: the newest user message that is neither the app's
-    /// note nor tool results.
+    /// note, the compaction summary, nor tool results. Falls back to the newest quoted message in
+    /// the summary when no user message has arrived since compaction.
     pub fn latest_request(&self) -> Option<&str> {
-        self.messages.iter().zip(&self.notes).rev().find_map(|(message, note)| {
-            if message.role != Role::User || note.is_some() || message.content.iter().any(|block| matches!(block, Block::ToolResult { .. })) {
-                return None;
-            }
-            message.content.iter().find_map(|block| match block {
-                Block::Text { text } if !text.trim().is_empty() => Some(text.as_str()),
-                _ => None,
+        let start = usize::from(self.summary.is_some()).min(self.messages.len());
+        self.messages[start..]
+            .iter()
+            .zip(&self.notes[start..])
+            .rev()
+            .find_map(|(message, note)| {
+                if message.role != Role::User || note.is_some() || message.content.iter().any(|block| matches!(block, Block::ToolResult { .. })) {
+                    return None;
+                }
+                message.content.iter().find_map(|block| match block {
+                    Block::Text { text } if !text.trim().is_empty() => Some(text.as_str()),
+                    _ => None,
+                })
             })
-        })
+            .or_else(|| self.summary.as_ref().and_then(|summary| summary.user_messages.last().map(String::as_str)))
     }
 
     /// Whether message `index` is the app's note rather than part of the conversation.
     pub fn is_note(&self, index: usize) -> bool {
         self.notes.get(index).is_some_and(Option::is_some)
+    }
+
+    /// One entry per message in [`Session::messages`]: the note's tag when the app wrote it.
+    pub fn notes(&self) -> &[Option<String>] {
+        &self.notes
     }
 
     /// A feature's saved state.
@@ -909,6 +921,36 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.lines().all(|line| serde_json::from_str::<Entry>(line).is_ok()));
         assert!(texts(&path).is_empty());
+    }
+
+    #[test]
+    fn latest_request_skips_compaction_summary_and_falls_back_to_quoted_user_message() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("chat.jsonl");
+        let mut session = Session::create(&path, folder.path()).unwrap();
+        session.push(Message::user("Original task"), None).unwrap();
+        session.push(tool_call(), None).unwrap();
+        session
+            .push(
+                Message {
+                    role: Role::User,
+                    content: vec![Block::ToolResult { tool_use_id: "t1".into(), content: "ok".into(), is_error: false, images: Vec::new() }],
+                },
+                None,
+            )
+            .unwrap();
+        let summary = Summary {
+            body: "## Goal\nFinish the task.".into(),
+            user_messages: vec!["Original task".into()],
+            ..Summary::default()
+        };
+        // Mid-turn compaction keeps [Assistant(tool_call), User(ToolResult)].
+        session.compact(summary, 2, None).unwrap();
+        assert_eq!(session.latest_request(), Some("Original task"));
+        assert_eq!(session.notes().len(), session.messages().len());
+
+        session.push(Message::user("Follow-up"), None).unwrap();
+        assert_eq!(session.latest_request(), Some("Follow-up"));
     }
 
     #[test]

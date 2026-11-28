@@ -846,7 +846,11 @@ impl Conversation {
                 self.apply_state(&key, &value);
             }
             // Never settles the reply: a notice at the end of a run must not fold it away.
-            Event::Notice(text) => turn.notices.push(text.clone()),
+            // Does clear a live `Step::Compacting` placeholder when auto-compaction failed.
+            Event::Notice(text) => {
+                turn.clear_compacting();
+                turn.notices.push(text.clone());
+            }
             Event::Interrupted => turn.interrupt(),
             Event::Steered(_) | Event::Question { .. } | Event::Noted { .. } | Event::Context { .. } => {}
         }
@@ -1213,6 +1217,12 @@ mod tests {
         live.apply(&Event::ToolCall { id: "a".into(), name: "read".into(), input: json!({ "path": "src/retry.rs" }) }, 2_000);
         live.apply(&Event::ToolResult { id: "a".into(), name: "read".into(), content: "contents".into(), is_error: false, images: Vec::new() }, 3_000);
         live.apply(&Event::Compacting, 3_200);
+        live.apply(&Event::Notice("Auto-compaction failed (empty summary); continuing with the full conversation.".into()), 3_300);
+        assert!(
+            matches!(&live.entries[1], Entry::Turn(turn) if !turn.steps.iter().any(|step| matches!(step, Step::Compacting)) && turn.notices.len() == 1),
+            "a failed auto-compaction clears the live compacting row and records the notice"
+        );
+        live.apply(&Event::Compacting, 3_400);
         live.apply(&Event::Compacted { usage: None, summary: summary.clone(), tokens_before: 80_000, tokens_after: 12_000 }, 3_500);
         live.apply(&Event::Text("Fixed the retry loop.".into()), 5_000);
         live.finish(&Ok(Outcome::Done), 5_000);

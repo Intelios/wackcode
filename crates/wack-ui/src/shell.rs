@@ -3254,15 +3254,15 @@ fn drop_zone(body: gpui::AnyElement, theme: &Theme) -> impl IntoElement {
         )
 }
 
-/// How full the context is for the ring round Send: getting full from 80% (the agent compacts
-/// on its own there), and worth compacting by hand from a quarter (or 50k tokens when the
-/// model's window is unknown).
+/// How full the context is for the ring round Send: getting full at the auto-compaction
+/// threshold (`wack_core::context::compact_threshold`), and worth compacting by hand from a
+/// quarter (or 50k tokens when the model's window is unknown).
 fn meter(tokens: u64, window: Option<u64>, has_messages: bool, parts: Vec<wack_core::context::Part>) -> Meter {
     let window = window.filter(|window| *window > 0);
     let (high, can_compact) = match window {
         Some(window) => {
             let percent = tokens as f32 / window as f32 * 100.;
-            (percent >= wack_core::context::COMPACT_AT_PERCENT as f32, has_messages && percent >= 25.)
+            (tokens >= wack_core::context::compact_threshold(window), has_messages && percent >= 25.)
         }
         None => (false, has_messages && tokens >= 50_000),
     };
@@ -4529,8 +4529,10 @@ mod tests {
         assert!(quarter.can_compact);
         assert!(!super::meter(250_000, Some(1_000_000), false, Vec::new()).can_compact, "nothing to compact in an empty chat");
 
-        assert!(meter(850_000, Some(1_000_000)).high, "from where the agent compacts on its own");
-        assert!(!meter(790_000, Some(1_000_000)).high);
+        assert!(meter(970_000, Some(1_000_000)).high, "from where the agent compacts on its own");
+        assert!(!meter(850_000, Some(1_000_000)).high, "a 1M window keeps a bounded 32k reserve instead of wasting 200k");
+        assert!(meter(22_000, Some(32_768)).high, "a 32k window warns earlier to preserve output headroom");
+        assert!(!meter(20_000, Some(32_768)).high);
         assert_eq!(meter(2_000_000, Some(1_000_000)).share(), Some(1.), "a share never passes full");
     }
 

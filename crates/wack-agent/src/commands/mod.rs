@@ -248,8 +248,11 @@ fn placeholder(text: &str, args: &[String], all: &str, arg: &dyn Fn(usize) -> St
     (count > 0).then(|| (arg(text[..count].parse().unwrap_or(0)), count))
 }
 
-/// `/init`'s prompt for a project at `cwd` (version 2's, less Pi's override file).
+/// `/init`'s prompt for a project at `cwd` (version 2's, guarding `AGENTS.override.md`).
 pub fn init_prompt(cwd: &Path) -> Result<String, String> {
+    if fs::symlink_metadata(cwd.join("AGENTS.override.md")).is_ok() {
+        return Err("This workspace has AGENTS.override.md. WackCode prefers it over AGENTS.md here; edit or remove the override first.".into());
+    }
     let agents = cwd.join("AGENTS.md");
     let existing = match fs::symlink_metadata(&agents) {
         Ok(meta) if !meta.is_file() => return Err("AGENTS.md must be a regular file, not a folder or symlink.".into()),
@@ -596,6 +599,9 @@ mod tests {
         let prompt = init_prompt(dir.path()).unwrap();
         assert!(prompt.contains("Conservatively refine"));
         assert!(prompt.contains("Carry over applicable guidance from CLAUDE.md"));
+        fs::write(dir.path().join("AGENTS.override.md"), "# Override").unwrap();
+        let error = init_prompt(dir.path()).unwrap_err();
+        assert!(error.contains("AGENTS.override.md"), "{error}");
     }
 
     #[test]

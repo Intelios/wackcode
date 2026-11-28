@@ -1093,7 +1093,7 @@ fn context_card(meter: &Meter, working: bool, model_missing: bool, open: &[Kind]
     let window = meter.window.filter(|window| *window > 0);
     let percent = meter.share().map(|share| share * 100.);
     let colour = if meter.high { theme.warning } else { theme.accent };
-    let threshold = window.map(|window| window * wack_core::context::COMPACT_AT_PERCENT / 100);
+    let threshold = window.map(wack_core::context::compact_threshold);
     let used_words = match window {
         Some(window) => format!("{} of {} tokens", count(meter.tokens), count(window)),
         None => format!("{} tokens", count(meter.tokens)),
@@ -1147,8 +1147,9 @@ fn context_card(meter: &Meter, working: bool, model_missing: bool, open: &[Kind]
             Kind::Skills => theme.parts[3],
             Kind::Memory => theme.parts[4],
             Kind::Summary => theme.parts[5],
+            Kind::AppNotes => theme.parts[6],
             Kind::Messages => theme.accent,
-            Kind::ToolResults => theme.parts[6],
+            Kind::ToolResults => theme.parts[7],
         }
     };
     let whole = window.unwrap_or(meter.tokens.max(1)) as f32;

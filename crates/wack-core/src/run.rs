@@ -465,8 +465,16 @@ async fn drive(mut agent: Agent, job: Job, control: Control, events: Arc<dyn Fn(
             .await
             .map(|()| Outcome::Done),
     };
-    events(RunEvent::Context(agent.context()));
-    events(RunEvent::Finished { result, context_tokens: Some(agent.session().context_tokens()) });
+    let parts = agent.context();
+    let context_tokens = if agent.session().counted() {
+        agent.session().context_tokens()
+    } else if agent.session().messages().is_empty() {
+        0
+    } else {
+        parts.iter().map(|part| part.tokens).sum()
+    };
+    events(RunEvent::Context(parts));
+    events(RunEvent::Finished { result, context_tokens: Some(context_tokens) });
 }
 
 /// Abandons the plan awaiting review and returns the chat's session to Build. Call it only

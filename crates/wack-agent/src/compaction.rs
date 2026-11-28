@@ -17,6 +17,9 @@ const MAX_USER_MESSAGE_CHARS: usize = 3_000;
 const MAX_USER_MESSAGES_CHARS: usize = 20_000;
 const MAX_FILES: usize = 200;
 const MAX_SKILLS: usize = 50;
+/// Cap on a single user message inside the summariser transcript so one giant attached log does
+/// not crowd out later turns under `budget_chars`.
+const MAX_TRANSCRIPT_USER_CHARS: usize = 12_000;
 /// How much recent conversation stays word for word after a compaction.
 pub const KEEP_TOKENS: u64 = 20_000;
 /// Floor and ceiling on the auto-compaction headroom kept clear of a model's context window.
@@ -86,6 +89,7 @@ impl Summary {
                     && let Some(skill) = skill_from_read_path(path)
                 {
                     push_skill(&mut skills, skill);
+                    continue;
                 }
                 let list = match name {
                     "read" => &mut read_files,
@@ -318,10 +322,9 @@ fn peel_json_tail<'a>(text: &'a str, open_tag: &str, close_tag: &str) -> Option<
     let head = format!("\n\n{open_tag}\n");
     let (prefix, inner) = if let Some(at) = before_close.rfind(&head) {
         (&text[..at], &before_close[at + head.len()..])
-    } else if let Some(inner) = before_close.strip_prefix(&format!("{open_tag}\n")) {
-        ("", inner)
     } else {
-        return None;
+        let inner = before_close.strip_prefix(&format!("{open_tag}\n"))?;
+        ("", inner)
     };
     let payload = inner
         .lines()
@@ -455,12 +458,19 @@ fn starts_turn(message: &Message) -> bool {
 
 /// Where to cut: messages from the returned index on stay word for word.
 ///
-/// Prefers a turn boundary (`Role::User` without tool results) so an earlier finished turn is
-/// never split when a recent turn fits. When the active turn itself exceeds `keep_tokens`, falls
-/// back to the earliest `Role::Assistant` boundary that fits, keeping recent tool call/result
-/// pairs verbatim without ever orphaning a tool result. Returns `messages.len()` only when even
-/// the latest step exceeds `keep_tokens`.
+/// Prefers a real user turn boundary (`Role::User` without tool results, and never a hidden app
+/// note) so an earlier finished turn is never split when a recent turn fits. When the active turn
+/// itself exceeds `keep_tokens`, falls back to the earliest `Role::Assistant` boundary that fits,
+/// keeping recent tool call/result pairs verbatim without ever orphaning a tool result. Returns
+/// `messages.len()` only when even the latest step exceeds `keep_tokens`.
 pub fn cut_index(messages: &[Message], start: usize, keep_tokens: u64) -> usize {
+    cut_index_with_notes(messages, &[], start, keep_tokens)
+}
+
+/// [`cut_index`] with per-message app-note tags (aligned with `messages`, from `Session::notes`)
+/// so hidden app notes (`task:*`, `agent:*`, `contract:*`, `team:*`, …) are never mistaken for
+/// user turn boundaries.
+pub fn cut_index_with_notes(messages: &[Message], notes: &[Option<String>], start: usize, keep_tokens: u64) -> usize {
     let mut turn_cut = None;
     let mut mid_turn_cut = None;
     let mut tail = 0;
@@ -469,7 +479,8 @@ pub fn cut_index(messages: &[Message], start: usize, keep_tokens: u64) -> usize 
         if tail > keep_tokens {
             break;
         }
-        if starts_turn(&messages[index]) {
+        let is_note = notes.get(index).is_some_and(Option::is_some);
+        if !is_note && starts_turn(&messages[index]) {
             turn_cut = Some(index);
         } else if messages[index].role == Role::Assistant {
             mid_turn_cut = Some(index);
@@ -567,8 +578,13 @@ fn transcript(messages: &[Message], budget_chars: usize) -> String {
                 (Block::Text { text }, Role::User) if !text.trim().is_empty() => {
                     let body = match parse_skill_block(text.trim()) {
                         Some((skill, after)) if after.trim().is_empty() => format!("[skill: {} ({})]", skill.name, skill.path),
-                        Some((skill, after)) => format!("[skill: {} ({})]\n\n{}", skill.name, skill.path, after.trim()),
-                        None => text.clone(),
+                        Some((skill, after)) => format!(
+                            "[skill: {} ({})]\n\n{}",
+                            skill.name,
+                            skill.path,
+                            shorten(after.trim(), MAX_TRANSCRIPT_USER_CHARS)
+                        ),
+                        None => shorten(text, MAX_TRANSCRIPT_USER_CHARS),
                     };
                     parts.push(format!("[user]\n{body}"));
                 }
@@ -674,6 +690,28 @@ mod tests {
     }
 
     #[test]
+    fn mid_turn_app_notes_do_not_hijack_turn_cut_over_recent_tool_steps() {
+        let big = "x".repeat(40_000); // ~10,000 tokens
+        let step = "y".repeat(4_000); // ~1,000 tokens
+        let messages = vec![
+            Message::user("Refactor the engine"),
+            assistant(vec![call("read", "old.rs")]),
+            results(&big),
+            assistant(vec![call("read", "recent1.rs")]),
+            results(&step),
+            Message::user("Background task #1 finished."), // index 5: hidden app note
+            assistant(vec![call("read", "recent2.rs")]),
+            results(&step),
+        ];
+        let notes = vec![None, None, None, None, None, Some("task:1".into()), None, None];
+        // Both recent1 and recent2 (~2k + note) fit comfortably inside the 5k keep budget; the app
+        // note at index 5 must not steal the cut away from index 3.
+        let cut = cut_index_with_notes(&messages, &notes, 0, 5_000);
+        assert_eq!(cut, 3);
+        assert!(is_mid_turn_cut(&messages, cut));
+    }
+
+    #[test]
     fn adaptive_compaction_threshold_scales_across_window_sizes() {
         assert_eq!(compact_threshold(1_000), 650);
         assert_eq!(compact_threshold(32_768), 32_768 - (32_768 * 35 / 100));
@@ -699,6 +737,7 @@ mod tests {
             ]
         );
         assert_eq!(first.user_messages, ["[skill: pdf]\n\nFill out W-9.pdf"]);
+        assert_eq!(first.read_files, ["src/lib.rs"], "SKILL.md goes under Skills in use, not Files read");
         let rendered = first.render();
         assert!(rendered.contains("## Skills in use"));
         assert!(rendered.contains("- pdf: /Users/me/.agents/skills/pdf/SKILL.md"));
@@ -736,6 +775,21 @@ mod tests {
         assert!(text.contains(SPLIT_TURN_NOTE));
         assert!(text.contains("[skill: pdf (/s/pdf/SKILL.md)]\n\nFill it in"));
         assert!(!text.contains("rule rule rule"));
+
+        // A single huge pasted user log is capped per message so later turns remain visible.
+        let giant_log = format!("Fix this\n{}", "z".repeat(40_000));
+        let req = request_with(
+            "m",
+            None,
+            &[Message::user(giant_log), Message::user("Later crucial instruction")],
+            None,
+            20_000,
+            None,
+            false,
+        );
+        let text = req.messages[0].text();
+        assert!(text.contains("Later crucial instruction"));
+        assert!(text.contains("characters left out"));
     }
 
     #[test]

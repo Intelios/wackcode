@@ -775,7 +775,8 @@ impl Agent {
         for feature in &self.features {
             feature.before_request(&mut request);
         }
-        crate::context::breakdown_with_notes(&request, self.session.notes(), self.session.context_tokens())
+        let measured = if self.session.counted() { self.session.context_tokens() } else { 0 };
+        crate::context::breakdown_with_notes(&request, self.session.notes(), measured)
     }
 
     fn over_threshold(&self) -> bool {
@@ -956,12 +957,13 @@ impl Agent {
         // On a small model the usual tail would be most of the window, leaving nothing to gain.
         let keep_tokens = self.settings.context_window.map_or(compaction::KEEP_TOKENS, |window| compaction::KEEP_TOKENS.min(window / 4));
         let has_conversation = |end: usize| (start..end).any(|index| !self.session.is_note(index));
-        let mut cut = compaction::cut_index(messages, start, keep_tokens);
+        let notes = self.session.notes();
+        let mut cut = compaction::cut_index_with_notes(messages, notes, start, keep_tokens);
         if forced {
             let total = compaction::estimate_tokens(&messages[start..]);
             let compacted = if cut > start { compaction::estimate_tokens(&messages[start..cut]) } else { 0 };
             if cut <= start || !has_conversation(cut) || compacted * 4 < total {
-                let tighter = compaction::cut_index(messages, start, total / 3);
+                let tighter = compaction::cut_index_with_notes(messages, notes, start, total / 3);
                 if tighter > start
                     && has_conversation(tighter)
                     && compaction::estimate_tokens(&messages[start..tighter]) * 4 >= total
@@ -1813,6 +1815,22 @@ mod tests {
         assert!(resumed[0].text().contains("Recovered from overflow."));
         assert_eq!(resumed[1].role, Role::Assistant);
         assert_calls_answered(resumed);
+    }
+
+    #[tokio::test]
+    async fn post_compaction_context_breakdown_keeps_system_and_tools_weight() {
+        let mut rig = rig_with(ScriptedProvider::new(vec![say("## Goal\nShort summary.")]), vec![], Some(2_000));
+        rig.agent.session.push(Message::user("x".repeat(4_000)), None).unwrap();
+        rig.agent.session.push(Message { role: Role::Assistant, content: vec![Block::Text { text: "ok".into() }] }, None).unwrap();
+        rig.agent.compact(None, true, &Control::new(), &|_| {}).await.unwrap();
+        assert!(!rig.agent.session().counted());
+        let messages_only = rig.agent.session().context_tokens();
+        let parts = rig.agent.context();
+        let breakdown_total: u64 = parts.iter().map(|part| part.tokens).sum();
+        assert!(
+            breakdown_total > messages_only,
+            "uncounted post-compaction breakdown ({breakdown_total}) should include system/tools beyond messages alone ({messages_only})"
+        );
     }
 
     #[tokio::test]

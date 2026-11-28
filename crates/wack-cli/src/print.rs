@@ -35,6 +35,8 @@ pub fn dim(text: &str) -> String {
 struct State {
     /// True when the cursor is partway along a line of streamed text.
     mid_line: bool,
+    /// True when a transient live tool-progress status line sits on the current terminal row.
+    progress_line: bool,
     thinking: bool,
     usage: Usage,
     replies: u32,
@@ -52,6 +54,12 @@ impl Printer {
 
     pub fn event(&self, event: Event) {
         let mut state = self.state.lock().unwrap();
+        if !matches!(
+            event,
+            Event::ToolUpdate { .. } | Event::ToolStart { .. } | Event::ToolInput { .. } | Event::Thought { .. } | Event::Context { .. } | Event::Reply { .. }
+        ) {
+            Self::clear_progress(&mut state);
+        }
         match event {
             Event::Text(text) => {
                 if state.thinking {
@@ -69,6 +77,17 @@ impl Printer {
                 state.thinking = false;
                 Self::break_line(&mut state);
                 println!("{} {}", paint("1", &format!("▸ {name}")), summary(&name, &input));
+            }
+            Event::ToolUpdate { text, .. } => {
+                if colour() {
+                    let clean = strip_ansi(&text);
+                    if let Some(last) = clean.lines().rev().map(str::trim).find(|line| !line.is_empty()) {
+                        let short: String = last.chars().take(120).collect();
+                        let ellipsis = if short.len() < last.len() { "…" } else { "" };
+                        print!("\r\x1b[2K  {}", dim(&format!("… {short}{ellipsis}")));
+                        state.progress_line = true;
+                    }
+                }
             }
             Event::ToolResult { content, is_error, .. } => {
                 let lines: Vec<&str> = content.lines().collect();
@@ -154,7 +173,15 @@ impl Printer {
         }
     }
 
+    fn clear_progress(state: &mut State) {
+        if state.progress_line {
+            print!("\r\x1b[2K");
+            state.progress_line = false;
+        }
+    }
+
     fn break_line(state: &mut State) {
+        Self::clear_progress(state);
         if state.mid_line {
             println!();
             state.mid_line = false;
@@ -173,6 +200,40 @@ impl Printer {
             state.replies, usage.input, usage.output, usage.cache_read, usage.cache_write
         )
     }
+}
+
+/// Strips ANSI CSI/OSC escape sequences and collapses `\r` line redraws for TTY progress previews.
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            match chars.peek() {
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    while let Some(c) = chars.next() {
+                        if c == '\u{7}' || (c == '\u{1b}' && chars.peek() == Some(&'\\')) {
+                            chars.next_if_eq(&'\\');
+                            break;
+                        }
+                    }
+                }
+                _ => {
+                    chars.next();
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out.lines().map(|line| line.rsplit('\r').find(|part| !part.is_empty()).unwrap_or("")).collect::<Vec<_>>().join("\n")
 }
 
 /// The todo list in a line: how far along it is and what is being done now.

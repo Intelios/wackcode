@@ -1,4 +1,10 @@
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+
 use async_trait::async_trait;
+use ignore::WalkState;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use wack_agent::{Loading, Tool, ToolContext, ToolOutput, ToolSpec};
@@ -6,7 +12,7 @@ use wack_agent::{Loading, Tool, ToolContext, ToolOutput, ToolSpec};
 use crate::{
     grep::{glob_matcher, glob_matches},
     text::{parse, resolve},
-    walk::walk,
+    walk::walk_parallel,
 };
 
 const DEFAULT_LIMIT: usize = 500;
@@ -55,28 +61,61 @@ impl Tool for Find {
         let limit = input.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
         let cancel = context.cancel.clone();
         tokio::task::spawn_blocking(move || {
-            let mut found = Vec::new();
-            let mut more = false;
-            for entry in walk(&root).flatten() {
-                if cancel.is_cancelled() {
-                    return Err("The search was stopped.".to_string());
-                }
-                let Ok(relative) = entry.path().strip_prefix(&root) else { continue };
-                if relative.as_os_str().is_empty() || !glob_matches(&matcher, &input.pattern, relative) {
-                    continue;
-                }
-                if found.len() == limit {
-                    more = true;
-                    break;
-                }
-                let slash = if entry.file_type().is_some_and(|kind| kind.is_dir()) { "/" } else { "" };
-                found.push(format!("{}{slash}", relative.display()));
+            let found: Mutex<Vec<String>> = Mutex::new(Vec::new());
+            let count = AtomicUsize::new(0);
+            let more = AtomicBool::new(false);
+            let cancelled = AtomicBool::new(false);
+
+            walk_parallel(&root).run(|| {
+                let root = &root;
+                let matcher = &matcher;
+                let pattern = &input.pattern;
+                let cancel = &cancel;
+                let found = &found;
+                let count = &count;
+                let more = &more;
+                let cancelled = &cancelled;
+
+                Box::new(move |entry| {
+                    if cancel.is_cancelled() {
+                        cancelled.store(true, Ordering::Relaxed);
+                        return WalkState::Quit;
+                    }
+                    if more.load(Ordering::Relaxed) {
+                        return WalkState::Quit;
+                    }
+                    let Ok(entry) = entry else {
+                        return WalkState::Continue;
+                    };
+                    let Ok(relative) = entry.path().strip_prefix(root) else {
+                        return WalkState::Continue;
+                    };
+                    if relative.as_os_str().is_empty() || !glob_matches(matcher, pattern, relative) {
+                        return WalkState::Continue;
+                    }
+                    let slash = if entry.file_type().is_some_and(|kind| kind.is_dir()) { "/" } else { "" };
+                    let seen = count.fetch_add(1, Ordering::Relaxed);
+                    if seen >= limit {
+                        more.store(true, Ordering::Relaxed);
+                        return WalkState::Quit;
+                    }
+                    found.lock().unwrap().push(format!("{}{slash}", relative.display()));
+                    WalkState::Continue
+                })
+            });
+
+            if cancel.is_cancelled() || cancelled.load(Ordering::Relaxed) {
+                return Err("The search was stopped.".to_string());
             }
+            let mut found = found.into_inner().unwrap();
             if found.is_empty() {
                 return Ok("Nothing found.".to_string());
             }
+            found.sort();
+            let truncated = more.load(Ordering::Relaxed) || found.len() > limit;
+            found.truncate(limit);
             let mut out = found.join("\n");
-            if more {
+            if truncated {
                 out.push_str(&format!("\n\n[Stopped at {limit} paths. Narrow the pattern or path, or set a higher limit.]"));
             }
             Ok(out)

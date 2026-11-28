@@ -290,6 +290,9 @@ pub enum Event {
     ToolInput { id: String, json: String },
     /// A complete tool call, about to run.
     ToolCall { id: String, name: String, input: Value },
+    /// Transient progress reported while a tool is running (foreground `bash` output, MCP
+    /// progress). Never saved to the session.
+    ToolUpdate { id: String, name: String, text: String },
     /// `images` are the viewing copies the model is sent (each with its saved original's id).
     ToolResult { id: String, name: String, content: String, is_error: bool, images: Vec<Image> },
     /// The reply that is ending reasoned for this long, from its request until its first words
@@ -833,6 +836,7 @@ impl Agent {
             let plan = &plans[index];
             let context = ToolContext {
                 call_id: id.clone(),
+                tool_name: name.clone(),
                 cwd: cwd.clone(),
                 cancel: control.cancel.clone(),
                 user: User::new(control.clone(), events),
@@ -2512,5 +2516,50 @@ mod tests {
         assert_eq!(text, "The page.\n[1 image left out: this model does not accept images.]");
         // Saved as it came, so a model that reads pictures sees it after a switch.
         assert!(matches!(&rig.agent.session().messages()[2].content[0], Block::ToolResult { images, .. } if images.len() == 1));
+    }
+
+    #[tokio::test]
+    async fn a_tools_progress_updates_reach_events_without_touching_the_session() {
+        struct Chatty;
+
+        #[async_trait]
+        impl Tool for Chatty {
+            fn spec(&self) -> ToolSpec {
+                spec("chatty", Loading::Always, true)
+            }
+
+            async fn run(&self, _: Value, context: &ToolContext<'_>) -> Result<ToolOutput, String> {
+                context.progress("");
+                context.progress("step 1");
+                context.progress("step 2");
+                Ok("all done".into())
+            }
+        }
+
+        let steps = vec![call(&[("c1", "chatty", json!({}))]), say("Finished.")];
+        let mut rig = rig(steps, vec![Arc::new(Chatty)]);
+        assert_eq!(rig.run("go", &Control::new()).await, Ok(Outcome::Done));
+        let events = rig.events.lock().unwrap().clone();
+        let updates: Vec<(String, String, String)> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::ToolUpdate { id, name, text } => Some((id.clone(), name.clone(), text.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            updates,
+            [
+                ("c1".to_string(), "chatty".to_string(), "step 1".to_string()),
+                ("c1".to_string(), "chatty".to_string(), "step 2".to_string()),
+            ]
+        );
+        let update_pos = events.iter().position(|event| matches!(event, Event::ToolUpdate { .. })).unwrap();
+        let result_pos = events.iter().position(|event| matches!(event, Event::ToolResult { .. })).unwrap();
+        assert!(update_pos < result_pos);
+        // Transient updates never enter the session file.
+        let saved = std::fs::read_to_string(rig.agent.session().path()).unwrap();
+        assert!(!saved.contains("step 1") && !saved.contains("step 2"));
+        assert!(saved.contains("all done"));
     }
 }

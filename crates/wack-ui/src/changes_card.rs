@@ -302,9 +302,27 @@ pub fn from_turn(turn: &Turn, turn_key: &str, cwd: &Path, open: &HashSet<String>
             acc.shown_lines.extend(cap(lines));
             acc.copy_chunks.push(CopyChunk::Write(content.to_string()));
         } else {
-            let lines = edit_lines(tool.input.as_ref());
-            acc.added += lines.iter().filter(|line| line.kind == LineKind::Added).count();
-            acc.removed += lines.iter().filter(|line| line.kind == LineKind::Removed).count();
+            let fallback = || edit_lines(tool.input.as_ref());
+            let (shown_diff, copy_diff, added, removed) = match crate::work::edit_result_lines(&result.text) {
+                Some((lines, truncated)) => {
+                    let (added, removed) = crate::work::edited_counts(&result.text).unwrap_or_else(|| {
+                        (
+                            lines.iter().filter(|line| line.kind == LineKind::Added).count(),
+                            lines.iter().filter(|line| line.kind == LineKind::Removed).count(),
+                        )
+                    });
+                    let copy = if truncated { fallback() } else { lines.clone() };
+                    (lines, copy, added, removed)
+                }
+                None => {
+                    let lines = fallback();
+                    let added = lines.iter().filter(|line| line.kind == LineKind::Added).count();
+                    let removed = lines.iter().filter(|line| line.kind == LineKind::Removed).count();
+                    (lines.clone(), lines, added, removed)
+                }
+            };
+            acc.added += added;
+            acc.removed += removed;
             acc.only_writes = false;
             if acc.calls > 0 {
                 let label = if acc.calls == 1 && matches!(acc.copy_chunks.first(), Some(CopyChunk::Write(_))) {
@@ -314,8 +332,8 @@ pub fn from_turn(turn: &Turn, turn_key: &str, cwd: &Path, open: &HashSet<String>
                 };
                 acc.shown_lines.push(DiffLine { kind: LineKind::Gap, number: None, text: label.into() });
             }
-            acc.shown_lines.extend(cap(lines.clone()));
-            acc.copy_chunks.push(CopyChunk::Diff(lines));
+            acc.shown_lines.extend(cap(shown_diff));
+            acc.copy_chunks.push(CopyChunk::Diff(copy_diff));
         }
         acc.calls += 1;
     }
@@ -632,6 +650,7 @@ mod tests {
             input: Some(input),
             result: result.map(|(text, is_error)| ToolResult { text: text.into(), is_error, pictures: Vec::new() }),
             writing: None,
+            progress: None,
             started: None,
         })
     }
@@ -777,5 +796,32 @@ mod tests {
         let card = from_turn(&turn, "turn-1", Path::new("/repo"), &HashSet::new()).unwrap();
         assert_eq!(card.files[0].dir.as_ref(), "");
         assert_eq!(card.files[1].dir.as_ref(), "src/");
+    }
+
+    #[test]
+    fn edit_unified_diff_results_keep_line_numbers_and_exact_header_counts() {
+        let untruncated = "Edited src/app.rs (1 change, +2 −1).\n@@ -10,3 +10,4 @@\n head\n-old\n+new1\n+new2\n tail";
+        let turn = turn_with(vec![tool_step(
+            "e1",
+            "edit",
+            json!({ "path": "src/app.rs", "edits": [{ "old_text": "old", "new_text": "new1\nnew2" }] }),
+            Some((untruncated, false)),
+        )]);
+        let card = from_turn(&turn, "turn-1", Path::new("/repo"), &HashSet::new()).unwrap();
+        assert_eq!((card.added, card.removed), (2, 1));
+        assert_eq!(card.files[0].lines[0].number, Some(10));
+        assert!(card.files[0].copy_text.contains("+new2"));
+
+        // Truncated diff results keep exact header totals and fall back to input for copy_text.
+        let truncated = "Edited src/big.rs (1 change, +200 −1).\n@@ -1,2 +1,3 @@\n-old\n+line1\n[Diff truncated: 199 more lines.]";
+        let turn = turn_with(vec![tool_step(
+            "e2",
+            "edit",
+            json!({ "path": "src/big.rs", "edits": [{ "old_text": "old", "new_text": "line1\nline2" }] }),
+            Some((truncated, false)),
+        )]);
+        let card = from_turn(&turn, "turn-1", Path::new("/repo"), &HashSet::new()).unwrap();
+        assert_eq!((card.added, card.removed), (200, 1));
+        assert!(card.files[0].copy_text.contains("+line2"));
     }
 }

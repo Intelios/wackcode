@@ -134,7 +134,19 @@ impl Tool for McpTool {
             return Err(format!("MCP tool \"{tool}\" changed its input schema. Try again with your next message."));
         }
         let arguments = if input.is_object() { input } else { json!({}) };
-        let result = connection.call(tool, arguments, &context.cancel).await?;
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(32);
+        let progress = Arc::new(move |text: String| {
+            let _ = tx.try_send(text);
+        });
+        let call = connection.call_with_progress(tool, arguments, &context.cancel, Some(progress));
+        tokio::pin!(call);
+        let result = loop {
+            tokio::select! {
+                biased;
+                result = &mut call => break result?,
+                Some(update) = rx.recv() => context.progress(update),
+            }
+        };
         let mut output = result_output(&result).map_err(|error| spec.redact(&error))?;
         for image in &mut output.images {
             image.label = Some(format!("picture from {tool} ({})", spec.name));

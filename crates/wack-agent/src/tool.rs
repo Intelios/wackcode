@@ -54,6 +54,8 @@ pub struct ToolSpec {
 pub struct ToolContext<'a> {
     /// The id of the call being answered, which the transcript knows it by.
     pub call_id: String,
+    /// The name of the tool being called.
+    pub tool_name: String,
     /// The chat's working directory. Relative paths resolve against it.
     pub cwd: PathBuf,
     /// Fires when the user stops the run. A tool that starts anything long-lived must watch it.
@@ -93,7 +95,24 @@ pub struct Seen<'a> {
 impl ToolContext<'static> {
     /// A context with nobody on the other end, for running a tool outside a run.
     pub fn detached(cwd: impl Into<PathBuf>) -> Self {
-        Self { call_id: String::new(), cwd: cwd.into(), cancel: CancellationToken::new(), user: User::nobody(), tasks: Tasks::scratch(), agents: Agents::new(), seen: Seen::default(), caller: None, images: Images::none(), confine: None }
+        Self { call_id: String::new(), tool_name: String::new(), cwd: cwd.into(), cancel: CancellationToken::new(), user: User::nobody(), tasks: Tasks::scratch(), agents: Agents::new(), seen: Seen::default(), caller: None, images: Images::none(), confine: None }
+    }
+}
+
+impl<'a> ToolContext<'a> {
+    /// A detached context that forwards emitted events (`Event::ToolUpdate`, `Event::Question`)
+    /// to `events`, for testing tools outside a full agent loop.
+    pub fn with_events(cwd: impl Into<PathBuf>, call_id: impl Into<String>, tool_name: impl Into<String>, events: EventSink<'a>) -> Self {
+        Self { call_id: call_id.into(), tool_name: tool_name.into(), cwd: cwd.into(), cancel: CancellationToken::new(), user: User::new(Control::new(), events), tasks: Tasks::scratch(), agents: Agents::new(), seen: Seen::default(), caller: None, images: Images::none(), confine: None }
+    }
+
+    /// Reports transient live progress for this running tool call (such as streaming foreground
+    /// command output or MCP progress notifications). Never saved to the session.
+    pub fn progress(&self, text: impl Into<String>) {
+        let text = text.into();
+        if !text.is_empty() {
+            self.user.emit(Event::ToolUpdate { id: self.call_id.clone(), name: self.tool_name.clone(), text });
+        }
     }
 }
 
@@ -106,6 +125,10 @@ pub struct User<'a> {
 impl<'a> User<'a> {
     pub(crate) fn new(control: Control, events: EventSink<'a>) -> Self {
         Self { control, events }
+    }
+
+    pub(crate) fn emit(&self, event: Event) {
+        (self.events)(event);
     }
 
     pub fn nobody() -> User<'static> {

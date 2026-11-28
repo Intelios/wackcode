@@ -164,6 +164,9 @@ pub struct ToolStep {
     /// A call as it is written, before its input is whole: how much has come, and for a canvas
     /// call what it is drawing.
     pub writing: Option<Writing>,
+    /// Transient live progress emitted while the tool is running (`Event::ToolUpdate`).
+    /// Never saved to disk; cleared when `result` arrives.
+    pub progress: Option<String>,
     /// When the model began writing it, while live (milliseconds since 1970).
     pub started: Option<u64>,
 }
@@ -368,7 +371,7 @@ impl Turn {
                     tool.input = input;
                 }
             }
-            None => self.steps.push(Step::Tool(ToolStep { id: id.into(), name: name.into(), input, result: None, writing: None, started: None })),
+            None => self.steps.push(Step::Tool(ToolStep { id: id.into(), name: name.into(), input, result: None, writing: None, progress: None, started: None })),
         }
     }
 
@@ -383,6 +386,14 @@ impl Turn {
         }
     }
 
+    fn push_tool_update(&mut self, id: &str, text: &str) {
+        if let Some(tool) = self.tool(id)
+            && tool.result.is_none()
+        {
+            tool.progress = Some(text.to_string());
+        }
+    }
+
     /// The reply being written was cut off for a steered message: a tool call it had only begun
     /// never ran and is not in the conversation, so it goes; thinking stops being live.
     fn interrupt(&mut self) {
@@ -394,6 +405,7 @@ impl Turn {
     fn push_result(&mut self, id: &str, text: &str, is_error: bool, pictures: Vec<Picture>) {
         self.thinking_open = false;
         if let Some(tool) = self.tool(id) {
+            tool.progress = None;
             tool.result = Some(ToolResult { text: text.to_string(), is_error, pictures });
         }
     }
@@ -829,6 +841,7 @@ impl Conversation {
             }
             Event::ToolInput { id, json } => turn.push_tool_input(id, json),
             Event::ToolCall { id, name, input } => turn.push_tool(id, name, Some(input.clone())),
+            Event::ToolUpdate { id, text, .. } => turn.push_tool_update(id, text),
             Event::ToolResult { id, content, is_error, images, .. } => {
                 let pictures: Vec<Picture> = images.iter().map(Picture::of_image).collect();
                 turn.push_result(id, content, *is_error, pictures);

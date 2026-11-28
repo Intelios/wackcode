@@ -29,6 +29,10 @@ const SUPPORTED_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"]
 pub const MAX_TOOLS: usize = 500;
 const MAX_PAGES: usize = 50;
 const MAX_ERROR_CHARS: usize = 2_000;
+const MAX_PROGRESS_CHARS: usize = 400;
+
+/// Receives redacted, human-readable progress strings emitted by an MCP server during `tools/call`.
+pub type ProgressSink = Arc<dyn Fn(String) + Send + Sync>;
 
 pub struct Connection {
     spec: ServerSpec,
@@ -65,7 +69,7 @@ impl Connection {
             "capabilities": {},
             "clientInfo": { "name": "WackCode", "version": env!("CARGO_PKG_VERSION") },
         });
-        let result = self.request("initialize", params, None, false).await?;
+        let result = self.request("initialize", params, None, false, None).await?;
         let version = result.get("protocolVersion").and_then(Value::as_str).unwrap_or_default();
         if !SUPPORTED_VERSIONS.contains(&version) {
             return Err(Failure::Said(format!("The server speaks MCP version “{version}”, which WackCode doesn't support.")));
@@ -85,7 +89,7 @@ impl Connection {
                 Some(cursor) => json!({ "cursor": cursor }),
                 None => json!({}),
             };
-            let result = self.request("tools/list", params, None, true).await?;
+            let result = self.request("tools/list", params, None, true, None).await?;
             let page = result.get("tools").and_then(Value::as_array).ok_or_else(|| Failure::Said("The server's tool list isn't valid.".into()))?;
             tools.extend(page.iter().filter_map(ToolDecl::parse));
             cursor = result.get("nextCursor").and_then(Value::as_str).filter(|cursor| !cursor.is_empty()).map(str::to_string);
@@ -115,9 +119,21 @@ impl Connection {
     /// Calls a tool by the server's own name, returning the raw `tools/call` result. Stopping
     /// `cancel` abandons the call and tells the server.
     pub async fn call(&self, tool: &str, arguments: Value, cancel: &CancellationToken) -> Result<Value, String> {
+        self.call_with_progress(tool, arguments, cancel, None).await
+    }
+
+    /// [`Connection::call`], forwarding redacted `notifications/progress` updates for this call
+    /// to `progress` while the request is in flight.
+    pub async fn call_with_progress(
+        &self,
+        tool: &str,
+        arguments: Value,
+        cancel: &CancellationToken,
+        progress: Option<ProgressSink>,
+    ) -> Result<Value, String> {
         // The server's stderr explains a failure to start, not a failed call; a process that
         // exited mid-call already says so.
-        self.request("tools/call", json!({ "name": tool, "arguments": arguments }), Some(cancel), true)
+        self.request("tools/call", json!({ "name": tool, "arguments": arguments }), Some(cancel), true, progress)
             .await
             .map_err(|failure| describe(&failure, &self.spec, None))
     }
@@ -155,12 +171,38 @@ impl Connection {
         Link::send(&self.link, &self.peer, &message, None).await
     }
 
-    async fn request(&self, method: &str, params: Value, cancel: Option<&CancellationToken>, cancellable: bool) -> Result<Value, Failure> {
+    async fn request(
+        &self,
+        method: &str,
+        mut params: Value,
+        cancel: Option<&CancellationToken>,
+        cancellable: bool,
+        progress: Option<ProgressSink>,
+    ) -> Result<Value, Failure> {
         if let Some(reason) = self.peer.closed() {
             return Err(Failure::Closed(Some(reason)));
         }
         let (id, answer) = self.peer.register();
-        let mut pending = Pending { peer: self.peer.clone(), link: self.link.clone(), id, cancellable, armed: true };
+        let progress_token = progress.map(|sink| {
+            let token = format!("wack-{id}");
+            if let Some(object) = params.as_object_mut() {
+                object.insert("_meta".to_string(), json!({ "progressToken": token }));
+            }
+            let spec = self.spec.clone();
+            self.peer.register_progress(
+                token.clone(),
+                Arc::new(move |params| {
+                    if let Some(line) = format_progress(&params) {
+                        let clean = spec.redact(&line);
+                        if !clean.is_empty() {
+                            sink(clean);
+                        }
+                    }
+                }),
+            );
+            token
+        });
+        let mut pending = Pending { peer: self.peer.clone(), link: self.link.clone(), id, cancellable, armed: true, progress_token };
         let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         let exchange = async {
             Link::send(&self.link, &self.peer, &message, Some(id)).await?;
@@ -206,10 +248,14 @@ struct Pending {
     id: u64,
     cancellable: bool,
     armed: bool,
+    progress_token: Option<String>,
 }
 
 impl Drop for Pending {
     fn drop(&mut self) {
+        if let Some(token) = &self.progress_token {
+            self.peer.forget_progress(token);
+        }
         if !self.armed {
             return;
         }
@@ -266,6 +312,42 @@ fn finish(spec: &ServerSpec, message: &str) -> String {
     }
 }
 
+/// Formats an MCP `notifications/progress` payload into a concise one-line status string.
+pub(crate) fn format_progress(params: &Value) -> Option<String> {
+    let message = params.get("message").and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty());
+    let progress = params.get("progress").and_then(Value::as_f64).filter(|n| n.is_finite());
+    let total = params.get("total").and_then(Value::as_f64).filter(|n| n.is_finite() && *n > 0.0);
+    let raw = match (message, progress, total) {
+        (Some(msg), Some(done), Some(all)) => format!("{msg} ({}/{})", format_number(done), format_number(all)),
+        (Some(msg), Some(done), None) if done > 0.0 => format!("{msg} ({})", format_number(done)),
+        (Some(msg), _, _) => msg.to_string(),
+        (None, Some(done), Some(all)) => {
+            let pct = ((done / all) * 100.0).clamp(0.0, 100.0).round() as u64;
+            format!("{}/{} ({pct}%)", format_number(done), format_number(all))
+        }
+        (None, Some(done), None) => format!("Progress: {}", format_number(done)),
+        (None, None, _) => return None,
+    };
+    let line = raw.replace(['\r', '\n'], " ");
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().count() > MAX_PROGRESS_CHARS {
+        Some(format!("{}…", trimmed.chars().take(MAX_PROGRESS_CHARS).collect::<String>()))
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn format_number(value: f64) -> String {
+    if (value.fract()).abs() < 1e-9 {
+        format!("{:.0}", value)
+    } else {
+        format!("{:.1}", value)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -287,5 +369,26 @@ mod tests {
         spec.transport = Transport::Http;
         assert!(describe(&Failure::Http(401), &spec, None).contains("If it needs a token, add it as a header"));
         assert_eq!(describe(&Failure::Rpc { code: -32602, message: "Unknown tool: x".into() }, &spec, None), "Unknown tool: x (MCP error -32602)");
+    }
+
+    #[test]
+    fn formats_and_redacts_progress_notifications() {
+        let mut spec = test_spec("Mock");
+        spec.env.insert("API_KEY".into(), "top-secret-key".into());
+        assert_eq!(
+            format_progress(&json!({ "progress": 3, "total": 10, "message": "Indexing" })).as_deref(),
+            Some("Indexing (3/10)")
+        );
+        assert_eq!(
+            format_progress(&json!({ "progress": 40, "total": 100 })).as_deref(),
+            Some("40/100 (40%)")
+        );
+        assert_eq!(
+            format_progress(&json!({ "progress": 5 })).as_deref(),
+            Some("Progress: 5")
+        );
+        assert_eq!(format_progress(&json!({})), None);
+        let msg = format_progress(&json!({ "message": "Using top-secret-key", "progress": 1, "total": 2 })).unwrap();
+        assert_eq!(spec.redact(&msg), "Using [credential redacted] (1/2)");
     }
 }

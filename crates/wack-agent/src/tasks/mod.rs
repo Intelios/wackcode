@@ -232,6 +232,8 @@ pub struct Task {
     exited: watch::Sender<bool>,
     /// Set once it prints an address it serves at.
     heard: watch::Sender<bool>,
+    /// Total output bytes recorded so far; wakes foreground progress relays.
+    output_bytes: watch::Sender<u64>,
     /// The user moved the foreground command to the background.
     detached: Notify,
     file: Mutex<Option<File>>,
@@ -323,6 +325,11 @@ impl Task {
         self.live.lock().unwrap_or_else(|e| e.into_inner()).bytes
     }
 
+    /// Subscribes to byte-count advances as the command prints output.
+    pub fn output_updates(&self) -> watch::Receiver<u64> {
+        self.output_bytes.subscribe()
+    }
+
     /// Waits until the command's process has exited and its end is recorded.
     pub async fn ended(&self) {
         let mut exited = self.exited.subscribe();
@@ -369,6 +376,7 @@ impl Task {
         }
         let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
         live.bytes += bytes.len() as u64;
+        let total = live.bytes;
         live.ring.push(text);
         if watched {
             let mut partial = std::mem::take(&mut live.partial);
@@ -382,6 +390,8 @@ impl Task {
             live.partial = rest.to_string();
         }
         if self.kind != Kind::Shell || live.serving.is_some() {
+            drop(live);
+            self.output_bytes.send_replace(total);
             return false;
         }
         live.scan.push_str(text);
@@ -393,10 +403,15 @@ impl Task {
             rest = &rest[end + 1..];
         }
         live.scan = if rest.len() > 4_096 { String::new() } else { rest.to_string() };
-        let Some(address) = found else { return false };
+        let Some(address) = found else {
+            drop(live);
+            self.output_bytes.send_replace(total);
+            return false;
+        };
         live.serving = Some(address);
         live.scan = String::new();
         drop(live);
+        self.output_bytes.send_replace(total);
         self.heard.send_replace(true);
         true
     }
@@ -608,6 +623,7 @@ impl Tasks {
             }),
             exited,
             heard: watch::channel(false).0,
+            output_bytes: watch::channel(0).0,
             detached: Notify::new(),
             file: Mutex::new(Some(file)),
         });
@@ -717,6 +733,7 @@ impl Tasks {
             }),
             exited,
             heard: watch::channel(false).0,
+            output_bytes: watch::channel(0).0,
             detached: Notify::new(),
             file: Mutex::new(None),
         });

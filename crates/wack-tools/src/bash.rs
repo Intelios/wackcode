@@ -51,7 +51,7 @@ impl Tool for Bash {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "bash".into(),
-            description: format!("Runs a command with /bin/bash in the working directory and returns its output (stdout and stderr together) and exit code. Long output is cut to its end. A command still running after its timeout ({DEFAULT_TIMEOUT} seconds unless you set one) is moved to the background, not stopped, and you are told when it finishes. Set run_in_background to start it there: a dev server, a watcher, or a long build while you do other work. Its result comes back within {} seconds, as soon as a server says where it serves, with what it printed so far; a server keeps running and is never waited for. Anything a command started is stopped when the command ends, so run a server itself in the background rather than with `&`. Nothing can answer a prompt: use non-interactive flags.", BACKGROUND_GLANCE.as_secs()),
+            description: format!("Runs a command with /bin/bash in the working directory and returns its output (stdout and stderr together) and exit code. Long output is cut to its end and gives the full log file path so you can read or grep the rest. A command still running after its timeout ({DEFAULT_TIMEOUT} seconds unless you set one) is moved to the background, not stopped, and you are told when it finishes. Set run_in_background to start it there: a dev server, a watcher, or a long build while you do other work. Its result comes back within {} seconds, as soon as a server says where it serves, with what it printed so far; a server keeps running and is never waited for. Anything a command started is stopped when the command ends, so run a server itself in the background rather than with `&`. Nothing can answer a prompt: use non-interactive flags.", BACKGROUND_GLANCE.as_secs()),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -99,14 +99,20 @@ impl Tool for Bash {
 
         let _holding = Holding(task.clone());
         let server = looks_like_server(&input.command);
+        let wait_foreground = async {
+            tokio::select! {
+                () = task.ended() => None,
+                () = tokio::time::sleep(wait) => Some(Why::TimedOut),
+                () = task.detached() => Some(Why::User),
+                // A server waited on in the foreground never ends: once it has said where it serves
+                // and gone quiet, it carries on in the background instead of holding the turn for
+                // the whole timeout.
+                () = serving_and_settled(&task), if server => Some(Why::Serving),
+            }
+        };
         let early = tokio::select! {
-            () = task.ended() => None,
-            () = tokio::time::sleep(wait) => Some(Why::TimedOut),
-            () = task.detached() => Some(Why::User),
-            // A server waited on in the foreground never ends: once it has said where it serves
-            // and gone quiet, it carries on in the background instead of holding the turn for
-            // the whole timeout.
-            () = serving_and_settled(&task), if server => Some(Why::Serving),
+            early = wait_foreground => early,
+            () = relay_progress(&task, context) => None,
         };
         if let Some(why) = early {
             // ⌘B has already moved it. A timeout moves it now, unless it ended at that moment.
@@ -123,6 +129,60 @@ impl Tool for Bash {
 const BACKGROUND_GLANCE: Duration = Duration::from_secs(3);
 /// How long a server must stay quiet after saying where it serves before it moves.
 const SERVER_SETTLE: Duration = Duration::from_secs(2);
+/// Throttle live foreground output updates so chatty builds never flood the UI or CLI.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
+const PROGRESS_LINES: usize = 60;
+const PROGRESS_BYTES: usize = 8 * 1024;
+
+/// Streams throttled tail previews of a foreground task's output via `ToolContext::progress`.
+/// Never resolves on its own: dropped as soon as the command finishes or moves to the background.
+async fn relay_progress(task: &Task, context: &ToolContext<'_>) {
+    let mut updates = task.output_updates();
+    let mut last_bytes = *updates.borrow();
+    loop {
+        if updates.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+        let now = *updates.borrow_and_update();
+        if now == last_bytes {
+            continue;
+        }
+        last_bytes = now;
+        let output = task.output();
+        let preview = progress_tail(&output);
+        if !preview.is_empty() {
+            context.progress(preview);
+        }
+        tokio::time::sleep(PROGRESS_INTERVAL).await;
+    }
+}
+
+/// The last [`PROGRESS_LINES`] lines (at most [`PROGRESS_BYTES`]) of `text`, on a char boundary.
+fn progress_tail(text: &str) -> &str {
+    let mut start = text.len();
+    let mut lines = 0;
+    for (index, _) in text.rmatch_indices('\n') {
+        if index + 1 == text.len() {
+            continue;
+        }
+        if lines + 1 >= PROGRESS_LINES || text.len() - (index + 1) > PROGRESS_BYTES {
+            break;
+        }
+        lines += 1;
+        start = index + 1;
+    }
+    if lines + 1 < PROGRESS_LINES && text.len() <= PROGRESS_BYTES {
+        return text;
+    }
+    if start == text.len() {
+        let mut from = text.len().saturating_sub(PROGRESS_BYTES);
+        while !text.is_char_boundary(from) {
+            from += 1;
+        }
+        return &text[from..];
+    }
+    &text[start..]
+}
 
 /// Asks every second whether the command listens on a port, for a server that prints nothing.
 /// Never resolves: [`Task::served`] does once a probe finds it.
@@ -166,7 +226,11 @@ impl Drop for KeepInBackground {
 fn finished(task: &Task) -> Result<String, String> {
     let output = task.output();
     let (shown, cut) = tail(&output);
-    let text = if cut || task.dropped_output() { format!("[Only the end of the output is shown.]\n{shown}") } else { shown.to_string() };
+    let text = if cut || task.dropped_output() {
+        format!("[Only the end of the output is shown. Full output: {}]\n{shown}", task.log().display())
+    } else {
+        shown.to_string()
+    };
     let with = |note: String| if text.trim().is_empty() { note } else { format!("{}\n\n{note}", text.trim_end()) };
     match task.info().status {
         Status::Finished => Ok(if text.trim().is_empty() { "(No output.)".to_string() } else { text }),
@@ -322,9 +386,39 @@ mod tests {
     #[tokio::test]
     async fn long_output_keeps_its_end() {
         let folder = tempfile::tempdir().unwrap();
-        let output = Bash.run(json!({ "command": "seq 1 200000" }), &context(&folder)).await.unwrap().text;
-        assert!(output.starts_with("[Only the end of the output is shown.]"));
+        let context = context(&folder);
+        let output = Bash.run(json!({ "command": "seq 1 200000" }), &context).await.unwrap().text;
+        let first_line = output.lines().next().unwrap();
+        let log_path = first_line
+            .strip_prefix("[Only the end of the output is shown. Full output: ")
+            .and_then(|rest| rest.strip_suffix(']'))
+            .expect("header should include full log path");
         assert!(output.trim_end().ends_with("200000"));
-        assert!(output.len() <= crate::text::MAX_BYTES + 100);
+        assert!(output.len() <= crate::text::MAX_BYTES + first_line.len() + 2);
+        // The full log stays readable on disk so the agent can read or grep earlier lines.
+        let full = std::fs::read_to_string(log_path).expect("log file should exist");
+        assert!(full.starts_with("1\n2\n3\n") && full.trim_end().ends_with("200000"));
+    }
+
+    #[tokio::test]
+    async fn foreground_command_streams_live_progress_updates() {
+        let folder = tempfile::tempdir().unwrap();
+        let updates = std::sync::Mutex::new(Vec::<String>::new());
+        let sink = |event: wack_agent::Event| {
+            if let wack_agent::Event::ToolUpdate { id, name, text } = event {
+                assert_eq!((id.as_str(), name.as_str()), ("b1", "bash"));
+                updates.lock().unwrap().push(text);
+            }
+        };
+        let context = ToolContext::with_events(folder.path().to_path_buf(), "b1", "bash", &sink);
+        let output = Bash
+            .run(json!({ "command": "echo first; sleep 0.25; echo second; sleep 0.25; echo third" }), &context)
+            .await
+            .unwrap()
+            .text;
+        assert_eq!(output, "first\nsecond\nthird\n");
+        let updates = updates.into_inner().unwrap();
+        assert!(!updates.is_empty(), "expected at least one ToolUpdate during a multi-step command");
+        assert!(updates.iter().any(|text| text.contains("first") || text.contains("second")));
     }
 }

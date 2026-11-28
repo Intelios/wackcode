@@ -598,6 +598,7 @@ impl Agents {
         let (messenger, cwd) = messenger.ok_or("Send a message in the chat first: its agents can work another round once it has run.")?;
         let context = crate::tool::ToolContext {
             call_id: String::new(),
+            tool_name: String::new(),
             cwd,
             cancel: tokio_util::sync::CancellationToken::new(),
             user: crate::tool::User::nobody(),

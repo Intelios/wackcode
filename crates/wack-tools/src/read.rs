@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -23,7 +25,7 @@ impl Tool for Read {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "read".into(),
-            description: format!("Reads a text file, or shows you a picture file (PNG, JPEG, GIF or WebP). Returns up to {MAX_LINES} lines or {} KB, whichever comes first, and says how to continue when there is more. Use offset and limit to read part of a large file.", MAX_BYTES / 1024),
+            description: format!("Reads a text file, or shows you a picture file (PNG, JPEG, GIF or WebP). Returns up to {MAX_LINES} lines or {} KB, whichever comes first, with 1-based line numbers (e.g. 42: text), and says how to continue when there is more. Omit the line-number prefix when passing old_text to edit. Use offset and limit to read part of a large file.", MAX_BYTES / 1024),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -80,24 +82,35 @@ impl Tool for Read {
         let mut end = start;
         while end < lines.len() && end - start < most {
             let line = lines[end];
-            if shown.len() + line.len() + 1 > MAX_BYTES {
+            let number = end + 1;
+            let prefix_len = digits(number) + 2;
+            if shown.len() + prefix_len + line.len() + 1 > MAX_BYTES {
                 if end == start {
                     // One line larger than a whole result: show its start rather than nothing.
-                    shown.push_str(cut(line, MAX_BYTES));
+                    let _ = write!(shown, "{number}: ");
+                    shown.push_str(cut(line, MAX_BYTES.saturating_sub(prefix_len)));
                     shown.push_str("\n[This line is too long to show in full.]\n");
                     end += 1;
                 }
                 break;
             }
-            shown.push_str(line);
-            shown.push('\n');
+            let _ = writeln!(shown, "{number}: {line}");
             end += 1;
         }
         if end < lines.len() {
-            shown.push_str(&format!("\n[Lines {}-{} of {}. Continue with offset={}.]", start + 1, end, lines.len(), end + 1));
+            let _ = write!(shown, "\n[Lines {}-{} of {}. Continue with offset={}.]", start + 1, end, lines.len(), end + 1);
         }
         Ok(shown.into())
     }
+}
+
+fn digits(mut n: usize) -> usize {
+    let mut count = 1;
+    while n >= 10 {
+        n /= 10;
+        count += 1;
+    }
+    count
 }
 
 #[cfg(test)]
@@ -124,15 +137,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reads_a_file_whole_and_in_parts() {
+    async fn reads_a_file_whole_and_in_parts_with_line_numbers() {
         let folder = tempfile::tempdir().unwrap();
         let body: String = (1..=10).map(|line| format!("line {line}\n")).collect();
+        let expected: String = (1..=10).map(|line| format!("{line}: line {line}\n")).collect();
         std::fs::write(folder.path().join("a.txt"), &body).unwrap();
         let context = context(&folder);
 
-        assert_eq!(Read.run(json!({ "path": "a.txt" }), &context).await.unwrap().text, body);
+        assert_eq!(Read.run(json!({ "path": "a.txt" }), &context).await.unwrap().text, expected);
         let part = Read.run(json!({ "path": "a.txt", "offset": 4, "limit": 2 }), &context).await.unwrap().text;
-        assert_eq!(part, "line 4\nline 5\n\n[Lines 4-5 of 10. Continue with offset=6.]");
+        assert_eq!(part, "4: line 4\n5: line 5\n\n[Lines 4-5 of 10. Continue with offset=6.]");
         assert!(Read.run(json!({ "path": "a.txt", "offset": 11 }), &context).await.unwrap_err().contains("only 10 lines"));
     }
 
@@ -144,7 +158,17 @@ mod tests {
         let shown = Read.run(json!({ "path": "big.txt" }), &context(&folder)).await.unwrap().text;
         assert!(shown.len() <= MAX_BYTES + 100);
         let next: usize = shown.rsplit_once("offset=").unwrap().1.trim_end_matches(".]").parse().unwrap();
-        assert!(shown.contains(&format!("\n{} x", next - 1)) && !shown.contains(&format!("\n{next} x")));
+        assert!(shown.contains(&format!("\n{0}: {0} x", next - 1)) && !shown.contains(&format!("\n{next}: {next} x")));
+    }
+
+    #[tokio::test]
+    async fn a_single_enormous_line_is_cut_within_max_bytes() {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("wide.txt"), "a".repeat(MAX_BYTES * 2)).unwrap();
+        let shown = Read.run(json!({ "path": "wide.txt" }), &context(&folder)).await.unwrap().text;
+        assert!(shown.starts_with("1: aaa"));
+        assert!(shown.contains("[This line is too long to show in full.]"));
+        assert!(shown.len() <= MAX_BYTES + 64);
     }
 
     #[tokio::test]

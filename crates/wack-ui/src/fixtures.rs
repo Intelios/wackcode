@@ -375,7 +375,7 @@ fn finished(conversation: &mut Conversation) {
             "old_text": "    /// Called once the body is exhausted.\n    pub fn finish(&mut self) {}",
             "new_text": "    /// Called once the body is exhausted.\n    pub fn finish(&mut self) -> Option<Event> {\n        if self.data.is_empty() {\n            return None;\n        }\n        Some(self.take_event())\n    }"
         }] }),
-        Some("Edited crates/wack-llm/src/sse.rs (1 change)."),
+        Some("Edited crates/wack-llm/src/sse.rs (1 change, +6 −1).\n@@ -72,4 +72,9 @@\n     /// Called once the body is exhausted.\n-    pub fn finish(&mut self) {}\n+    pub fn finish(&mut self) -> Option<Event> {\n+        if self.data.is_empty() {\n+            return None;\n+        }\n+        Some(self.take_event())\n+    }\n }"),
         START,
     );
     call(conversation, "bash-1", "bash", json!({ "command": "cargo test -p wack-llm sse" }), Some("test result: ok. 6 passed; 0 failed"), START);

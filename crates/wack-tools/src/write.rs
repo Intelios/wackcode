@@ -64,30 +64,8 @@ impl Tool for Write {
 /// How many lines `new` adds to `old` and removes from it: the lines outside their longest
 /// common subsequence. A change too big to compare line by line counts its whole middle.
 pub fn line_changes(old: &str, new: &str) -> (usize, usize) {
-    let old: Vec<&str> = old.lines().collect();
-    let new: Vec<&str> = new.lines().collect();
-    let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
-    let suffix = old[prefix..].iter().rev().zip(new[prefix..].iter().rev()).take_while(|(a, b)| a == b).count();
-    let (old, new) = (&old[prefix..old.len() - suffix], &new[prefix..new.len() - suffix]);
-    if old.len().saturating_mul(new.len()) > MAX_COMPARED {
-        return (new.len(), old.len());
-    }
-    // One row of the LCS table at a time.
-    let mut row = vec![0u32; new.len() + 1];
-    for a in old {
-        let mut diagonal = 0;
-        for (j, b) in new.iter().enumerate() {
-            let above = row[j + 1];
-            row[j + 1] = if a == b { diagonal + 1 } else { above.max(row[j]) };
-            diagonal = above;
-        }
-    }
-    let common = row[new.len()] as usize;
-    (new.len() - common, old.len() - common)
+    crate::diff::line_changes(old, new)
 }
-
-/// Line pairs compared at most when counting a replaced file's changes (a few milliseconds).
-const MAX_COMPARED: usize = 4_000_000;
 
 #[cfg(test)]
 mod tests {

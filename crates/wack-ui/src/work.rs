@@ -1381,9 +1381,23 @@ pub fn tool_row(tool: &ToolStep, cwd: &Path, live: bool) -> WorkRow {
             )
         }
         "edit" => {
-            let lines = edit_lines(input.as_ref());
-            let added = lines.iter().filter(|line| line.kind == LineKind::Added).count();
-            let removed = lines.iter().filter(|line| line.kind == LineKind::Removed).count();
+            let (lines, added, removed) = match ok.and_then(edit_result_lines) {
+                Some((lines, _)) => {
+                    let (added, removed) = ok.and_then(edited_counts).unwrap_or_else(|| {
+                        (
+                            lines.iter().filter(|line| line.kind == LineKind::Added).count(),
+                            lines.iter().filter(|line| line.kind == LineKind::Removed).count(),
+                        )
+                    });
+                    (lines, added, removed)
+                }
+                None => {
+                    let lines = edit_lines(input.as_ref());
+                    let added = lines.iter().filter(|line| line.kind == LineKind::Added).count();
+                    let removed = lines.iter().filter(|line| line.kind == LineKind::Removed).count();
+                    (lines, added, removed)
+                }
+            };
             (
                 "Edited",
                 Target::Code(path("path").unwrap_or_default().into()),
@@ -1402,7 +1416,18 @@ pub fn tool_row(tool: &ToolStep, cwd: &Path, live: bool) -> WorkRow {
             if let Some(how) = ok.and_then(background_note) {
                 ("Ran", target, Some(how.to_string()), Some(Detail::Output(format!("$ {}", command.trim()).into())))
             } else {
-                let output = result.map(|result| result.text.trim_end().to_string()).filter(|text| !text.is_empty() && text != "(No output.)");
+                let output = match result {
+                    Some(result) => {
+                        let text = result.text.trim_end().to_string();
+                        (!text.is_empty() && text != "(No output.)").then_some(text)
+                    }
+                    None if live => tool
+                        .progress
+                        .as_deref()
+                        .map(|text| crate::panes::tasks::plain(text).trim_end().to_string())
+                        .filter(|text| !text.is_empty()),
+                    None => None,
+                };
                 // With a description as the subject, the command heads its output.
                 let detail = match (described, output) {
                     (Some(_), Some(output)) => Some(format!("$ {}\n{}", command.trim(), tail(&output, DETAIL_LINES))),
@@ -1438,10 +1463,19 @@ pub fn tool_row(tool: &ToolStep, cwd: &Path, live: bool) -> WorkRow {
         "grep" => {
             let pattern = text_field(input, "pattern").unwrap_or("");
             let within = path("path").filter(|path| !path.is_empty() && path != ".").map(|path| format!(" in {path}")).unwrap_or_default();
+            let by_file = matches!(text_field(input, "output_mode"), Some("files_with_matches" | "count"));
             (
                 "Searched",
                 Target::Words(format!("“{pattern}”{within}").into()),
-                ok.map(|text| if text.starts_with("No matches") { "no matches".into() } else { plural(result_lines(text), "line", "lines") }),
+                ok.map(|text| {
+                    if text.starts_with("No matches") {
+                        "no matches".into()
+                    } else if by_file {
+                        plural(result_lines(text), "file", "files")
+                    } else {
+                        plural(result_lines(text), "line", "lines")
+                    }
+                }),
                 ok.filter(|text| !text.starts_with("No matches")).map(|text| Detail::Output(tail(text, DETAIL_LINES).into())),
             )
         }
@@ -1581,6 +1615,16 @@ pub fn tool_row(tool: &ToolStep, cwd: &Path, live: bool) -> WorkRow {
             None,
             ok.map(|text| Detail::Output(tail(text, DETAIL_LINES).into())),
         ),
+    };
+
+    let detail = if detail.is_none()
+        && live
+        && result.is_none()
+        && let Some(progress) = tool.progress.as_deref().map(str::trim).filter(|text| !text.is_empty())
+    {
+        Some(Detail::Output(tail(progress, DETAIL_LINES).into()))
+    } else {
+        detail
     };
 
     let (meta, detail) = match result {
@@ -1860,6 +1904,31 @@ pub(crate) fn replaced_counts(result: &str) -> Option<(usize, usize)> {
     let counts = rest.rsplit_once(", +")?.1;
     let (added, removed) = counts.split_once(" −")?;
     Some((added.parse().ok()?, removed.trim_end_matches(").").parse().ok()?))
+}
+
+/// The `+added −removed` an `edit` result reports ("Edited a.rs (1 change, +2 −1).").
+pub(crate) fn edited_counts(result: &str) -> Option<(usize, usize)> {
+    let first = result.lines().next()?;
+    let rest = first.strip_prefix("Edited ")?;
+    let counts = rest.rsplit_once(", +")?.1;
+    let (added, tail) = counts.split_once(" −")?;
+    let removed = tail.split([';', ')']).next()?;
+    Some((added.parse().ok()?, removed.parse().ok()?))
+}
+
+/// Parses the unified diff hunks returned by `edit` into line-numbered [`DiffLine`]s, returning
+/// `(lines, truncated)`. `None` for older saved sessions whose `edit` results carried no diff body.
+pub(crate) fn edit_result_lines(result: &str) -> Option<(Vec<DiffLine>, bool)> {
+    if !result.contains("\n@@ ") {
+        return None;
+    }
+    let truncated = result.lines().last().is_some_and(|line| line.starts_with("[Diff truncated:"));
+    let body = if truncated { result.rsplit_once('\n').map_or(result, |(head, _)| head) } else { result };
+    let mut lines = crate::panes::changes::parse(body);
+    if lines.first().is_some_and(|line| line.kind == LineKind::Gap && line.text.is_empty()) {
+        lines.remove(0);
+    }
+    (!lines.is_empty()).then_some((lines, truncated))
 }
 
 pub(crate) fn write_lines(content: &str) -> Vec<DiffLine> {
@@ -2289,6 +2358,7 @@ mod tests {
             input: Some(input),
             result: result.map(|(text, is_error)| ToolResult { text: text.into(), is_error, pictures: Vec::new() }),
             writing: None,
+            progress: None,
             started: None,
         }
     }
@@ -2415,6 +2485,64 @@ mod tests {
         let grep = tool_row(&tool("grep", json!({ "pattern": "finish", "path": "crates" }), Some(("No matches.", false))), cwd, false);
         assert!(matches!(&grep.target, Target::Words(words) if words.as_ref() == "“finish” in crates"));
         assert!(matches!(&grep.meta, Meta::Note(note) if note.as_ref() == "no matches"));
+        let grep_files = tool_row(
+            &tool("grep", json!({ "pattern": "finish", "output_mode": "files_with_matches" }), Some(("a.rs\nb.rs\n", false))),
+            cwd,
+            false,
+        );
+        assert!(matches!(&grep_files.meta, Meta::Note(note) if note.as_ref() == "2 files"));
+    }
+
+    #[test]
+    fn edit_unified_diff_results_supply_real_line_numbers_and_counts() {
+        let cwd = Path::new("/w");
+        let diff = "Edited src/app.rs (1 change, +2 −1; matched with normalized whitespace).\n@@ -40,4 +40,5 @@\n fn run() {\n-    old();\n+    new_a();\n+    new_b();\n }";
+        let edit = tool(
+            "edit",
+            json!({ "path": "src/app.rs", "edits": [{ "old_text": "old();", "new_text": "new_a();\nnew_b();" }] }),
+            Some((diff, false)),
+        );
+        let row = tool_row(&edit, cwd, false);
+        assert!(matches!(row.meta, Meta::Lines { added: 2, removed: 1 }));
+        let Some(Detail::Diff(sheet)) = row.detail else { panic!("expected diff detail") };
+        assert_eq!(sheet.lines[0].number, Some(40));
+        assert_eq!(sheet.lines[1].kind, LineKind::Removed);
+        assert_eq!(sheet.lines[1].number, Some(41));
+        assert_eq!(sheet.lines[2].kind, LineKind::Added);
+        assert_eq!(sheet.lines[2].number, Some(41));
+        assert_eq!(sheet.lines[3].kind, LineKind::Added);
+        assert_eq!(sheet.lines[3].number, Some(42));
+    }
+
+    #[test]
+    fn tool_update_streams_live_output_and_clears_on_result() {
+        let mut conversation = Conversation::default();
+        conversation.send("run tests", 1_000);
+        conversation.apply(
+            &wack_core::Event::ToolCall { id: "b1".into(), name: "bash".into(), input: json!({ "command": "cargo test", "description": "Run tests" }) },
+            2_000,
+        );
+        conversation.apply(
+            &wack_core::Event::ToolUpdate { id: "b1".into(), name: "bash".into(), text: "\x1b[32mrunning 3 tests\x1b[0m\n".into() },
+            2_500,
+        );
+        let live = items(&conversation, Path::new("/w"), &HashSet::new(), 3_000, &mut ReplyCache::default());
+        let Some(Item::Work(work)) = live.get(1) else { panic!("{live:?}") };
+        assert!(matches!(&work.rows[0].detail, Some(Detail::Output(text)) if text.as_ref() == "$ cargo test\nrunning 3 tests"));
+
+        conversation.apply(
+            &wack_core::Event::ToolResult { id: "b1".into(), name: "bash".into(), content: "ok".into(), is_error: false, images: Vec::new() },
+            4_000,
+        );
+        let settled = items(&conversation, Path::new("/w"), &HashSet::new(), 5_000, &mut ReplyCache::default());
+        let Some(Item::Work(work)) = settled.get(1) else { panic!("{settled:?}") };
+        assert!(matches!(&work.rows[0].detail, Some(Detail::Output(text)) if text.as_ref() == "$ cargo test\nok"));
+
+        // Non-task tools (MCP) also display transient progress while running.
+        let mut mcp = tool("mcp__docs__index", json!({}), None);
+        mcp.progress = Some("Indexing (4/10)".into());
+        let row = tool_row(&mcp, Path::new("/w"), true);
+        assert!(matches!(&row.detail, Some(Detail::Output(text)) if text.as_ref() == "Indexing (4/10)"));
     }
 
     #[test]

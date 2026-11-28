@@ -7,6 +7,7 @@
 
 mod bash;
 pub mod confine;
+mod diff;
 mod edit;
 mod find;
 mod grep;

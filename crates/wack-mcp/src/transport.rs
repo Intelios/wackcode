@@ -70,17 +70,33 @@ pub(crate) enum Failure {
 // The JSON-RPC peer: requests waiting for answers, and what the server sends unasked.
 
 type Answer = Result<Value, Failure>;
+pub(crate) type ProgressCallback = Arc<dyn Fn(Value) + Send + Sync>;
 
 pub(crate) struct Peer {
     next: AtomicU64,
     pending: Mutex<HashMap<u64, oneshot::Sender<Answer>>>,
+    progress: Mutex<HashMap<String, ProgressCallback>>,
     closed: watch::Sender<Option<String>>,
     tools_changed: AtomicBool,
 }
 
 impl Peer {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self { next: AtomicU64::new(0), pending: Mutex::new(HashMap::new()), closed: watch::channel(None).0, tools_changed: AtomicBool::new(false) })
+        Arc::new(Self {
+            next: AtomicU64::new(0),
+            pending: Mutex::new(HashMap::new()),
+            progress: Mutex::new(HashMap::new()),
+            closed: watch::channel(None).0,
+            tools_changed: AtomicBool::new(false),
+        })
+    }
+
+    pub fn register_progress(&self, token: String, callback: ProgressCallback) {
+        self.progress.lock().unwrap().insert(token, callback);
+    }
+
+    pub fn forget_progress(&self, token: &str) {
+        self.progress.lock().unwrap().remove(token);
     }
 
     pub fn register(&self) -> (u64, oneshot::Receiver<Answer>) {
@@ -117,6 +133,14 @@ impl Peer {
                 None => {
                     if method == "notifications/tools/list_changed" {
                         self.tools_changed.store(true, Ordering::SeqCst);
+                    } else if method == "notifications/progress"
+                        && let Some(params) = message.get("params")
+                        && let Some(token) = progress_token_str(params.get("progressToken"))
+                    {
+                        let callback = self.progress.lock().unwrap().get(&token).cloned();
+                        if let Some(callback) = callback {
+                            callback(params.clone());
+                        }
                     }
                     Vec::new()
                 }
@@ -145,6 +169,7 @@ impl Peer {
             true
         });
         if first {
+            self.progress.lock().unwrap().clear();
             for (_, sender) in self.pending.lock().unwrap().drain() {
                 let _ = sender.send(Err(Failure::Closed(Some(reason.clone()))));
             }
@@ -763,5 +788,36 @@ mod tests {
         peer.close("again".into());
         assert!(matches!(first.try_recv().unwrap(), Err(Failure::Closed(Some(reason))) if reason == "gone"));
         assert_eq!(peer.closed().as_deref(), Some("gone"));
+    }
+
+    #[test]
+    fn routes_progress_notifications_by_string_or_numeric_token_and_cleans_up() {
+        let peer = Peer::new();
+        let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let sink = seen.clone();
+        peer.register_progress("tok-1".into(), Arc::new(move |params| sink.lock().unwrap().push(params)));
+        let sink = seen.clone();
+        peer.register_progress("42".into(), Arc::new(move |params| sink.lock().unwrap().push(params)));
+
+        assert!(peer.receive(json!({ "jsonrpc": "2.0", "method": "notifications/progress", "params": { "progressToken": "tok-1", "progress": 1, "total": 4, "message": "Scanning" } })).is_empty());
+        assert!(peer.receive(json!({ "jsonrpc": "2.0", "method": "notifications/progress", "params": { "progressToken": 42, "progress": 50 } })).is_empty());
+        assert!(peer.receive(json!({ "jsonrpc": "2.0", "method": "notifications/progress", "params": { "progressToken": "other", "progress": 9 } })).is_empty());
+        assert_eq!(seen.lock().unwrap().len(), 2);
+
+        peer.forget_progress("tok-1");
+        peer.receive(json!({ "jsonrpc": "2.0", "method": "notifications/progress", "params": { "progressToken": "tok-1", "progress": 2 } }));
+        assert_eq!(seen.lock().unwrap().len(), 2);
+
+        peer.close("done".into());
+        peer.receive(json!({ "jsonrpc": "2.0", "method": "notifications/progress", "params": { "progressToken": 42, "progress": 99 } }));
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+}
+
+fn progress_token_str(value: Option<&Value>) -> Option<String> {
+    match value? {
+        Value::String(text) if !text.is_empty() => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
     }
 }

@@ -1,7 +1,6 @@
 //! `ask_user_question`: a structured question the model can put to the user mid-task.
 //!
-//! Ported from version 2 (itself adapted from `@narumitw/pi-plan-mode` v0.58.3, MIT). The schema
-//! and every text the model reads are version 2's, word for word.
+//! Ported from version 2 (itself adapted from `@narumitw/pi-plan-mode` v0.58.3, MIT).
 //!
 //! - Every outcome is an ordinary result, never an error: an invalid call, nobody to ask, and a
 //!   dismissed card each tell the model what to do instead.
@@ -234,7 +233,7 @@ impl Tool for AskUserQuestion {
             hint: "ask the user structured multiple-choice questions when a decision is ambiguous".into(),
             guidelines: vec![
                 "Ask about decisions the code cannot resolve, with 2–4 options and your recommendation first. Never ask whether an agreed plan is OK.".into(),
-                "Use ask_user_question for important choices the codebase cannot answer: approach, scope, UX preferences. Each question needs 2-4 mutually exclusive options; the user can always answer with free-form text instead.".into(),
+                "Use ask_user_question for important choices the codebase cannot answer: approach, scope, UX preferences. Each question needs 2-4 mutually exclusive options and must stand on its own, since the user may see only the question card rather than earlier text or tool output; the user can always answer with free-form text instead.".into(),
                 "Do not use ask_user_question for facts discoverable from the repository, trivial decisions, or confirmations of an obvious next step.".into(),
             ],
             ends_run: false,

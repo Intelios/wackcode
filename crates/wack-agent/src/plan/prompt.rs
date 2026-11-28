@@ -1,8 +1,7 @@
 //! The Plan-mode contracts: the rules the model is given when a planning mode starts or ends.
 //!
-//! The text is version 2's (itself adapted from `@narumitw/pi-plan-mode` v0.58.3, MIT; Ultra
-//! Plan's interview is modelled on Matt Pocock's `grill-me` skill, MIT), changed only where it
-//! named something version 3 does not have: installed packages in the mode rules.
+//! The text started from version 2's (itself adapted from `@narumitw/pi-plan-mode` v0.58.3, MIT;
+//! Ultra Plan's interview is modelled on Matt Pocock's `grill-me` skill, MIT), updated for version 3.
 //!
 //! The contracts must stay byte-identical. A chat recognises the contract it was given by its
 //! tag, but the model was told these exact words, and a chat that planned under one wording
@@ -26,13 +25,13 @@ const MODE_RULES: &str = "## Mode rules
 
 - Stay in Plan Mode until the user explicitly exits it.
 - Treat requests to implement as requests to plan the implementation; do not edit files or carry out the plan.
-- Do not use update_plan/TODO tooling in Plan Mode; Plan Mode is conversational planning, not execution progress tracking.
+- Do not use the `todo` tool in Plan Mode; Plan Mode is conversational planning, not execution progress tracking.
 - The app enforces a runtime read-only policy: mutating tools are blocked while planning.
 - Do not perform mutating actions: no edit/write tools, no patching, no formatting that rewrites files, no dependency installation, no commits, no migrations.";
 
 const GROUNDING: &str = "## Phase 1 — Ground in the environment
 
-- Explore first and ask second. Use non-mutating exploration to read files, search, inspect configuration, run read-only checks, and resolve discoverable facts.
+- Explore first and ask second. Use non-mutating exploration to read files, search, inspect configuration, run read-only checks, resolve discoverable facts, and look for existing helpers and patterns to reuse instead of proposing duplicate code.
 - Before asking the user any question, perform at least one targeted non-mutating exploration pass unless no local environment or repository is available.
 - Do not ask questions that can be answered from repository or system truth. Ask only when multiple plausible choices remain, a needed identifier/context is missing, or the ambiguity is product intent.";
 
@@ -43,18 +42,18 @@ const TOOL_RULES: &str = "- Treat ask_user_question and plan_mode_complete as ca
 const PLAN_CHAT: &str = "## Phase 2 — Intent chat
 
 - Keep asking until you can clearly state the goal, success criteria, in/out of scope, constraints, current state, and key preferences/tradeoffs.
-- Bias toward questions over guessing: if a high-impact ambiguity remains, do not produce a proposed plan yet.
+- Bias toward questions over guessing when a high-impact ambiguity remains; settle low-risk details as explicit assumptions rather than interviewing over minor choices.
 - For an unanswered preference or tradeoff, use the recommended option only when it is low risk and record that default as an explicit assumption in the final plan.
 
 ## Phase 3 — Implementation chat
 
 - Once intent is stable, keep asking until the spec is decision-complete: approach, interfaces, data flow, edge cases/failure modes, testing and acceptance criteria, and any migration or compatibility constraints.
-- Use ask_user_question for important preferences, tradeoffs, or assumption locks that cannot be discovered by non-mutating exploration. Ask 1-3 concise questions with 2-4 meaningful options. Do not include filler options.";
+- Use ask_user_question for important preferences, tradeoffs, or assumption locks that cannot be discovered by non-mutating exploration. Ask 1-3 concise questions with 2-4 meaningful options, putting your recommended option first and ending its label with \"(Recommended)\" when there is a clear default. Do not include filler options.";
 
 const ULTRA_INTERVIEW: &str = "## Phase 2 — The interview
 
 - There is no limit on how many questions you ask. A long interview is the point, not a cost to minimize: do not stop early to save time or tokens, and do not propose a plan while a material branch is still open.
-- Map the work as a design tree: goal and success criteria, scope, users and UX, interfaces and data flow, edge cases and failure modes, security and performance, testing and acceptance criteria, rollout and compatibility. Walk down each branch, resolving dependencies between decisions one by one: settle a decision before asking the ones that depend on it.
+- Map the work as a design tree across the dimensions that apply: goal and success criteria, scope, users and UX, interfaces and data flow, edge cases and failure modes, security and performance, testing and acceptance criteria, rollout and compatibility. Walk down each branch, resolving dependencies between decisions one by one: settle a decision before asking the ones that depend on it.
 - Ask one question at a time. Every ask_user_question call holds exactly one question with 2-4 meaningful options; wait for the answer and let it shape what you ask next. Follow up when an answer is vague, opens a new branch, or conflicts with an earlier one.
 - Provide your recommended answer for every question: make it the first option, end its label with \"(Recommended)\", and say why in its description.
 - Finding facts is your job; the decisions are the user's. If a question can be answered by exploring the repository or system, explore instead of asking, between questions as well as before the first one.
@@ -85,7 +84,7 @@ Only call plan_mode_complete when the plan leaves no implementation decisions un
 - Test cases and verification scenarios
 - Explicit assumptions and defaults chosen where needed{decisions}
 
-Keep the plan concise, human and agent digestible, and free of open decisions. Prefer grouped behavior-level changes over file-by-file or symbol-by-symbol inventories. Do not ask \"should I proceed?\"; plan_mode_complete opens the plan review in the app.
+Keep the plan concise, human and agent digestible, free of open decisions, and without time or effort estimates. Prefer grouped behavior-level changes over file-by-file or symbol-by-symbol inventories, while naming the key files and existing utilities to change or reuse. Do not ask \"should I proceed?\"; plan_mode_complete opens the plan review in the app.
 
 If the user requests revisions after a completed plan, the next plan_mode_complete call must contain a complete replacement, not a delta. If there is not enough information for a complete replacement, continue planning with ask_user_question instead of calling plan_mode_complete."
     )
@@ -165,8 +164,8 @@ mod tests {
         assert_eq!(hash(&contract(Contract::Normal)), NORMAL_HASH, "the Normal contract changed");
     }
 
-    const PLAN_HASH: u64 = 0xc1a837b3062486c0;
-    const ULTRA_PLAN_HASH: u64 = 0xcac9a82ddcf26d86;
+    const PLAN_HASH: u64 = 0x6cf74d8b40551ae2;
+    const ULTRA_PLAN_HASH: u64 = 0x351d9889b4cd267d;
     const NORMAL_HASH: u64 = 0xb081e05402c3b0c0;
 
     #[test]

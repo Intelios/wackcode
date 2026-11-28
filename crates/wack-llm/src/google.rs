@@ -13,6 +13,7 @@ use crate::{
     Block, Delta, DeltaSink, Effort, LlmError, Message, Request, Response, Role, StopReason, Usage, WireFormat,
     compat::{Compat, GeminiThinking},
     error::ErrorKind,
+    model::synthetic_call_id,
 };
 
 const SKIP_THOUGHT_SIGNATURE: &str = "skip_thought_signature_validator";
@@ -135,42 +136,41 @@ fn encode_message<'a>(
             let mut call_meta: HashMap<&str, CallMeta<'a>> = HashMap::new();
             let mut has_any_signature = false;
             for block in &message.content {
-                match block {
-                    Block::Thinking { signature: Some(sig), .. } if !sig.is_empty() => {
-                        has_any_signature = true;
-                    }
-                    Block::Opaque { format: WireFormat::GoogleGenerativeAi, value } => {
-                        match value["type"].as_str() {
-                            Some("call_meta") => {
-                                if let Some(call_id) = value["call_id"].as_str() {
-                                    let signature = value["signature"].as_str().filter(|s| !s.is_empty());
-                                    if signature.is_some() {
-                                        has_any_signature = true;
-                                    }
-                                    call_meta.insert(
-                                        call_id,
-                                        CallMeta {
-                                            signature,
-                                            server_id: value["server_id"].as_bool().unwrap_or(false),
-                                        },
-                                    );
-                                }
-                            }
-                            Some("text_signature")
-                                if value["signature"].as_str().is_some_and(|s| !s.is_empty()) =>
-                            {
-                                has_any_signature = true;
-                            }
-                            Some("part")
-                                if value["part"]["thoughtSignature"].as_str().is_some_and(|s| !s.is_empty())
-                                    || value["part"]["thought_signature"].as_str().is_some_and(|s| !s.is_empty()) =>
-                            {
-                                has_any_signature = true;
-                            }
-                            _ => {}
+                if let Block::Opaque { format: WireFormat::GoogleGenerativeAi, value } = block {
+                    match value["type"].as_str() {
+                        Some("thought_signature")
+                            if value["signature"].as_str().is_some_and(|s| !s.is_empty()) =>
+                        {
+                            has_any_signature = true;
                         }
+                        Some("call_meta") => {
+                            if let Some(call_id) = value["call_id"].as_str() {
+                                let signature = value["signature"].as_str().filter(|s| !s.is_empty());
+                                if signature.is_some() {
+                                    has_any_signature = true;
+                                }
+                                call_meta.insert(
+                                    call_id,
+                                    CallMeta {
+                                        signature,
+                                        server_id: value["server_id"].as_bool().unwrap_or(false),
+                                    },
+                                );
+                            }
+                        }
+                        Some("text_signature")
+                            if value["signature"].as_str().is_some_and(|s| !s.is_empty()) =>
+                        {
+                            has_any_signature = true;
+                        }
+                        Some("part")
+                            if value["part"]["thoughtSignature"].as_str().is_some_and(|s| !s.is_empty())
+                                || value["part"]["thought_signature"].as_str().is_some_and(|s| !s.is_empty()) =>
+                        {
+                            has_any_signature = true;
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
 
@@ -178,10 +178,17 @@ fn encode_message<'a>(
             let mut attached_call_sig = false;
             for (index, block) in message.content.iter().enumerate() {
                 match block {
-                    Block::Thinking { text, signature: Some(sig) } if !sig.is_empty() => {
-                        parts.push(json!({ "text": text, "thought": true, "thoughtSignature": sig }));
-                    }
+                    // Display-only reasoning (including Anthropic-signed thinking from another turn)
+                    // is never replayed to Gemini; Gemini's own signed thoughts ride in `Opaque`.
                     Block::Thinking { .. } => {}
+                    Block::Opaque { format: WireFormat::GoogleGenerativeAi, value }
+                        if value["type"] == "thought_signature" =>
+                    {
+                        if let Some(sig) = value["signature"].as_str().filter(|s| !s.is_empty()) {
+                            let text = value["text"].as_str().unwrap_or_default();
+                            parts.push(json!({ "text": text, "thought": true, "thoughtSignature": sig }));
+                        }
+                    }
                     Block::Text { text } if !text.is_empty() => {
                         let mut part = json!({ "text": text });
                         if let Some(Block::Opaque { format: WireFormat::GoogleGenerativeAi, value }) =
@@ -320,7 +327,6 @@ enum Piece {
 #[derive(Default)]
 pub struct Decoder {
     pieces: Vec<Piece>,
-    next_call: usize,
     finish: Option<String>,
     usage: Option<Usage>,
 }
@@ -383,11 +389,7 @@ impl Decoder {
             } else if let Some(fc) = part.get("functionCall").filter(|fc| fc.is_object()) {
                 let name = fc["name"].as_str().unwrap_or_default().to_string();
                 let server_id = fc["id"].as_str().filter(|id| !id.is_empty()).map(str::to_string);
-                let id = server_id.clone().unwrap_or_else(|| {
-                    let index = self.next_call;
-                    self.next_call += 1;
-                    format!("call_{index}")
-                });
+                let id = server_id.clone().unwrap_or_else(synthetic_call_id);
                 let input = fc.get("args").cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
                 deltas(Delta::ToolStart { id: id.clone(), name: name.clone() });
                 deltas(Delta::ToolInput { id: id.clone(), json: input.to_string() });
@@ -432,8 +434,14 @@ impl Decoder {
         for piece in self.pieces {
             match piece {
                 Piece::Thinking { text, signature } => {
-                    if !text.is_empty() || signature.is_some() {
-                        content.push(Block::Thinking { text, signature });
+                    if !text.is_empty() {
+                        content.push(Block::Thinking { text: text.clone(), signature: None });
+                    }
+                    if let Some(signature) = signature {
+                        content.push(Block::Opaque {
+                            format: WireFormat::GoogleGenerativeAi,
+                            value: json!({ "type": "thought_signature", "text": text, "signature": signature }),
+                        });
                     }
                 }
                 Piece::Text { text, signature } => {
@@ -551,6 +559,18 @@ data: {"candidates":[{"content":{"role":"model","parts":[]},"finishReason":"STOP
         assert_eq!(response.stop, StopReason::ToolUse);
         assert_eq!(collected.text(), "Reading README.");
         assert_eq!(response.usage, Some(Usage { input: 40, output: 40, cache_read: 80, cache_write: 0 }));
+        // The second function call had no server id, so the decoder gave it a unique synthetic id.
+        let synthetic_id = response
+            .message
+            .tool_uses()
+            .find_map(|(id, name, _)| (name == "ls").then(|| id.to_string()))
+            .expect("synthetic id for ls");
+        assert_ne!(synthetic_id, "fc_1");
+        // Gemini thought signatures live in Opaque blocks, never in Block::Thinking.signature.
+        assert!(response.message.content.iter().any(|block| matches!(
+            block,
+            Block::Thinking { text, signature: None } if text == "Checking file."
+        )));
 
         let next = Request {
             model: "gemini-4-argon".into(),
@@ -568,7 +588,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[]},"finishReason":"STOP
                             images: vec![Image::new("image/png", "AAAA").labelled("shot.png")],
                         },
                         Block::ToolResult {
-                            tool_use_id: "call_0".into(),
+                            tool_use_id: synthetic_id,
                             content: "denied".into(),
                             is_error: true,
                             images: vec![],
@@ -652,5 +672,113 @@ data: {"candidates":[{"content":{"role":"model","parts":[]},"finishReason":"STOP
         let err_event = json!([{ "error": { "status": "RESOURCE_EXHAUSTED", "message": "Rate limit exceeded" } }]);
         let err = Decoder::default().event(&err_event, &|_| {}).unwrap_err();
         assert_eq!(err.kind, ErrorKind::RateLimited);
+    }
+
+    #[test]
+    fn claude_and_gemini_thinking_signatures_never_cross_formats() {
+        // 1. Gemini -> Claude: Gemini's thoughtSignature must never replay into Anthropic Messages.
+        let gemini_stream = r#"data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Gemini thought.","thought":true,"thoughtSignature":"gemini-sig"},{"text":"Done."}]},"finishReason":"STOP"}]}
+
+"#;
+        let mut decoder = Decoder::default();
+        for event in testing::events(gemini_stream) {
+            decoder.event(&event, &|_| {}).unwrap();
+        }
+        let gemini_msg = decoder.finish().unwrap().message;
+        let to_claude = Request {
+            model: "claude-opus-4-6".into(),
+            system: vec![],
+            messages: vec![Message::user("hi"), gemini_msg, Message::user("continue")],
+            tools: vec![],
+            max_output_tokens: None,
+            output_limit: None,
+            effort: Some(Effort::High),
+            session_id: None,
+        };
+        let claude_compat = Compat::resolve(WireFormat::AnthropicMessages, "https://api.anthropic.com", "claude-opus-4-6");
+        let claude_body = crate::anthropic::body(&to_claude, &claude_compat);
+        let assistant_blocks = claude_body["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(assistant_blocks, &[json!({ "type": "text", "text": "Done." })]);
+
+        // 2. Claude -> Gemini: Anthropic's thinking signature must never replay into Gemini AND
+        // must not suppress `skip_thought_signature_validator` on Claude's tool call.
+        let to_gemini = Request {
+            model: "gemini-3-pro".into(),
+            system: vec![],
+            messages: vec![
+                Message::user("check"),
+                Message {
+                    role: Role::Assistant,
+                    content: vec![
+                        Block::Thinking { text: "Claude thought.".into(), signature: Some("anthropic-sig".into()) },
+                        Block::ToolUse { id: "toolu_1".into(), name: "read".into(), input: json!({"path": "a.rs"}) },
+                    ],
+                },
+                Message {
+                    role: Role::User,
+                    content: vec![Block::ToolResult {
+                        tool_use_id: "toolu_1".into(),
+                        content: "fn main() {}".into(),
+                        is_error: false,
+                        images: vec![],
+                    }],
+                },
+            ],
+            tools: vec![],
+            max_output_tokens: None,
+            output_limit: None,
+            effort: None,
+            session_id: None,
+        };
+        let gemini_body = body(&to_gemini, &compat("gemini-3-pro"));
+        let model_parts = gemini_body["contents"][1]["parts"].as_array().unwrap();
+        assert_eq!(model_parts.len(), 1, "Anthropic thinking block must not be replayed to Gemini");
+        assert_eq!(model_parts[0]["functionCall"]["name"], "read");
+        assert_eq!(model_parts[0]["thoughtSignature"], SKIP_THOUGHT_SIGNATURE);
+    }
+
+    #[test]
+    fn multi_turn_gemini_calls_without_server_ids_do_not_collide() {
+        let decode_call = |name: &str| {
+            let stream = format!(
+                "data: {{\"candidates\":[{{\"content\":{{\"role\":\"model\",\"parts\":[{{\"functionCall\":{{\"name\":\"{name}\",\"args\":{{}}}}}}]}},\"finishReason\":\"STOP\"}}]}}\n\n"
+            );
+            let mut decoder = Decoder::default();
+            for event in testing::events(&stream) {
+                decoder.event(&event, &|_| {}).unwrap();
+            }
+            decoder.finish().unwrap().message
+        };
+        let turn1 = decode_call("read");
+        let turn2 = decode_call("bash");
+        let id1 = turn1.tool_uses().next().unwrap().0.to_string();
+        let id2 = turn2.tool_uses().next().unwrap().0.to_string();
+        assert_ne!(id1, id2, "synthetic ids across turns must never collide");
+
+        let req = Request {
+            model: "gemini-3-pro".into(),
+            system: vec![],
+            messages: vec![
+                Message::user("start"),
+                turn1,
+                Message {
+                    role: Role::User,
+                    content: vec![Block::ToolResult { tool_use_id: id1, content: "file".into(), is_error: false, images: vec![] }],
+                },
+                turn2,
+                Message {
+                    role: Role::User,
+                    content: vec![Block::ToolResult { tool_use_id: id2, content: "ok".into(), is_error: false, images: vec![] }],
+                },
+            ],
+            tools: vec![],
+            max_output_tokens: None,
+            output_limit: None,
+            effort: None,
+            session_id: None,
+        };
+        let built = body(&req, &compat("gemini-3-pro"));
+        assert_eq!(built["contents"][2]["parts"][0]["functionResponse"]["name"], "read");
+        assert_eq!(built["contents"][4]["parts"][0]["functionResponse"]["name"], "bash");
     }
 }

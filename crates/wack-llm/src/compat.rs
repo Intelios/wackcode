@@ -112,7 +112,9 @@ impl Compat {
         } else {
             None
         };
-        let replay_tool_call_extra_content = !openai_first_party;
+        let is_gemini_model = normalized_bare(model).contains("gemini");
+        let replay_tool_call_extra_content =
+            !openai_first_party && (vertex_openai || gemini_openai || is_gemini_model);
 
         let gemini_thinking = detect_gemini_thinking(model);
         let gemini_inject_skip_signature_for_foreign_calls = gemini_thinking == GeminiThinking::Level;
@@ -278,6 +280,12 @@ mod tests {
         let mg = Compat::resolve(WireFormat::OpenaiChat, garden, "deepseek-r1");
         assert!(mg.supports_stream_options);
         assert!(mg.replay_reasoning_content);
+        assert!(!mg.replay_tool_call_extra_content);
+
+        // Gemini on a third-party gateway still replays Google extra_content; non-Gemini models do not.
+        assert!(Compat::resolve(WireFormat::OpenaiChat, "https://openrouter.ai/api/v1", "google/gemini-3-pro").replay_tool_call_extra_content);
+        assert!(!Compat::resolve(WireFormat::OpenaiChat, "https://api.deepseek.com/v1", "deepseek-reasoner").replay_tool_call_extra_content);
+        assert!(!Compat::resolve(WireFormat::OpenaiChat, "http://localhost:11434/v1", "qwen3").replay_tool_call_extra_content);
     }
 
     #[test]

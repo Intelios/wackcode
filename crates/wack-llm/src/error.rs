@@ -37,9 +37,22 @@ impl LlmError {
 
     /// Sorts an HTTP failure. `detail` is the provider's own message, when it sent one.
     pub fn from_status(status: u16, detail: &str, retry_after: Option<Duration>) -> Self {
+        Self::from_status_with_code(status, None, detail, retry_after)
+    }
+
+    /// Sorts an HTTP failure when the provider also sent a structured error `code` or `type`
+    /// (for example OpenAI's HTTP 429 `insufficient_quota`, which is non-retryable).
+    pub fn from_status_with_code(
+        status: u16,
+        code: Option<&str>,
+        detail: &str,
+        retry_after: Option<Duration>,
+    ) -> Self {
         let detail = detail.trim();
         let kind = if is_context_overflow(status, detail) {
             ErrorKind::ContextOverflow
+        } else if is_quota_exhausted(code, detail) {
+            ErrorKind::Invalid
         } else {
             match status {
                 401 | 403 => ErrorKind::Auth,
@@ -64,7 +77,7 @@ impl LlmError {
     pub fn from_stream(error_type: &str, detail: &str) -> Self {
         let kind = if is_context_overflow(400, detail) {
             ErrorKind::ContextOverflow
-        } else if error_type.eq_ignore_ascii_case("insufficient_quota") {
+        } else if is_quota_exhausted(Some(error_type), detail) {
             ErrorKind::Invalid
         } else {
             match error_type.to_ascii_lowercase().as_str() {
@@ -86,6 +99,26 @@ impl std::fmt::Display for LlmError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.message)
     }
+}
+
+/// Billing or credit exhaustion that retrying cannot fix (distinct from temporary RPM/TPM rate
+/// limits such as Google's `RESOURCE_EXHAUSTED`).
+fn is_quota_exhausted(code: Option<&str>, detail: &str) -> bool {
+    if code.is_some_and(|code| code.eq_ignore_ascii_case("insufficient_quota")) {
+        return true;
+    }
+    let detail = detail.to_ascii_lowercase();
+    [
+        "insufficient_quota",
+        "exceeded your current quota",
+        "credit balance is too low",
+        "out of credits",
+        "insufficient balance",
+        "insufficient credits",
+        "billing hard limit",
+    ]
+    .iter()
+    .any(|needle| detail.contains(needle))
 }
 
 fn is_context_overflow(status: u16, detail: &str) -> bool {
@@ -148,6 +181,32 @@ mod tests {
         assert_eq!(LlmError::from_stream("UNAVAILABLE", "busy").kind, ErrorKind::Unavailable);
         assert_eq!(LlmError::from_stream("UNAUTHENTICATED", "bad key").kind, ErrorKind::Auth);
         assert_eq!(LlmError::from_stream("insufficient_quota", "out of credits").kind, ErrorKind::Invalid);
+    }
+
+    #[test]
+    fn quota_exhaustion_429_is_not_retried_while_rate_limits_still_retry() {
+        let openai_quota = LlmError::from_status_with_code(
+            429,
+            Some("insufficient_quota"),
+            "You exceeded your current quota, please check your plan and billing details.",
+            None,
+        );
+        assert_eq!(openai_quota.kind, ErrorKind::Invalid);
+        assert!(!openai_quota.retryable());
+
+        let credits = LlmError::from_status(429, "Your credit balance is too low to access the API.", None);
+        assert_eq!(credits.kind, ErrorKind::Invalid);
+        assert!(!credits.retryable());
+
+        // Temporary per-minute quota limits (Google RESOURCE_EXHAUSTED) remain retryable.
+        let gemini_rpm = LlmError::from_status_with_code(
+            429,
+            Some("RESOURCE_EXHAUSTED"),
+            "Quota exceeded for quota metric 'Generate Content API requests per minute'",
+            None,
+        );
+        assert_eq!(gemini_rpm.kind, ErrorKind::RateLimited);
+        assert!(gemini_rpm.retryable());
     }
 
     #[test]

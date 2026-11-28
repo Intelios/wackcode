@@ -14,7 +14,7 @@ use crate::{
     anthropic::tool_input,
     compat::{Compat, MaxTokensField},
     error::ErrorKind,
-    model::format_tool_error,
+    model::{format_tool_error, synthetic_call_id},
 };
 
 pub fn body(request: &Request, compat: &Compat) -> Value {
@@ -321,10 +321,10 @@ impl Decoder {
             content.push(Block::Text { text: self.text });
         }
         let mut called = false;
-        for (index, call) in self.calls {
+        for (_index, call) in self.calls {
             called = true;
-            // Some servers send no call id; the pairing with its result still needs one.
-            let id = if call.id.is_empty() { format!("call_{index}") } else { call.id };
+            // Some servers send no call id; the pairing with its result still needs a unique one.
+            let id = if call.id.is_empty() { synthetic_call_id() } else { call.id };
             content.push(Block::ToolUse { id: id.clone(), name: call.name, input: tool_input(&call.arguments) });
             if let Some(extra) = call.extra_content {
                 content.push(Block::Opaque {
@@ -464,9 +464,11 @@ data: [DONE]
         assert_eq!(calls[0]["extra_content"], json!({"google": {"thought_signature": "Sig=="}}));
         assert!(calls[1].get("extra_content").is_none());
 
-        // Switching to api.openai.com drops extra_content so OpenAI never rejects it.
+        // Switching to api.openai.com or a non-Gemini OpenAI-compat server drops extra_content.
         let openai = body(&next, &compat("https://api.openai.com/v1", "gpt-5"));
         assert!(openai["messages"][1]["tool_calls"][0].get("extra_content").is_none());
+        let deepseek = body(&next, &compat("https://api.deepseek.com/v1", "deepseek-reasoner"));
+        assert!(deepseek["messages"][1]["tool_calls"][0].get("extra_content").is_none());
     }
 
     #[test]

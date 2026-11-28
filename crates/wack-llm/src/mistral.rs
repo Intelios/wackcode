@@ -18,7 +18,7 @@ use crate::{
     anthropic::tool_input,
     chat::decode_typed_content,
     error::ErrorKind,
-    model::format_tool_error,
+    model::{format_tool_error, synthetic_call_id},
 };
 
 pub fn body(request: &Request) -> Value {
@@ -311,9 +311,9 @@ impl Decoder {
             content.push(Block::Text { text: self.text });
         }
         let mut called = false;
-        for (index, call) in self.calls {
+        for (_index, call) in self.calls {
             called = true;
-            let id = if call.id.is_empty() { hash_base62_9(&format!("call_{index}"), 0) } else { call.id };
+            let id = if call.id.is_empty() { hash_base62_9(&synthetic_call_id(), 0) } else { call.id };
             content.push(Block::ToolUse { id, name: call.name, input: tool_input(&call.arguments) });
         }
         let stop = match finish.as_str() {

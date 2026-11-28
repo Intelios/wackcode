@@ -65,8 +65,9 @@ pub enum Block {
     Text {
         text: String,
     },
-    /// The model's reasoning as shown to the user. `signature` is the provider's proof that lets
-    /// the block be sent back; without one it is display-only and never replayed.
+    /// The model's reasoning as shown to the user. `signature` is Anthropic's cryptographic proof
+    /// that lets the block be sent back to Anthropic Messages; other wire formats keep their own
+    /// replay tokens in [`Block::Opaque`] so signatures never cross formats.
     Thinking {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -230,6 +231,25 @@ pub(crate) fn format_tool_error(content: &str) -> String {
     } else {
         format!("[Tool error]\n{content}")
     }
+}
+
+/// Generates a unique fallback tool-call id when a provider (notably native Gemini) omits one on a
+/// streamed function call. Combines a monotonic counter with a randomized per-call prefix so ids
+/// never collide across turns, parallel sub-agents, or app restarts.
+pub(crate) fn synthetic_call_id() -> String {
+    use std::{
+        collections::hash_map::RandomState,
+        hash::{BuildHasher, Hasher},
+        sync::atomic::{AtomicU64, Ordering},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(seq);
+    hasher.write_u64(nanos);
+    format!("call_{:012x}_{seq:x}", hasher.finish() & 0xFFFF_FFFF_FFFF)
 }
 
 /// What arrives while a response streams. The finished blocks come back in the [`Response`].

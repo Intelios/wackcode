@@ -339,7 +339,13 @@ impl Provider for HttpProvider {
         if !status.is_success() {
             let retry_after = parse_retry_after(reply.headers(), SystemTime::now());
             let text = reply.text().await.unwrap_or_default();
-            return Err(self.fail(LlmError::from_status(status.as_u16(), &error_detail(&text), retry_after)));
+            let code = error_code(&text);
+            return Err(self.fail(LlmError::from_status_with_code(
+                status.as_u16(),
+                code.as_deref(),
+                &error_detail(&text),
+                retry_after,
+            )));
         }
 
         let mut decoder = match self.format {
@@ -542,6 +548,22 @@ fn network(error: reqwest::Error) -> LlmError {
     LlmError::new(ErrorKind::Network, message)
 }
 
+/// The structured error code or type from a JSON error body, when the provider sent one
+/// (for example OpenAI's `error.code = "insufficient_quota"` or Google's `error.status`).
+fn error_code(body: &str) -> Option<String> {
+    let json = serde_json::from_str::<Value>(body).ok()?;
+    let root = json.as_array().and_then(|arr| arr.first()).unwrap_or(&json);
+    root["error"]["code"]
+        .as_str()
+        .or(root["error"]["type"].as_str())
+        .or(root["error"]["status"].as_str())
+        .or(root["code"].as_str())
+        .or(root["type"].as_str())
+        .map(str::trim)
+        .filter(|code| !code.is_empty())
+        .map(str::to_string)
+}
+
 /// The provider's own words from an error body, whichever shape it used (including Google's
 /// array-wrapped streaming errors `[{"error": {"message": ...}}]`).
 fn error_detail(body: &str) -> String {
@@ -734,6 +756,20 @@ mod tests {
         let provider = HttpProvider::new(WireFormat::OpenaiResponses, &address, "key").unwrap();
         let error = stream_with_retry(&provider, &request(), &|_| {}, &|_| {}).await.unwrap_err();
         assert_eq!(error.kind, ErrorKind::ContextOverflow);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_insufficient_quota_429_is_not_retried() {
+        let body = r#"{"error":{"message":"Out of credits.","type":"insufficient_quota","code":"insufficient_quota"}}"#;
+        let reply = format!(
+            "HTTP/1.1 429 Too Many Requests\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let (address, seen) = serve(vec![reply]).await;
+        let provider = HttpProvider::new(WireFormat::OpenaiChat, &address, "key").unwrap();
+        let error = stream_with_retry(&provider, &request(), &|_| {}, &|_| {}).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid);
         assert_eq!(seen.lock().unwrap().len(), 1);
     }
 

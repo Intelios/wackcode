@@ -138,13 +138,13 @@ const PROGRESS_BYTES: usize = 8 * 1024;
 /// Never resolves on its own: dropped as soon as the command finishes or moves to the background.
 async fn relay_progress(task: &Task, context: &ToolContext<'_>) {
     let mut updates = task.output_updates();
-    let mut last_bytes = *updates.borrow();
+    let mut last_bytes = 0u64;
     loop {
-        if updates.changed().await.is_err() {
-            std::future::pending::<()>().await;
-        }
         let now = *updates.borrow_and_update();
         if now == last_bytes {
+            if updates.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
             continue;
         }
         last_bytes = now;
@@ -420,5 +420,30 @@ mod tests {
         let updates = updates.into_inner().unwrap();
         assert!(!updates.is_empty(), "expected at least one ToolUpdate during a multi-step command");
         assert!(updates.iter().any(|text| text.contains("first") || text.contains("second")));
+    }
+
+    #[tokio::test]
+    async fn relay_progress_emits_output_already_printed_before_subscription() {
+        let folder = tempfile::tempdir().unwrap();
+        let updates = std::sync::Mutex::new(Vec::<String>::new());
+        let sink = |event: wack_agent::Event| {
+            if let wack_agent::Event::ToolUpdate { text, .. } = event {
+                updates.lock().unwrap().push(text);
+            }
+        };
+        let context = ToolContext::with_events(folder.path().to_path_buf(), "b2", "bash", &sink);
+        let task = context.tasks.start(folder.path(), "echo initial-burst; sleep 60", "", Kind::Shell, None).unwrap();
+        // Wait until the initial output is already recorded before `relay_progress` even subscribes.
+        for _ in 0..100 {
+            if task.output().contains("initial-burst") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(task.output().contains("initial-burst"));
+        let _ = tokio::time::timeout(Duration::from_millis(80), relay_progress(&task, &context)).await;
+        context.tasks.terminate_all();
+        let updates = updates.into_inner().unwrap();
+        assert!(updates.iter().any(|text| text.contains("initial-burst")), "expected already-buffered output to emit, got {updates:?}");
     }
 }

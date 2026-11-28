@@ -114,10 +114,17 @@ pub(crate) fn glob_matches(matcher: &GlobMatcher, pattern: &str, relative: &Path
     if pattern.contains('/') { matcher.is_match(relative) } else { relative.file_name().is_some_and(|name| matcher.is_match(name)) }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HitLine {
+    Before,
+    Match,
+    After,
+}
+
 struct FileHit {
     name: String,
-    /// `(is_match, formatted_line)` for `Content` mode; empty for `FilesWithMatches`/`Count`.
-    lines: Vec<(bool, String)>,
+    /// `(kind, formatted_line)` for `Content` mode; empty for `FilesWithMatches`/`Count`.
+    lines: Vec<(HitLine, String)>,
     /// Number of matching lines in this file (1 in `FilesWithMatches` since scanning stops early).
     matches: usize,
     /// True if this single file stopped mid-file because it reached `limit` or `MAX_BYTES`.
@@ -223,7 +230,7 @@ fn search(input: &Input, root: &Path, cancel: &CancellationToken) -> Result<Stri
             let added_bytes: usize = match mode {
                 OutputMode::Content => hit.lines.iter().map(|(_, line)| line.len() + 1).sum(),
                 OutputMode::FilesWithMatches => hit.name.len() + 1,
-                OutputMode::Count => hit.name.len() + 16,
+                OutputMode::Count => hit.name.len() + 2 + digits(hit.matches) + 1,
             };
             let truncated = hit.truncated_in_file;
             hits.lock().unwrap().push(hit);
@@ -319,7 +326,7 @@ fn search_file(
             Ok((matches > 0).then(|| FileHit { name: name.to_string(), lines: Vec::new(), matches, truncated_in_file: false }))
         }
         OutputMode::Content => {
-            let mut out_lines: Vec<(bool, String)> = Vec::new();
+            let mut out_lines: Vec<(HitLine, String)> = Vec::new();
             let mut bytes = 0usize;
             let mut matches = 0usize;
             let mut truncated_in_file = false;
@@ -353,28 +360,28 @@ fn search_file(
                     }
                     let first_to_print = before.front().map_or(line_num, |(n, _)| *n);
                     if context > 0 && last_printed > 0 && first_to_print > last_printed + 1 {
-                        out_lines.push((false, "--".to_string()));
+                        out_lines.push((HitLine::Before, "--".to_string()));
                         bytes += 3;
                     }
                     while let Some((n, ctx_text)) = before.pop_front() {
                         let formatted = format!("{name}-{n}- {ctx_text}");
                         bytes += formatted.len() + 1;
-                        out_lines.push((false, formatted));
+                        out_lines.push((HitLine::Before, formatted));
                     }
                     let formatted = format!("{name}:{line_num}: {}", cut(&text, MAX_LINE_BYTES));
                     bytes += formatted.len() + 1;
-                    out_lines.push((true, formatted));
+                    out_lines.push((HitLine::Match, formatted));
                     last_printed = line_num;
                     after_remaining = context;
                 } else if after_remaining > 0 {
                     if bytes <= byte_limit {
                         let formatted = format!("{name}-{line_num}- {}", cut(&text, MAX_LINE_BYTES));
                         bytes += formatted.len() + 1;
-                        out_lines.push((false, formatted));
+                        out_lines.push((HitLine::After, formatted));
                         last_printed = line_num;
                     }
                     after_remaining -= 1;
-                } else if context > 0 {
+                } else if context > 0 && matches < match_limit {
                     if before.len() == context {
                         before.pop_front();
                     }
@@ -398,6 +405,15 @@ fn shrink_if_huge(buf: &mut Vec<u8>) {
         buf.clear();
         buf.shrink_to(4_096);
     }
+}
+
+fn digits(mut n: usize) -> usize {
+    let mut count = 1;
+    while n >= 10 {
+        n /= 10;
+        count += 1;
+    }
+    count
 }
 
 fn format_hits(hits: Vec<FileHit>, mode: OutputMode, context: usize, limit: usize, walker_stopped: bool) -> String {
@@ -448,20 +464,15 @@ fn format_hits(hits: Vec<FileHit>, mode: OutputMode, context: usize, limit: usiz
                     out.push_str("--\n");
                 }
                 let mut hit_cap = false;
-                for (is_match, line) in hit.lines {
-                    if is_match && (shown >= limit || out.len() > MAX_BYTES) {
-                        stopped_early = true;
-                        hit_cap = true;
-                        break;
-                    }
-                    if out.len() > MAX_BYTES {
+                for (kind, line) in hit.lines {
+                    if (shown >= limit && kind != HitLine::After) || out.len() > MAX_BYTES {
                         stopped_early = true;
                         hit_cap = true;
                         break;
                     }
                     out.push_str(&line);
                     out.push('\n');
-                    if is_match {
+                    if kind == HitLine::Match {
                         shown += 1;
                     }
                 }
@@ -553,6 +564,22 @@ mod tests {
 
         let limited = grep(&folder, json!({ "pattern": "parse", "limit": 1 })).await;
         assert!(limited.starts_with("src/main.rs:2:") && limited.contains("[Stopped at 1 matches."));
+    }
+
+    #[tokio::test]
+    async fn mid_file_limit_with_context_omits_dangling_separator_and_before_context() {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("a.txt"), "hit a1\na2\na3\n").unwrap();
+        std::fs::write(
+            folder.path().join("b.txt"),
+            "b1\nb2\nb3\nb4\nhit b5\nb6\nb7\nb8\nb9\nb10\nb11\nb12\nb13\nb14\nb15\nb16\nb17\nb18\nb19\nhit b20\n",
+        )
+        .unwrap();
+        let out = grep(&folder, json!({ "pattern": "hit", "context": 2, "limit": 2 })).await;
+        assert_eq!(
+            out,
+            "a.txt:1: hit a1\na.txt-2- a2\na.txt-3- a3\n--\nb.txt-3- b3\nb.txt-4- b4\nb.txt:5: hit b5\nb.txt-6- b6\nb.txt-7- b7\n\n[Stopped at 2 matches. Narrow the pattern or path, or set a higher limit.]"
+        );
     }
 
     #[tokio::test]

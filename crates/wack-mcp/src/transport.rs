@@ -758,6 +758,14 @@ impl SseLink {
     }
 }
 
+fn progress_token_str(value: Option<&Value>) -> Option<String> {
+    match value? {
+        Value::String(text) if !text.is_empty() => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -811,13 +819,5 @@ mod tests {
         peer.close("done".into());
         peer.receive(json!({ "jsonrpc": "2.0", "method": "notifications/progress", "params": { "progressToken": 42, "progress": 99 } }));
         assert_eq!(seen.lock().unwrap().len(), 2);
-    }
-}
-
-fn progress_token_str(value: Option<&Value>) -> Option<String> {
-    match value? {
-        Value::String(text) if !text.is_empty() => Some(text.clone()),
-        Value::Number(number) => Some(number.to_string()),
-        _ => None,
     }
 }

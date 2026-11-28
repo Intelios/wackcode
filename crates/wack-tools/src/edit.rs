@@ -219,7 +219,7 @@ impl Normalized {
                 Some(nl) => (&rest[..nl], 1),
                 None => (rest, 0),
             };
-            let trimmed = line.trim_end_matches([' ', '\t']);
+            let trimmed = line.trim_end_matches(|ch| is_horizontal_ws(ch, typography));
             for (rel, ch) in trimmed.char_indices() {
                 let mapped = if typography { normalize_char(ch) } else { ch };
                 let orig_start = pos + rel;
@@ -256,31 +256,46 @@ impl Normalized {
         if needle.is_empty() {
             return Ok(None);
         }
-        let mut found = self.text.match_indices(&needle);
-        let Some((norm_start, _)) = found.next() else {
+        // If `old` did not end with `\n` and had trailing horizontal whitespace stripped from its
+        // final line, a match is only valid when its end actually sits at end-of-line in `original`
+        // (so `"foo "` never falsely matches `"foo"` inside `"foo_bar"`).
+        let trimmed_final_tail = !old.ends_with('\n') && old.chars().next_back().is_some_and(|ch| is_horizontal_ws(ch, typography));
+        let mut matches = self.text.match_indices(&needle).filter_map(|(norm_start, _)| {
+            let norm_end = norm_start + needle.len();
+            let orig_start = self.starts[norm_start];
+            let mut orig_end = self.ends[norm_end - 1];
+            let ends_at_nl = original[..orig_end].ends_with('\n');
+            if !ends_at_nl || trimmed_final_tail {
+                let line_rest = &original[orig_end..];
+                let to_nl = line_rest.find('\n').unwrap_or(line_rest.len());
+                let at_eol = line_rest[..to_nl].chars().all(|ch| is_horizontal_ws(ch, typography));
+                if trimmed_final_tail && !at_eol {
+                    return None;
+                }
+                // If the match reached the end of the non-whitespace content on its last line,
+                // absorb any trailing horizontal whitespace on that line so none is left dangling.
+                if at_eol {
+                    orig_end += to_nl;
+                }
+            }
+            Some((orig_start, orig_end))
+        });
+        let Some(first) = matches.next() else {
             return Ok(None);
         };
-        let more = found.count();
+        let more = matches.count();
         if more > 0 {
             return Err(format!(
                 "Edit {number}: old_text matched {} places after {label}. Add surrounding lines so it matches only once.",
                 more + 1
             ));
         }
-        let norm_end = norm_start + needle.len();
-        let orig_start = self.starts[norm_start];
-        let mut orig_end = self.ends[norm_end - 1];
-        // If the match reached the end of the non-whitespace content on its last line, absorb any
-        // trailing horizontal whitespace on that line so none is left dangling after replacement.
-        if !original[..orig_end].ends_with('\n') {
-            let line_rest = &original[orig_end..];
-            let to_nl = line_rest.find('\n').unwrap_or(line_rest.len());
-            if line_rest[..to_nl].bytes().all(|byte| byte == b' ' || byte == b'\t') {
-                orig_end += to_nl;
-            }
-        }
-        Ok(Some((orig_start, orig_end)))
+        Ok(Some(first))
     }
+}
+
+fn is_horizontal_ws(ch: char, typography: bool) -> bool {
+    matches!(ch, ' ' | '\t') || (typography && normalize_char(ch) == ' ')
 }
 
 fn normalize_char(ch: char) -> char {
@@ -391,6 +406,31 @@ mod tests {
         let curly_twice = "let a = “same”;\nlet b = “same”;\n";
         assert!(apply(curly_twice, &[change("\"same\"", "\"x\"")]).unwrap_err().contains("matched 2 places"));
         assert!(apply("a\nb\n", &[change("   ", "x")]).unwrap_err().contains("was not found"));
+    }
+
+    #[test]
+    fn trailing_space_in_old_text_never_matches_mid_line_and_nbsp_trims_in_fuzzy_tier() {
+        // Trailing space in `old_text` must not strip and corrupt an identifier prefix mid-line.
+        let original = "fn foo_bar() {}\nfn baz() {}\n";
+        assert!(apply(original, &[change("foo ", "qux ")]).unwrap_err().contains("was not found"));
+        assert!(apply("fn a() {}\nbar\n", &[change("fn a() {}\n   ", "fn a() {}\n")]).unwrap_err().contains("was not found"));
+
+        // When a match genuinely sits at end-of-line, trailing space still matches cleanly.
+        let at_eol = "fn foo_bar() {}\nfoo\n";
+        let applied = apply(at_eol, &[change("foo ", "qux")]).unwrap();
+        assert_eq!(applied.match_kind, MatchKind::TrailingWhitespace);
+        assert_eq!(applied.content, "fn foo_bar() {}\nqux\n");
+
+        // Tier 3 strips and absorbs trailing NBSP just like ASCII spaces.
+        let with_nbsp = "let a = “hi”;\u{00A0}\nlet b = 2;\n";
+        let applied = apply(with_nbsp, &[change("let a = \"hi\";", "let a = \"bye\";")]).unwrap();
+        assert_eq!(applied.match_kind, MatchKind::Fuzzy);
+        assert_eq!(applied.content, "let a = \"bye\";\nlet b = 2;\n");
+
+        let nbsp_multiline = "hello\u{00A0}\nworld\n";
+        let applied = apply(nbsp_multiline, &[change("hello\nworld", "hi\nworld")]).unwrap();
+        assert_eq!(applied.match_kind, MatchKind::Fuzzy);
+        assert_eq!(applied.content, "hi\nworld\n");
     }
 
     #[test]

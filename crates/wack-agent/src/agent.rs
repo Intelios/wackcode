@@ -110,6 +110,9 @@ pub struct Settings {
     /// Ask the model to end each commit message it writes with a `Co-authored-by` trailer naming
     /// the active model and WackCode Agent (`prompt::co_author_trailer`).
     pub commit_attribution: bool,
+    /// Stable identifier for this conversation, forwarded on provider requests for prompt-cache
+    /// routing (OpenAI `prompt_cache_key`) and gateway session affinity (OpenCode `x-opencode-session`).
+    pub session_id: Option<String>,
 }
 
 pub enum Verdict {
@@ -733,6 +736,7 @@ impl Agent {
             max_output_tokens: None,
             output_limit: self.settings.output_limit,
             effort: self.settings.effort,
+            session_id: self.settings.session_id.clone(),
         };
         images::prepare(&mut request.messages, self.settings.accepts_images);
         for feature in &self.features {
@@ -752,6 +756,7 @@ impl Agent {
             max_output_tokens: None,
             output_limit: None,
             effort: None,
+            session_id: None,
         };
         for feature in &self.features {
             feature.before_request(&mut request);
@@ -1031,6 +1036,7 @@ mod tests {
                 ultra_prompt: None,
                 compaction_prompt: None,
                 commit_attribution: false,
+                session_id: None,
             };
             let registry = Arc::new(Registry::new(kit.tools()).unwrap());
             let provider = Arc::new(ScriptedProvider::new(Vec::new()));
@@ -1161,6 +1167,7 @@ mod tests {
             ultra_prompt: None,
             compaction_prompt: None,
             commit_attribution: false,
+            session_id: None,
         };
         let agent = Agent::new(
             Arc::new(provider.clone()),
@@ -1692,6 +1699,7 @@ mod tests {
             ultra_prompt: None,
             compaction_prompt: None,
             commit_attribution: false,
+            session_id: None,
         };
         let session = Session::open(&path).unwrap();
         assert_eq!(session.cwd(), cwd);
@@ -1991,6 +1999,7 @@ mod tests {
                 ultra_prompt: None,
                 compaction_prompt: None,
                 commit_attribution: false,
+                session_id: None,
             };
             let agent = Agent::new(Arc::new(provider.clone()), Arc::new(Registry::new(tools).unwrap()), session, &Profile::code(), settings);
             kit.attach(agent)
@@ -2210,6 +2219,7 @@ mod tests {
                 ultra_prompt: None,
                 compaction_prompt: None,
                 commit_attribution: attribution,
+                session_id: None,
             };
             let mut agent = Agent::new(
                 Arc::new(provider.clone()),

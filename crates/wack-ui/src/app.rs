@@ -4234,6 +4234,11 @@ impl AppState {
         self.form_changed(cx);
     }
 
+    pub fn set_model_format(&mut self, index: usize, format: Option<WireFormat>, cx: &mut Context<Self>) {
+        self.form.set_model_format(index, format);
+        self.form_changed(cx);
+    }
+
     pub fn remove_model_row(&mut self, index: usize, cx: &mut Context<Self>) {
         self.form.remove_model(index);
         self.watch_form(cx);
@@ -4245,7 +4250,8 @@ impl AppState {
     pub fn save_connection(&mut self, cx: &mut Context<Self>) {
         let editing = self.form.editing.clone();
         let has_saved_key = editing.as_deref().is_some_and(|id| self.store.has_key(id));
-        let (new, key) = match self.form.read(cx, !has_saved_key) {
+        let is_local = wack_core::is_local_url(self.form.address.read(cx).text());
+        let (new, key) = match self.form.read(cx, !has_saved_key && !is_local) {
             Ok(described) => described,
             Err(message) => {
                 self.form.error = Some(message.into());

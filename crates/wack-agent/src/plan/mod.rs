@@ -582,6 +582,7 @@ mod tests {
             max_output_tokens: None,
             output_limit: None,
             effort: None,
+            session_id: None,
         };
         plan.before_request(&mut request);
         let texts: Vec<String> = request.messages.iter().map(Message::text).collect();
@@ -607,6 +608,7 @@ mod tests {
             max_output_tokens: None,
             output_limit: None,
             effort: None,
+            session_id: None,
         };
         custom.before_request(&mut custom_request);
         let custom_texts: Vec<String> = custom_request.messages.iter().map(Message::text).collect();

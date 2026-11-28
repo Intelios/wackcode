@@ -271,6 +271,7 @@ pub fn request_with(
         max_output_tokens: Some(8_000),
         output_limit: None,
         effort: None,
+        session_id: None,
     }
 }
 

@@ -60,6 +60,7 @@ fn settings(model: &str) -> Settings {
         ultra_prompt: None,
         compaction_prompt: None,
         commit_attribution: false,
+        session_id: None,
     }
 }
 
@@ -648,6 +649,58 @@ async fn fresh_subagents_omit_commit_attribution_while_conversation_copies_keep_
     let copy_child = &child.requests()[1];
     assert_eq!(copy_child.system, parent_provider.requests()[0].system);
     assert!(copy_child.system[1].text.contains("Co-authored-by: parent-model (WackCode)"));
+}
+
+#[tokio::test]
+async fn session_id_is_inherited_by_conversation_copies_and_scoped_for_fresh_children() {
+    let folder = tempfile::tempdir().unwrap();
+    let session = Session::create(&folder.path().join("sessions/chat-1.jsonl"), folder.path()).unwrap();
+    let agents = Agents::new();
+    let child = ScriptedProvider::new([say("Explored."), say("Copied.")]);
+    let parent_provider = ScriptedProvider::new([
+        call(&[("p1", AGENT, json!({ "agent": "explore", "description": "Explore", "prompt": "Look" }))]),
+        call(&[("p2", AGENT, json!({ "description": "Copy", "prompt": "Check", "with_conversation": true }))]),
+        say("Done."),
+    ]);
+    let setup = AgentsSetup {
+        catalog: definition::builtins(),
+        delegation: Delegation::Auto,
+        chat: ChildModel {
+            provider: Arc::new(child.clone()),
+            settings: Settings { session_id: Some("chat-parent".into()), ..settings("chat-model") },
+            recorder: None,
+        },
+        helper: None,
+        agents: agents.clone(),
+        child_prompt: None,
+        crew: None,
+    };
+    let kit = Kit::new(&session, Some(AgentMode::Build), false, None).with_agents(&session, setup);
+    let mut tools: Vec<Arc<dyn Tool>> = vec![Arc::new(Look)];
+    tools.extend(kit.tools());
+    tools.extend(kit.agent_tools(&tools));
+    let parent_settings = Settings { session_id: Some("chat-parent".into()), ..settings("parent-model") };
+    let agent = Agent::new(
+        Arc::new(parent_provider.clone()),
+        Arc::new(Registry::new(tools).unwrap()),
+        session,
+        &Profile::code(),
+        parent_settings,
+    );
+    let mut agent = kit.attach(agent);
+    assert_eq!(agent.run("Go", &Control::new(), &|_| {}).await, Ok(Outcome::Done));
+
+    assert_eq!(parent_provider.requests()[0].session_id.as_deref(), Some("chat-parent"));
+    assert_eq!(
+        child.requests()[0].session_id.as_deref(),
+        Some("chat-1/a1"),
+        "fresh sub-agents get their own session id"
+    );
+    assert_eq!(
+        child.requests()[1].session_id.as_deref(),
+        Some("chat-parent"),
+        "conversation copies inherit the parent's session id so the prompt cache holds"
+    );
 }
 
 #[tokio::test]

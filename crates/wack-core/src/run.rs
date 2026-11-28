@@ -143,7 +143,7 @@ impl Store {
             .and_then(|id| self.project(id))
             .ok_or("This chat's project is no longer in WackCode.")?;
         let resolved = self.resolve_chat(chat)?;
-        let provider = self.provider(&resolved.connection)?;
+        let provider = self.provider_for(&resolved.connection, Some(&resolved.model))?;
         let usage = self.usage_recorder(&resolved.connection, &chat.id, &project.path);
         let children = self.child_model(&resolved, &chat.id, &project.path)?;
         // A Team whose crew is gone stops the send rather than run on some other model.
@@ -169,6 +169,7 @@ impl Store {
                 ultra_prompt: prompts.ultra.clone(),
                 compaction_prompt: prompts.compaction.clone(),
                 commit_attribution: self.git_config().commit_attribution,
+                session_id: Some(chat.id.clone()),
             },
             prompts,
             mode: chat.mode,
@@ -195,7 +196,7 @@ impl Store {
     /// area's memory and MCP servers, and none of the coding features.
     fn chat_area_setup(&self, chat: &Chat) -> Result<RunSetup, String> {
         let resolved = self.resolve_chat(chat)?;
-        let provider = self.provider(&resolved.connection)?;
+        let provider = self.provider_for(&resolved.connection, Some(&resolved.model))?;
         let scratch = self.scratch_folder(chat);
         std::fs::create_dir_all(&scratch).map_err(|error| format!("Could not make the chat's scratchpad: {error}"))?;
         let mcp_folder = self.chat_area_folder()?;
@@ -218,6 +219,7 @@ impl Store {
                 ultra_prompt: prompts.ultra.clone(),
                 compaction_prompt: prompts.compaction.clone(),
                 commit_attribution: false,
+                session_id: Some(chat.id.clone()),
             },
             prompts,
             mode: AgentMode::Build,
@@ -515,6 +517,7 @@ mod tests {
                 ultra_prompt: None,
                 compaction_prompt: None,
                 commit_attribution: false,
+                session_id: None,
             },
             prompts: PromptOverrides::default(),
             mode: AgentMode::Build,
@@ -869,6 +872,7 @@ mod tests {
                         efforts: vec![crate::Reasoning::Off, crate::Reasoning::High],
                         accepts_images: true,
                         max_output: None,
+                        format: None,
                     }],
                 },
                 "k",

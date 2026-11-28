@@ -1,29 +1,36 @@
-//! Anthropic's Messages API (`anthropic-version: 2026-10-21`).
+//! Anthropic's Messages API (`anthropic-version: 2026-10-21` on first-party adaptive models,
+//! `2023-06-01` on older budget-thinking models and third-party proxies).
 //!
-//! Sampling parameters are never sent: this API version rejects them. Reasoning is requested as
-//! adaptive thinking with an effort level, the only form current models accept.
+//! Sampling parameters are never sent: modern API versions reject them and extended thinking
+//! forbids non-default temperature. Reasoning adapts automatically between adaptive thinking
+//! (Claude 4.6+, 5.x) and budget-based thinking (Claude 3.7, 4, 4.1, 4.5, and non-Claude proxies).
 
 use serde_json::{Map, Value, json};
 
 use crate::{
     Block, Delta, DeltaSink, Effort, LlmError, Message, Request, Response, Role, StopReason, Usage, WireFormat,
+    compat::{AnthropicThinking, Compat},
     error::ErrorKind,
 };
 
-pub const VERSION: &str = "2026-10-21";
+pub const VERSION_MODERN: &str = "2026-10-21";
+pub const VERSION_COMPAT: &str = "2023-06-01";
 const DEFAULT_MAX_TOKENS: u32 = 32_000;
+const MIN_BUDGET_TOKENS: u32 = 1_024;
 const SEARCH_TOOL: &str = "tool_search_tool_bm25_20251119";
 
-/// Builds the request. `first_party` is true for Anthropic's own endpoint, which gets the newer
-/// request fields (automatic caching, eager tool input, tool search). A proxy or another host
-/// speaking this format gets only fields that have been part of it for years, since an unknown
-/// field is usually refused outright.
-pub fn body(request: &Request, first_party: bool) -> Value {
+/// Builds the request. `compat.anthropic_first_party` is true for Anthropic's own endpoint, which
+/// gets the newer request fields (automatic caching, eager tool input, tool search). A proxy or
+/// another host speaking this format gets only fields that have been part of it for years, since
+/// an unknown field is usually refused outright.
+pub fn body(request: &Request, compat: &Compat) -> Value {
+    let first_party = compat.anthropic_first_party;
     let mut body = Map::new();
     body.insert("model".into(), json!(request.model));
     // The API needs a cap; a model that writes less than the default would refuse it.
-    let max_tokens = request.output_cap(Some(request.max_output_tokens.unwrap_or(DEFAULT_MAX_TOKENS)));
-    body.insert("max_tokens".into(), json!(max_tokens));
+    let mut max_tokens = request
+        .output_cap(Some(request.max_output_tokens.unwrap_or(DEFAULT_MAX_TOKENS)))
+        .unwrap_or(DEFAULT_MAX_TOKENS);
     body.insert("stream".into(), json!(true));
     let cache = json!({ "type": "ephemeral" });
     if first_party {
@@ -63,11 +70,37 @@ pub fn body(request: &Request, first_party: bool) -> Value {
     }
 
     if let Some(effort) = request.effort {
-        // Messages has no minimal effort: its lowest is low.
-        let effort = if effort == Effort::Minimal { Effort::Low } else { effort };
-        body.insert("thinking".into(), json!({ "type": "adaptive", "display": "summarized" }));
-        body.insert("output_config".into(), json!({ "effort": effort.as_str() }));
+        match compat.anthropic_thinking {
+            AnthropicThinking::Adaptive => {
+                // Messages has no minimal effort: its lowest is low.
+                let effort = if effort == Effort::Minimal { Effort::Low } else { effort };
+                let thinking = if compat.anthropic_summarized_display {
+                    json!({ "type": "adaptive", "display": "summarized" })
+                } else {
+                    json!({ "type": "adaptive" })
+                };
+                body.insert("thinking".into(), thinking);
+                body.insert("output_config".into(), json!({ "effort": effort.as_str() }));
+            }
+            AnthropicThinking::Budget => {
+                let target = budget_for(effort);
+                // Small explicit caps (e.g. titles) still need max_tokens > budget_tokens when
+                // the model requires reasoning; raise up to the model's output ceiling.
+                if let Some(asked) = request.max_output_tokens
+                    && max_tokens <= MIN_BUDGET_TOKENS
+                {
+                    max_tokens = request
+                        .output_cap(Some(target.saturating_add(asked)))
+                        .unwrap_or(target.saturating_add(asked));
+                }
+                if max_tokens > MIN_BUDGET_TOKENS {
+                    let budget = target.min(max_tokens.saturating_sub(MIN_BUDGET_TOKENS)).max(MIN_BUDGET_TOKENS);
+                    body.insert("thinking".into(), json!({ "type": "enabled", "budget_tokens": budget }));
+                }
+            }
+        }
     }
+    body.insert("max_tokens".into(), json!(max_tokens));
 
     let mut messages: Vec<Value> = request.messages.iter().filter_map(message).collect();
     // Marks the end of the conversation so far, which the next request will share.
@@ -78,6 +111,16 @@ pub fn body(request: &Request, first_party: bool) -> Value {
     }
     body.insert("messages".into(), Value::Array(messages));
     Value::Object(body)
+}
+
+fn budget_for(effort: Effort) -> u32 {
+    match effort {
+        Effort::Minimal => 1_024,
+        Effort::Low => 2_048,
+        Effort::Medium => 8_192,
+        Effort::High => 16_384,
+        Effort::Xhigh | Effort::Max => 24_576,
+    }
 }
 
 fn message(message: &Message) -> Option<Value> {
@@ -299,26 +342,36 @@ mod tests {
             max_output_tokens: None,
             output_limit: None,
             effort: Some(Effort::High),
+            session_id: None,
         }
+    }
+
+    fn first_party(model: &str) -> Compat {
+        Compat::resolve(WireFormat::AnthropicMessages, "https://api.anthropic.com", model)
+    }
+
+    fn proxy(model: &str) -> Compat {
+        Compat::resolve(WireFormat::AnthropicMessages, "https://proxy.example", model)
     }
 
     #[test]
     fn the_cap_is_the_default_unless_the_model_writes_less() {
-        assert_eq!(body(&request(), true)["max_tokens"], DEFAULT_MAX_TOKENS);
+        let compat = first_party("claude-opus-5-5");
+        assert_eq!(body(&request(), &compat)["max_tokens"], DEFAULT_MAX_TOKENS);
         let small = Request { output_limit: Some(8_192), ..request() };
-        assert_eq!(body(&small, true)["max_tokens"], 8_192);
+        assert_eq!(body(&small, &compat)["max_tokens"], 8_192);
         let large = Request { output_limit: Some(128_000), ..request() };
-        assert_eq!(body(&large, true)["max_tokens"], DEFAULT_MAX_TOKENS);
+        assert_eq!(body(&large, &compat)["max_tokens"], DEFAULT_MAX_TOKENS);
         let compaction = Request { max_output_tokens: Some(8_000), output_limit: Some(4_096), ..request() };
-        assert_eq!(body(&compaction, true)["max_tokens"], 4_096);
+        assert_eq!(body(&compaction, &compat)["max_tokens"], 4_096);
     }
 
     #[test]
     fn body_defers_tools_only_with_native_search() {
-        let native = body(&request(), true);
+        let native = body(&request(), &first_party("claude-opus-5-5"));
         assert_eq!(native["tools"][1]["defer_loading"], true);
         assert_eq!(native["tools"][2]["type"], SEARCH_TOOL);
-        assert_eq!(native["thinking"]["type"], "adaptive");
+        assert_eq!(native["thinking"], json!({ "type": "adaptive", "display": "summarized" }));
         assert_eq!(native["output_config"]["effort"], "high");
         assert!(native.get("temperature").is_none());
 
@@ -326,14 +379,42 @@ mod tests {
         assert_eq!(native["cache_control"]["type"], "ephemeral");
         assert!(native["system"][0].get("cache_control").is_none());
 
-        // Another host gets the long-standing form: explicit cache marks and no newer fields.
-        let plain = body(&request(), false);
+        // Another host gets explicit cache marks, no newer fields, and no `display` knob.
+        let plain = body(&request(), &proxy("claude-opus-5-5"));
         assert!(plain["tools"][1].get("defer_loading").is_none());
         assert!(plain["tools"][0].get("eager_input_streaming").is_none());
         assert_eq!(plain["tools"].as_array().unwrap().len(), 2);
         assert!(plain.get("cache_control").is_none());
         assert_eq!(plain["system"][0]["cache_control"]["type"], "ephemeral");
         assert_eq!(plain["messages"][0]["content"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(plain["thinking"], json!({ "type": "adaptive" }));
+        assert_eq!(plain["output_config"]["effort"], "high");
+    }
+
+    #[test]
+    fn older_claude_models_use_budget_thinking_with_safe_max_tokens() {
+        let req = Request { model: "claude-sonnet-4-5-20250929".into(), ..request() };
+        let built = body(&req, &first_party(&req.model));
+        assert_eq!(built["thinking"], json!({ "type": "enabled", "budget_tokens": 16_384 }));
+        assert!(built.get("output_config").is_none());
+        assert_eq!(built["max_tokens"], 32_000);
+
+        // Small output_limit clamps budget strictly below max_tokens.
+        let capped = Request { output_limit: Some(8_192), ..req.clone() };
+        let built = body(&capped, &first_party(&capped.model));
+        assert_eq!(built["max_tokens"], 8_192);
+        assert_eq!(built["thinking"]["budget_tokens"], 7_168);
+
+        // A small explicit max_output_tokens (e.g. titles) bumps max_tokens above the budget.
+        let title = Request { max_output_tokens: Some(256), effort: Some(Effort::Minimal), ..req.clone() };
+        let built = body(&title, &first_party(&title.model));
+        assert_eq!(built["max_tokens"], 1_280);
+        assert_eq!(built["thinking"]["budget_tokens"], 1_024);
+
+        // Hard output_limit <= 1024 omits thinking rather than sending an invalid budget.
+        let tiny = Request { output_limit: Some(1_024), effort: Some(Effort::Minimal), ..req };
+        let built = body(&tiny, &first_party(&tiny.model));
+        assert!(built.get("thinking").is_none());
     }
 
     #[test]
@@ -347,7 +428,7 @@ mod tests {
                 Block::ToolUse { id: "t1".into(), name: "read".into(), input: Value::String("{\"pa".into()) },
             ],
         });
-        let body = body(&request, false);
+        let body = body(&request, &proxy(&request.model));
         let content = body["messages"][1]["content"].as_array().unwrap();
         assert_eq!(content.len(), 1);
         assert_eq!(content[0]["input"], json!({}));
@@ -365,7 +446,7 @@ mod tests {
                 Block::ToolResult { tool_use_id: "t3".into(), content: String::new(), is_error: false, images: vec![image] },
             ],
         });
-        let body = body(&request, true);
+        let body = body(&request, &first_party(&request.model));
         let content = &body["messages"][1]["content"];
         assert_eq!(content[0]["content"][0], json!({"type": "text", "text": "Shot."}));
         assert_eq!(content[0]["content"][1]["type"], "image");

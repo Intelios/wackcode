@@ -82,6 +82,7 @@ pub fn request_with(model: &Model, opening: &str, system: Option<&str>) -> Reque
         max_output_tokens: Some(MAX_OUTPUT_TOKENS),
         output_limit: model.output_limit(),
         effort: effort(model),
+        session_id: None,
     }
 }
 

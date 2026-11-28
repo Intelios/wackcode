@@ -688,6 +688,15 @@ pub struct ToggleModelEffort {
     pub effort: Reasoning,
 }
 
+/// Settings › Providers: sets or clears one model's wire-format override (`None` inherits the
+/// connection's format).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = wackcode, no_json)]
+pub struct SetModelFormat {
+    pub index: usize,
+    pub format: Option<WireFormat>,
+}
+
 /// Switches a connection on or off. Off keeps its key and models, out of the model menu.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = wackcode, no_json)]

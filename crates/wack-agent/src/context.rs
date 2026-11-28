@@ -231,6 +231,7 @@ mod tests {
             max_output_tokens: None,
             output_limit: None,
             effort: None,
+            session_id: None,
         }
     }
 

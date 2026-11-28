@@ -1,19 +1,22 @@
-//! The one HTTP client behind all three wire formats, and the provider's own model list
+//! The one HTTP client behind all five wire formats, and the provider's own model list
 //! (Settings › Providers' Fetch models).
 
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::HashSet,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use async_trait::async_trait;
 use futures::StreamExt;
 use serde_json::Value;
 
 use crate::{
-    DeltaSink, LlmError, Provider, Request, Response, WireFormat, anthropic, chat, error::ErrorKind, responses,
-    sse::SseParser,
+    DeltaSink, LlmError, Provider, Request, Response, WireFormat, anthropic, chat, compat::Compat, error::ErrorKind,
+    google, mistral, responses, sse::SseParser,
 };
 
 /// A provider reached over HTTP. It holds the key in memory for as long as it lives and puts it
-/// nowhere but the request's authorization header.
+/// nowhere but the request's authorization header (omitted altogether when empty, for local servers).
 pub struct HttpProvider {
     format: WireFormat,
     base_url: String,
@@ -43,17 +46,51 @@ impl HttpProvider {
         })
     }
 
-    fn url(&self) -> String {
-        match self.format {
+    /// The resolved base URL this provider sends requests to.
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// The wire format this provider speaks.
+    pub fn format(&self) -> WireFormat {
+        self.format
+    }
+
+    fn url(&self, model: &str) -> Result<String, LlmError> {
+        Ok(match self.format {
             WireFormat::AnthropicMessages if self.base_url.ends_with("/v1") => format!("{}/messages", self.base_url),
             WireFormat::AnthropicMessages => format!("{}/v1/messages", self.base_url),
             WireFormat::OpenaiResponses => format!("{}/responses", self.base_url),
             WireFormat::OpenaiChat => format!("{}/chat/completions", self.base_url),
-        }
+            WireFormat::MistralConversations if self.base_url.ends_with("/v1") => {
+                format!("{}/chat/completions", self.base_url)
+            }
+            WireFormat::MistralConversations => format!("{}/v1/chat/completions", self.base_url),
+            WireFormat::GoogleGenerativeAi => {
+                let mut url = reqwest::Url::parse(&self.base_url)
+                    .map_err(|_| LlmError::new(ErrorKind::Invalid, "Enter a valid base URL."))?;
+                if url.query().is_some() {
+                    return Err(LlmError::new(
+                        ErrorKind::Invalid,
+                        "Google base URLs cannot include query parameters. Remove the query and enter any API key in the API key field.",
+                    ));
+                }
+                let bare = model.trim().strip_prefix("models/").unwrap_or(model.trim());
+                let encoded = encode_path_segment(bare);
+                let path = format!("{}/models/{encoded}:streamGenerateContent", url.path().trim_end_matches('/'));
+                url.set_path(&path);
+                url.set_fragment(None);
+                url.set_query(Some("alt=sse"));
+                url.to_string()
+            }
+        })
     }
 
     fn host_is(&self, host: &str) -> bool {
-        reqwest::Url::parse(&self.base_url).ok().and_then(|url| url.host_str().map(|h| h == host)).unwrap_or(false)
+        reqwest::Url::parse(&self.base_url)
+            .ok()
+            .and_then(|url| url.host_str().map(|h| h.eq_ignore_ascii_case(host)))
+            .unwrap_or(false)
     }
 
     /// Removes the key from text that may be shown or stored, in case a server echoes it back.
@@ -67,19 +104,37 @@ impl HttpProvider {
     }
 }
 
+/// Percent-encodes characters that would break a URL path segment while leaving normal model-id
+/// characters (`a-z`, `A-Z`, `0-9`, `-`, `_`, `.`, `~`) readable.
+fn encode_path_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 /// The most a model list may be: a long gateway's is a few hundred kilobytes.
 const LIST_CAP: usize = 8 * 1024 * 1024;
-/// Anthropic pages its list; this many pages is far past any real one.
+/// Anthropic and Google page their lists; this many pages is far past any real one.
 const LIST_PAGES: usize = 20;
 
 impl HttpProvider {
     /// Where the provider lists its models, beside the address chat requests go to. Anthropic's
-    /// sits behind `/v1`, which its base address leaves out, as [`Self::url`] does.
+    /// and Mistral's sit behind `/v1`, which their base addresses leave out, as [`Self::url`] does.
     fn models_url(&self) -> String {
         match self.format {
-            WireFormat::AnthropicMessages if self.base_url.ends_with("/v1") => format!("{}/models", self.base_url),
-            WireFormat::AnthropicMessages => format!("{}/v1/models", self.base_url),
-            WireFormat::OpenaiResponses | WireFormat::OpenaiChat => format!("{}/models", self.base_url),
+            WireFormat::AnthropicMessages | WireFormat::MistralConversations if self.base_url.ends_with("/v1") => {
+                format!("{}/models", self.base_url)
+            }
+            WireFormat::AnthropicMessages | WireFormat::MistralConversations => format!("{}/v1/models", self.base_url),
+            WireFormat::OpenaiResponses | WireFormat::OpenaiChat | WireFormat::GoogleGenerativeAi => {
+                format!("{}/models", self.base_url)
+            }
         }
     }
 
@@ -94,23 +149,47 @@ impl HttpProvider {
             .unwrap_or_else(|| self.base_url.clone());
         let mut ids = Vec::new();
         let mut seen = HashSet::new();
-        let mut after: Option<String> = None;
+        let mut seen_tokens = HashSet::new();
+        let mut cursor: Option<String> = None;
         for _ in 0..LIST_PAGES {
             let mut url = reqwest::Url::parse(&self.models_url())
                 .map_err(|_| "Enter a valid base URL, such as https://api.example.com/v1.".to_string())?;
-            let paged = self.format == WireFormat::AnthropicMessages;
-            if paged {
-                url.query_pairs_mut().append_pair("limit", "1000");
-                if let Some(after) = &after {
-                    url.query_pairs_mut().append_pair("after_id", after);
+            if self.format == WireFormat::GoogleGenerativeAi && url.query().is_some() {
+                return Err(
+                    "Google base URLs cannot include query parameters. Remove the query and enter any API key in the API key field."
+                        .to_string(),
+                );
+            }
+            match self.format {
+                WireFormat::AnthropicMessages => {
+                    url.query_pairs_mut().append_pair("limit", "1000");
+                    if let Some(after) = &cursor {
+                        url.query_pairs_mut().append_pair("after_id", after);
+                    }
                 }
+                WireFormat::GoogleGenerativeAi => {
+                    if let Some(token) = &cursor {
+                        url.query_pairs_mut().append_pair("pageToken", token);
+                    }
+                }
+                _ => {}
             }
             let mut call = self.client.get(url.clone()).timeout(Duration::from_secs(30)).header("accept", "application/json");
+            if self.host_is("opencode.ai") {
+                call = call.header("user-agent", "WackCode");
+            }
+            if self.format == WireFormat::AnthropicMessages {
+                let version = if self.host_is("api.anthropic.com") {
+                    anthropic::VERSION_MODERN
+                } else {
+                    anthropic::VERSION_COMPAT
+                };
+                call = call.header("anthropic-version", version);
+            }
             if !self.api_key.is_empty() {
                 call = match self.format {
-                    WireFormat::AnthropicMessages => {
-                        call.header("x-api-key", &self.api_key).header("anthropic-version", anthropic::VERSION)
-                    }
+                    WireFormat::AnthropicMessages => call.header("x-api-key", &self.api_key),
+                    WireFormat::GoogleGenerativeAi => call.header("x-goog-api-key", &self.api_key),
                     _ => call.bearer_auth(&self.api_key),
                 };
             }
@@ -138,11 +217,28 @@ impl HttpProvider {
                     ids.push(id);
                 }
             }
-            let next = json["last_id"].as_str().map(str::to_string).or_else(|| ids.last().cloned());
-            if !paged || json["has_more"].as_bool() != Some(true) || ids.len() == before || next == after {
-                break;
+            match self.format {
+                WireFormat::AnthropicMessages => {
+                    let next = json["last_id"].as_str().map(str::to_string).or_else(|| ids.last().cloned());
+                    if json["has_more"].as_bool() != Some(true) || ids.len() == before || next == cursor {
+                        break;
+                    }
+                    cursor = next;
+                }
+                WireFormat::GoogleGenerativeAi => {
+                    let next = json["nextPageToken"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|token| !token.is_empty())
+                        .map(str::to_string);
+                    let Some(next) = next else { break };
+                    if !seen_tokens.insert(next.clone()) {
+                        break;
+                    }
+                    cursor = Some(next);
+                }
+                _ => break,
             }
-            after = next;
         }
         if ids.is_empty() {
             return Err(format!("{host} listed no models. Add them by hand."));
@@ -173,7 +269,11 @@ async fn read_capped(mut reply: reqwest::Response, cap: usize, host: &str) -> Re
         return Err(too_big());
     }
     let mut body = Vec::new();
-    while let Some(chunk) = reply.chunk().await.map_err(|error| format!("The answer from {host} broke off: {}", error.without_url()))? {
+    while let Some(chunk) = reply
+        .chunk()
+        .await
+        .map_err(|error| format!("The answer from {host} broke off: {}", error.without_url()))?
+    {
         body.extend_from_slice(&chunk);
         if body.len() > cap {
             return Err(too_big());
@@ -197,23 +297,39 @@ enum Decoder {
     Anthropic(anthropic::Decoder),
     Chat(chat::Decoder),
     Responses(responses::Decoder),
+    Google(google::Decoder),
+    Mistral(mistral::Decoder),
 }
 
 #[async_trait]
 impl Provider for HttpProvider {
     async fn stream(&self, request: &Request, deltas: DeltaSink<'_>) -> Result<Response, LlmError> {
+        let compat = Compat::resolve(self.format, &self.base_url, &request.model);
         let body = match self.format {
-            WireFormat::AnthropicMessages => anthropic::body(request, self.native_tool_search()),
-            WireFormat::OpenaiChat => chat::body(request, self.host_is("api.openai.com")),
-            WireFormat::OpenaiResponses => responses::body(request),
+            WireFormat::AnthropicMessages => anthropic::body(request, &compat),
+            WireFormat::OpenaiChat => chat::body(request, &compat),
+            WireFormat::OpenaiResponses => responses::body(request, &compat),
+            WireFormat::GoogleGenerativeAi => google::body(request, &compat),
+            WireFormat::MistralConversations => mistral::body(request),
         };
-        let mut call = self.client.post(self.url()).header("accept", "text/event-stream").json(&body);
-        call = match self.format {
-            WireFormat::AnthropicMessages => {
-                call.header("x-api-key", &self.api_key).header("anthropic-version", anthropic::VERSION)
+        let url = self.url(&request.model).map_err(|error| self.fail(error))?;
+        let mut call = self.client.post(url).header("accept", "text/event-stream").json(&body);
+        if self.format == WireFormat::AnthropicMessages {
+            call = call.header("anthropic-version", compat.anthropic_version);
+        }
+        if !self.api_key.is_empty() {
+            call = match self.format {
+                WireFormat::AnthropicMessages => call.header("x-api-key", &self.api_key),
+                WireFormat::GoogleGenerativeAi => call.header("x-goog-api-key", &self.api_key),
+                _ => call.bearer_auth(&self.api_key),
+            };
+        }
+        if compat.opencode_headers {
+            call = call.header("user-agent", "WackCode");
+            if let Some(session_id) = request.session_id.as_deref().filter(|id| !id.is_empty()) {
+                call = call.header("x-opencode-session", session_id);
             }
-            _ => call.bearer_auth(&self.api_key),
-        };
+        }
         let reply = call.send().await.map_err(|error| self.fail(network(error)))?;
 
         let status = reply.status();
@@ -221,12 +337,7 @@ impl Provider for HttpProvider {
             return Err(self.fail(moved(&reply)));
         }
         if !status.is_success() {
-            let retry_after = reply
-                .headers()
-                .get("retry-after")
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.trim().parse::<u64>().ok())
-                .map(Duration::from_secs);
+            let retry_after = parse_retry_after(reply.headers(), SystemTime::now());
             let text = reply.text().await.unwrap_or_default();
             return Err(self.fail(LlmError::from_status(status.as_u16(), &error_detail(&text), retry_after)));
         }
@@ -235,6 +346,8 @@ impl Provider for HttpProvider {
             WireFormat::AnthropicMessages => Decoder::Anthropic(anthropic::Decoder::default()),
             WireFormat::OpenaiChat => Decoder::Chat(chat::Decoder::default()),
             WireFormat::OpenaiResponses => Decoder::Responses(responses::Decoder::default()),
+            WireFormat::GoogleGenerativeAi => Decoder::Google(google::Decoder::default()),
+            WireFormat::MistralConversations => Decoder::Mistral(mistral::Decoder::default()),
         };
         let mut parser = SseParser::default();
         let mut bytes = reply.bytes_stream();
@@ -251,6 +364,8 @@ impl Provider for HttpProvider {
                     Decoder::Anthropic(decoder) => decoder.event(&data, deltas),
                     Decoder::Chat(decoder) => decoder.event(&data, deltas),
                     Decoder::Responses(decoder) => decoder.event(&data, deltas),
+                    Decoder::Google(decoder) => decoder.event(&data, deltas),
+                    Decoder::Mistral(decoder) => decoder.event(&data, deltas),
                 }
                 .map_err(|error| self.fail(error))?;
             }
@@ -259,6 +374,8 @@ impl Provider for HttpProvider {
             Decoder::Anthropic(decoder) => decoder.finish(),
             Decoder::Chat(decoder) => decoder.finish(),
             Decoder::Responses(decoder) => decoder.finish(),
+            Decoder::Google(decoder) => decoder.finish(),
+            Decoder::Mistral(decoder) => decoder.finish(),
         }
     }
 
@@ -269,9 +386,126 @@ impl Provider for HttpProvider {
     }
 }
 
+/// Parses `retry-after-ms` (OpenAI, Azure, Anthropic) or `retry-after` (integer/float seconds or
+/// RFC 9110 HTTP-date).
+fn parse_retry_after(headers: &reqwest::header::HeaderMap, now: SystemTime) -> Option<Duration> {
+    if let Some(raw) = headers.get("retry-after-ms").and_then(|v| v.to_str().ok()).map(str::trim)
+        && let Ok(ms) = raw.parse::<f64>()
+        && ms.is_finite()
+        && ms >= 0.0
+    {
+        return Some(Duration::from_secs_f64(ms / 1000.0));
+    }
+    let raw = headers.get("retry-after").and_then(|v| v.to_str().ok())?.trim();
+    if let Ok(seconds) = raw.parse::<f64>()
+        && seconds.is_finite()
+        && seconds >= 0.0
+    {
+        return Some(Duration::from_secs_f64(seconds));
+    }
+    let target = parse_http_date(raw)?;
+    Some(target.duration_since(now).unwrap_or(Duration::ZERO))
+}
+
+/// Parses RFC 9110 HTTP-date formats:
+/// - IMF-fixdate: `Wed, 21 Oct 2026 07:28:00 GMT`
+/// - RFC 850: `Wednesday, 21-Oct-26 07:28:00 GMT`
+/// - ANSI C asctime: `Wed Oct 21 07:28:00 2026`
+fn parse_http_date(raw: &str) -> Option<SystemTime> {
+    let raw = raw.trim();
+    let (day, month, year, hms) = if let Some((_, rest)) = raw.split_once(',') {
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        match parts.as_slice() {
+            // IMF-fixdate: "21 Oct 2026 07:28:00 GMT"
+            [d, m, y, hms, "GMT"] => (d.parse::<u32>().ok()?, parse_month(m)?, y.parse::<i64>().ok()?, *hms),
+            // RFC 850: "21-Oct-26 07:28:00 GMT"
+            [dmy, hms, "GMT"] => {
+                let mut segs = dmy.split('-');
+                let d = segs.next()?.parse::<u32>().ok()?;
+                let m = parse_month(segs.next()?)?;
+                let y_raw = segs.next()?.parse::<i64>().ok()?;
+                if segs.next().is_some() {
+                    return None;
+                }
+                let y = if y_raw < 70 { 2000 + y_raw } else if y_raw < 100 { 1900 + y_raw } else { y_raw };
+                (d, m, y, *hms)
+            }
+            _ => return None,
+        }
+    } else {
+        // asctime: "Wed Oct 21 07:28:00 2026"
+        let parts: Vec<&str> = raw.split_whitespace().collect();
+        match parts.as_slice() {
+            [_, m, d, hms, y] => (d.parse::<u32>().ok()?, parse_month(m)?, y.parse::<i64>().ok()?, *hms),
+            _ => return None,
+        }
+    };
+
+    if !(1..=31).contains(&day) || !(1970..=9999).contains(&year) {
+        return None;
+    }
+    let mut time = hms.split(':');
+    let hour: u64 = time.next()?.parse().ok()?;
+    let minute: u64 = time.next()?.parse().ok()?;
+    let second: u64 = time.next()?.parse().ok()?;
+    if time.next().is_some() || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day)?;
+    if days < 0 {
+        return None;
+    }
+    let secs = (days as u64).checked_mul(86_400)? + hour * 3_600 + minute * 60 + second;
+    UNIX_EPOCH.checked_add(Duration::from_secs(secs))
+}
+
+fn parse_month(word: &str) -> Option<u32> {
+    Some(match word.to_ascii_lowercase().as_str() {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => return None,
+    })
+}
+
+/// Howard Hinnant's `days_from_civil`: days since 1970-01-01 in the proleptic Gregorian calendar.
+fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if day == 0 || day > max_day {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400) as u64;
+    let m = month as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe as i64 - 719_468)
+}
+
 /// Redirects are followed only within the address's own origin, five at most. reqwest strips the
-/// standard credential headers on a hop to another host, but not Anthropic's `x-api-key`, so a
-/// key would otherwise follow a redirect anywhere (docs/security.md).
+/// standard credential headers on a hop to another host, but not custom key headers (`x-api-key`,
+/// `x-goog-api-key`), so a key would otherwise follow a redirect anywhere (docs/security.md).
 pub(crate) fn same_origin_redirects() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
         let leaves = attempt.previous().first().is_some_and(|first| first.origin() != attempt.url().origin());
@@ -308,16 +542,18 @@ fn network(error: reqwest::Error) -> LlmError {
     LlmError::new(ErrorKind::Network, message)
 }
 
-/// The provider's own words from an error body, whichever shape it used.
+/// The provider's own words from an error body, whichever shape it used (including Google's
+/// array-wrapped streaming errors `[{"error": {"message": ...}}]`).
 fn error_detail(body: &str) -> String {
     let Ok(json) = serde_json::from_str::<Value>(body) else {
         return body.chars().take(400).collect();
     };
-    json["error"]["message"]
+    let root = json.as_array().and_then(|arr| arr.first()).unwrap_or(&json);
+    root["error"]["message"]
         .as_str()
-        .or(json["message"].as_str())
-        .or(json["error"].as_str())
-        .or(json["detail"].as_str())
+        .or(root["message"].as_str())
+        .or(root["error"].as_str())
+        .or(root["detail"].as_str())
         .map(str::to_string)
         .unwrap_or_else(|| body.chars().take(400).collect())
 }
@@ -356,7 +592,11 @@ mod tests {
                     if let Some(split) = text.find("\r\n\r\n") {
                         let length = text
                             .lines()
-                            .find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()))
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap())
+                            })
                             .unwrap_or(0);
                         if request.len() >= split + 4 + length {
                             break;
@@ -387,10 +627,13 @@ mod tests {
             max_output_tokens: None,
             output_limit: None,
             effort: None,
+            session_id: None,
         }
     }
 
     const CHAT_REPLY: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    const GOOGLE_REPLY: &str = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Hi from Gemini\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":5}}\n\n";
+    const MISTRAL_REPLY: &str = "data: {\"choices\":[{\"delta\":{\"content\":[{\"type\":\"text\",\"text\":\"Bonjour\"}]},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
 
     #[tokio::test]
     async fn retries_a_rate_limit_then_streams_the_reply() {
@@ -417,7 +660,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn anthropic_requests_carry_the_key_and_version_headers() {
+    async fn empty_api_key_omits_auth_header_on_stream_for_all_formats() {
+        let (address, seen) = serve(vec![
+            sse(CHAT_REPLY),
+            sse("data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n"),
+            sse(GOOGLE_REPLY),
+            sse(MISTRAL_REPLY),
+        ])
+        .await;
+        HttpProvider::new(WireFormat::OpenaiChat, &address, "").unwrap().stream(&request(), &|_| {}).await.unwrap();
+        HttpProvider::new(WireFormat::AnthropicMessages, &address, "").unwrap().stream(&request(), &|_| {}).await.unwrap();
+        HttpProvider::new(WireFormat::GoogleGenerativeAi, &format!("{address}/v1beta"), "").unwrap().stream(&request(), &|_| {}).await.unwrap();
+        HttpProvider::new(WireFormat::MistralConversations, &address, "").unwrap().stream(&request(), &|_| {}).await.unwrap();
+
+        let seen = seen.lock().unwrap();
+        let chat_sent = seen[0].to_ascii_lowercase();
+        assert!(!chat_sent.contains("authorization:"), "empty key must never send Authorization: Bearer");
+
+        let ant_sent = seen[1].to_ascii_lowercase();
+        assert!(!ant_sent.contains("x-api-key:"), "empty key must never send x-api-key");
+        assert!(ant_sent.contains("anthropic-version: 2023-06-01"), "proxy keeps anthropic-version even without key");
+
+        let goog_sent = seen[2].to_ascii_lowercase();
+        assert!(!goog_sent.contains("x-goog-api-key:"), "empty key must never send x-goog-api-key");
+        assert!(goog_sent.starts_with("post /v1beta/models/m:streamgeneratecontent?alt=sse "));
+
+        let mis_sent = seen[3].to_ascii_lowercase();
+        assert!(!mis_sent.contains("authorization:"));
+        assert!(mis_sent.starts_with("post /v1/chat/completions "));
+    }
+
+    #[tokio::test]
+    async fn anthropic_requests_carry_the_key_and_compat_version_on_proxies() {
         let reply = sse("data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n");
         let (address, seen) = serve(vec![reply]).await;
         let provider = HttpProvider::new(WireFormat::AnthropicMessages, &address, "key").unwrap();
@@ -426,7 +700,31 @@ mod tests {
         let sent = seen.lock().unwrap()[0].to_ascii_lowercase();
         assert!(sent.starts_with("post /v1/messages "));
         assert!(sent.contains("x-api-key: key"));
-        assert!(sent.contains("anthropic-version: 2026-10-21"));
+        assert!(sent.contains("anthropic-version: 2023-06-01"));
+    }
+
+    #[tokio::test]
+    async fn google_and_mistral_stream_end_to_end() {
+        let (address, seen) = serve(vec![sse(GOOGLE_REPLY), sse(MISTRAL_REPLY)]).await;
+
+        let google = HttpProvider::new(WireFormat::GoogleGenerativeAi, &format!("{address}/v1beta"), "g-key").unwrap();
+        let res = google.stream(&Request { model: "gemini-3-pro".into(), ..request() }, &|_| {}).await.unwrap();
+        assert_eq!(res.message.text(), "Hi from Gemini");
+        assert_eq!(res.usage, Some(crate::Usage { input: 10, output: 5, cache_read: 0, cache_write: 0 }));
+
+        let mistral = HttpProvider::new(WireFormat::MistralConversations, &address, "m-key").unwrap();
+        let res = mistral.stream(&Request { model: "mistral-large-4".into(), ..request() }, &|_| {}).await.unwrap();
+        assert_eq!(res.message.text(), "Bonjour");
+
+        let seen = seen.lock().unwrap();
+        let g = seen[0].to_ascii_lowercase();
+        assert!(g.starts_with("post /v1beta/models/gemini-3-pro:streamgeneratecontent?alt=sse "));
+        assert!(g.contains("x-goog-api-key: g-key"));
+        assert!(!g.contains("authorization:"));
+
+        let m = seen[1].to_ascii_lowercase();
+        assert!(m.starts_with("post /v1/chat/completions "));
+        assert!(m.contains("authorization: bearer m-key"));
     }
 
     #[tokio::test]
@@ -477,6 +775,9 @@ mod tests {
         assert_eq!(at(WireFormat::OpenaiResponses, "https://api.openai.com/v1"), "https://api.openai.com/v1/models");
         assert_eq!(at(WireFormat::AnthropicMessages, "https://api.anthropic.com"), "https://api.anthropic.com/v1/models");
         assert_eq!(at(WireFormat::AnthropicMessages, "https://proxy.example/v1"), "https://proxy.example/v1/models");
+        assert_eq!(at(WireFormat::GoogleGenerativeAi, "https://generativelanguage.googleapis.com/v1beta"), "https://generativelanguage.googleapis.com/v1beta/models");
+        assert_eq!(at(WireFormat::MistralConversations, "https://api.mistral.ai"), "https://api.mistral.ai/v1/models");
+        assert_eq!(at(WireFormat::MistralConversations, "https://api.mistral.ai/v1"), "https://api.mistral.ai/v1/models");
     }
 
     #[test]
@@ -495,6 +796,23 @@ mod tests {
         let sent = seen.lock().unwrap()[0].to_ascii_lowercase();
         assert!(sent.starts_with("get /v1/models "));
         assert!(sent.contains("authorization: bearer sk-secret"));
+    }
+
+    #[tokio::test]
+    async fn google_lists_models_page_by_page_with_google_key_header() {
+        let (address, seen) = serve(vec![
+            json_reply("200 OK", r#"{"models":[{"name":"models/gemini-3-pro"}],"nextPageToken":"tok1"}"#),
+            json_reply("200 OK", r#"{"models":[{"name":"models/gemini-4-argon"}]}"#),
+        ])
+        .await;
+        let provider = HttpProvider::new(WireFormat::GoogleGenerativeAi, &format!("{address}/v1beta"), "g-secret").unwrap();
+        assert_eq!(provider.list_models().await.unwrap(), ["gemini-3-pro", "gemini-4-argon"]);
+        let seen = seen.lock().unwrap();
+        assert!(seen[0].starts_with("GET /v1beta/models "));
+        assert!(seen[1].starts_with("GET /v1beta/models?pageToken=tok1 "));
+        let first = seen[0].to_ascii_lowercase();
+        assert!(first.contains("x-goog-api-key: g-secret"));
+        assert!(!first.contains("authorization:"));
     }
 
     #[tokio::test]
@@ -551,12 +869,45 @@ mod tests {
     }
 
     #[test]
+    fn parses_retry_after_ms_fractional_seconds_and_http_dates() {
+        let now = parse_http_date("Wed, 21 Oct 2026 07:28:00 GMT").unwrap();
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("retry-after-ms", "1250".parse().unwrap());
+        headers.insert("retry-after", "99".parse().unwrap());
+        assert_eq!(parse_retry_after(&headers, now), Some(Duration::from_millis(1250)));
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("retry-after", "1.5".parse().unwrap());
+        assert_eq!(parse_retry_after(&headers, now), Some(Duration::from_millis(1500)));
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("retry-after", "Wed, 21 Oct 2026 07:28:15 GMT".parse().unwrap());
+        assert_eq!(parse_retry_after(&headers, now), Some(Duration::from_secs(15)));
+
+        // Past HTTP-date clamps to zero rather than failing.
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("retry-after", "Wed, 21 Oct 2026 07:27:00 GMT".parse().unwrap());
+        assert_eq!(parse_retry_after(&headers, now), Some(Duration::ZERO));
+
+        // RFC 850 and asctime formats parse too.
+        assert_eq!(parse_http_date("Wednesday, 21-Oct-26 07:28:00 GMT"), Some(now));
+        assert_eq!(parse_http_date("Wed Oct 21 07:28:00 2026"), Some(now));
+    }
+
+    #[test]
+    fn error_detail_reads_google_array_wrapped_errors() {
+        let body = r#"[{"error":{"code":400,"message":"Function call is missing a thought_signature","status":"INVALID_ARGUMENT"}}]"#;
+        assert_eq!(error_detail(body), "Function call is missing a thought_signature");
+    }
+
+    #[test]
     fn native_tool_search_is_only_for_anthropics_own_host() {
         let own = HttpProvider::new(WireFormat::AnthropicMessages, "https://api.anthropic.com/", "k").unwrap();
         assert!(own.native_tool_search());
-        assert_eq!(own.url(), "https://api.anthropic.com/v1/messages");
+        assert_eq!(own.url("claude-opus-5-5").unwrap(), "https://api.anthropic.com/v1/messages");
         let proxy = HttpProvider::new(WireFormat::AnthropicMessages, "https://proxy.example/v1", "k").unwrap();
         assert!(!proxy.native_tool_search());
-        assert_eq!(proxy.url(), "https://proxy.example/v1/messages");
+        assert_eq!(proxy.url("claude-opus-5-5").unwrap(), "https://proxy.example/v1/messages");
     }
 }

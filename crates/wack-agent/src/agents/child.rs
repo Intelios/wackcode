@@ -133,8 +133,16 @@ async fn run(child: &Arc<Child>, launch: Launch, control: &Control) -> Result<(S
     let core = child_prompt.as_deref().unwrap_or(CHILD_PROMPT);
     let profile = Profile { name: def.name.clone(), prompt: format!("{core}\n\n# Your role\n\n{}", def.prompt), chat: false };
     // Ultra and commit attribution are the main chat's own settings: a fresh child role never runs
-    // with either, except a conversation copy, which sends exactly what its parent does.
-    let settings = Settings { ultra: false, ultra_prompt: None, commit_attribution: false, ..model.settings.clone() };
+    // with either, and uses its own ledger id as its session id for cache/routing affinity. A
+    // conversation copy keeps its parent's exact settings (including `session_id`) so the prompt
+    // cache holds.
+    let settings = Settings {
+        ultra: false,
+        ultra_prompt: None,
+        commit_attribution: false,
+        session_id: Some(ledger_id.clone()),
+        ..model.settings.clone()
+    };
     let (mut agent, prompt) = match start {
         Start::Fresh { brief, tools } => {
             let session = Session::create(&child.session, &cwd)?;

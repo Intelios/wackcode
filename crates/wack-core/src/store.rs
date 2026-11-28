@@ -51,6 +51,10 @@ pub struct Model {
     /// Anthropic's default cap within reach of a model that writes less.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output: Option<u64>,
+    /// Optional per-model wire-format override for multi-API gateways (e.g. a Gemini or Claude
+    /// model hosted on an OpenAI-compatible gateway). `None` inherits the connection's format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<WireFormat>,
 }
 
 /// What switching a model's Reasoning on starts it with, as version 2 did; also what the
@@ -60,7 +64,12 @@ pub const DEFAULT_EFFORTS: [Reasoning; 4] = [Reasoning::Off, Reasoning::Low, Rea
 impl Model {
     /// A model that does not reason, as a new model row starts.
     pub fn new(id: impl Into<String>, context_window: Option<u64>) -> Self {
-        Self { id: id.into(), name: None, context_window, efforts: Vec::new(), accepts_images: true, max_output: None }
+        Self { id: id.into(), name: None, context_window, efforts: Vec::new(), accepts_images: true, max_output: None, format: None }
+    }
+
+    /// The wire format requests for this model speak: its own override, else the connection's.
+    pub fn effective_format(&self, connection: &Connection) -> WireFormat {
+        self.format.unwrap_or(connection.format)
     }
 
     /// What the app shows for the model: its name, or the last part of its id
@@ -763,7 +772,7 @@ impl Store {
         let key = key.trim();
         let format = new.format;
         let (name, base_url, models) = self.clean_connection(None, new)?;
-        if key.is_empty() {
+        if key.is_empty() && !wack_llm::url::is_local_url(&base_url) {
             return Err("Enter the API key.".to_string());
         }
         let connection = Connection {
@@ -775,7 +784,10 @@ impl Store {
             enabled: true,
         };
         // The key first: a connection listed without its key would fail on first use.
-        self.secrets.set(&connection.id, key)?;
+        // Loopback servers may be saved without a key; never write an empty secret.
+        if !key.is_empty() {
+            self.secrets.set(&connection.id, key)?;
+        }
         self.state.connections.push(connection.clone());
         self.save()?;
         Ok(connection)
@@ -798,7 +810,11 @@ impl Store {
             .ok_or("That connection is no longer there.")?;
         let format = new.format;
         let (name, base_url, models) = self.clean_connection(Some(id), new)?;
-        if let Some(key) = key.map(str::trim).filter(|key| !key.is_empty()) {
+        let new_key = key.map(str::trim).filter(|key| !key.is_empty());
+        if !wack_llm::url::is_local_url(&base_url) && new_key.is_none() && !self.has_key(id) {
+            return Err("Enter the API key.".to_string());
+        }
+        if let Some(key) = new_key {
             self.secrets.set(id, key)?;
         }
         let connection = &mut self.state.connections[index];
@@ -811,7 +827,7 @@ impl Store {
         Ok(saved)
     }
 
-    /// A connection's fields as they are saved: trimmed, the address's trailing slash gone, and
+    /// A connection's fields as they are saved: trimmed, canonicalised for its format, and
     /// at least one model. `except` is the connection being edited, which may keep its name.
     fn clean_connection(
         &self,
@@ -819,7 +835,6 @@ impl Store {
         new: NewConnection,
     ) -> Result<(String, String, Vec<Model>), String> {
         let name = new.name.trim().to_string();
-        let base_url = new.base_url.trim().trim_end_matches('/').to_string();
         if name.is_empty() {
             return Err("Give the connection a name.".to_string());
         }
@@ -829,21 +844,24 @@ impl Store {
         }) {
             return Err(format!("There is already a connection named {name}."));
         }
-        if !(base_url.starts_with("https://") || base_url.starts_with("http://")) {
-            return Err("The address must start with https:// or http://.".to_string());
-        }
+        let base_url = wack_llm::url::validate_base_url(&new.base_url, new.format)?;
         let models: Vec<Model> = new
             .models
             .into_iter()
             .map(|model| Model {
                 id: model.id.trim().to_string(),
                 name: model.name.map(|name| name.trim().to_string()).filter(|name| !name.is_empty()),
+                format: model.format.filter(|format| *format != new.format),
                 ..model
             })
             .filter(|model| !model.id.is_empty())
             .collect();
         if models.is_empty() {
             return Err("Add at least one model.".to_string());
+        }
+        for model in &models {
+            let model_format = model.format.unwrap_or(new.format);
+            wack_llm::url::resolve_base_url(&base_url, new.format, model_format)?;
         }
         Ok((name, base_url, models))
     }
@@ -1332,7 +1350,7 @@ impl Store {
         if !config.enabled {
             return None;
         }
-        Some(self.helper_model(config, what).and_then(|(connection, model)| Ok((self.provider(&connection)?, connection, model))))
+        Some(self.helper_model(config, what).and_then(|(connection, model)| Ok((self.provider_for(&connection, Some(&model))?, connection, model))))
     }
 
     /// What a new chat's title request needs ([`Self::helper_setup`]).
@@ -1740,13 +1758,26 @@ impl Store {
     /// here and goes straight into the provider that needs it; `reveal_connection_key` is the
     /// only way it comes out to be read.
     pub fn provider(&self, connection: &Connection) -> Result<HttpProvider, String> {
-        let key = self.secrets.get(&connection.id).ok_or_else(|| {
-            format!(
-                "The connection {} has no API key. Add it again.",
-                connection.name
-            )
-        })?;
-        HttpProvider::new(connection.format, &connection.base_url, key)
+        self.provider_for(connection, None)
+    }
+
+    /// The provider for a specific model on `connection`, honouring any per-model wire-format
+    /// override and deriving the endpoint base URL that format expects. Loopback servers without
+    /// a saved key send no auth header instead of failing.
+    pub fn provider_for(&self, connection: &Connection, model: Option<&Model>) -> Result<HttpProvider, String> {
+        let format = model.and_then(|model| model.format).unwrap_or(connection.format);
+        let base_url = wack_llm::url::resolve_base_url(&connection.base_url, connection.format, format)?;
+        let key = match self.secrets.get(&connection.id) {
+            Some(key) => key,
+            None if wack_llm::url::is_local_url(&base_url) => "",
+            None => {
+                return Err(format!(
+                    "The connection {} has no API key. Add it again.",
+                    connection.name
+                ));
+            }
+        };
+        HttpProvider::new(format, &base_url, key)
     }
 
     /// Where the refreshed model catalogue is kept (`catalog`).
@@ -1766,21 +1797,28 @@ impl Store {
         base_url: &str,
         typed_key: Option<&str>,
     ) -> Result<HttpProvider, String> {
-        let base_url = base_url.trim().trim_end_matches('/');
-        let address = url::Url::parse(base_url)
+        let trimmed = base_url.trim();
+        if trimmed.is_empty() {
+            return Err("Enter the address of the API first, starting with https:// or http://.".to_string());
+        }
+        let base_url = wack_llm::url::validate_base_url(trimmed, format)?;
+        let address = url::Url::parse(&base_url)
             .ok()
             .filter(|address| matches!(address.scheme(), "http" | "https") && address.host_str().is_some())
             .ok_or("Enter the address of the API first, starting with https:// or http://.")?;
         if let Some(key) = typed_key.map(str::trim).filter(|key| !key.is_empty()) {
-            return HttpProvider::new(format, base_url, key);
+            return HttpProvider::new(format, &base_url, key);
         }
         let Some(saved) = editing.and_then(|id| self.state.connections.iter().find(|connection| connection.id == id)) else {
-            return HttpProvider::new(format, base_url, "");
+            return HttpProvider::new(format, &base_url, "");
         };
+        if !self.has_key(&saved.id) && wack_llm::url::is_local_url(&base_url) {
+            return HttpProvider::new(format, &base_url, "");
+        }
         if !url::Url::parse(&saved.base_url).is_ok_and(|saved| saved.origin() == address.origin()) {
             return Err("Type the API key to fetch models from a new address, or save the connection first.".to_string());
         }
-        self.provider(&Connection { format, base_url: base_url.to_string(), ..saved.clone() })
+        self.provider(&Connection { format, base_url, ..saved.clone() })
     }
 }
 
@@ -2342,7 +2380,7 @@ mod tests {
         assert_eq!(updated.id, added.id, "the id is what chats chose");
         assert!(!updated.enabled, "the switch is left as it was");
         assert_eq!(updated.name, "Testing renamed");
-        assert_eq!(updated.base_url, "https://other.example/v1");
+        assert_eq!(updated.base_url, "https://other.example", "Anthropic canonicalisation strips /v1");
         assert_eq!(updated.models[0].id, "new-model");
         assert!(store.has_key(&added.id), "no key given keeps the saved one");
         assert!(store.provider(&updated).is_ok());
@@ -2688,5 +2726,96 @@ mod tests {
         let reopened = Store::open(folder.path()).unwrap();
         assert_eq!(reopened.ui().window, Some(geometry));
         assert!(reopened.ui().sidebar_hidden);
+    }
+
+    #[test]
+    fn keyless_local_connections_work_while_remote_ones_still_need_a_key() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut store = Store::open(folder.path()).unwrap();
+        let local = store
+            .add_connection(
+                NewConnection {
+                    name: "Ollama".into(),
+                    format: WireFormat::OpenaiChat,
+                    base_url: "http://localhost:11434/v1/".into(),
+                    models: vec![Model::new("qwen3", Some(65_536))],
+                },
+                "",
+            )
+            .unwrap();
+        assert_eq!(local.base_url, "http://localhost:11434/v1");
+        assert!(!store.has_key(&local.id));
+        assert!(store.provider(&local).is_ok());
+        assert!(store.draft_provider(Some(&local.id), WireFormat::OpenaiChat, "http://localhost:11434/v1", None).is_ok());
+
+        // Moving a keyless local connection to a remote host requires a key.
+        assert!(
+            store
+                .update_connection(
+                    &local.id,
+                    NewConnection { base_url: "https://remote.example/v1".into(), ..new("Ollama") },
+                    None,
+                )
+                .is_err()
+        );
+        // Keeping it local still works with no key.
+        let updated = store
+            .update_connection(
+                &local.id,
+                NewConnection {
+                    name: "Ollama".into(),
+                    format: WireFormat::OpenaiChat,
+                    base_url: "http://127.0.0.1:11434/v1".into(),
+                    models: vec![Model::new("qwen3", Some(65_536))],
+                },
+                None,
+            )
+            .unwrap();
+        assert!(store.provider(&updated).is_ok());
+    }
+
+    #[test]
+    fn per_model_wire_formats_collapse_redundant_overrides_and_derive_urls() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut store = Store::open(folder.path()).unwrap();
+        let added = store
+            .add_connection(
+                NewConnection {
+                    name: "OpenCode Go".into(),
+                    format: WireFormat::OpenaiChat,
+                    base_url: "https://opencode.ai/zen/go/v1/chat/completions".into(),
+                    models: vec![
+                        Model { format: Some(WireFormat::OpenaiChat), ..Model::new("kimi-k2.5", None) },
+                        Model { format: Some(WireFormat::AnthropicMessages), ..Model::new("minimax-m2.5", None) },
+                        Model { format: Some(WireFormat::GoogleGenerativeAi), ..Model::new("gemini-3-pro", None) },
+                        Model { format: Some(WireFormat::MistralConversations), ..Model::new("mistral-large", None) },
+                    ],
+                },
+                "sk-go",
+            )
+            .unwrap();
+        assert_eq!(added.base_url, "https://opencode.ai/zen/go/v1");
+        assert_eq!(added.models[0].format, None, "override matching connection format collapses to None");
+        assert_eq!(added.models[1].format, Some(WireFormat::AnthropicMessages));
+        assert_eq!(added.models[2].format, Some(WireFormat::GoogleGenerativeAi));
+        assert_eq!(added.models[3].format, Some(WireFormat::MistralConversations));
+
+        let reopened = Store::open(folder.path()).unwrap();
+        let saved = reopened.connection(&added.id).unwrap();
+        let chat = reopened.provider_for(saved, Some(&saved.models[0])).unwrap();
+        assert_eq!(chat.format(), WireFormat::OpenaiChat);
+        assert_eq!(chat.base_url(), "https://opencode.ai/zen/go/v1");
+
+        let anthropic = reopened.provider_for(saved, Some(&saved.models[1])).unwrap();
+        assert_eq!(anthropic.format(), WireFormat::AnthropicMessages);
+        assert_eq!(anthropic.base_url(), "https://opencode.ai/zen/go");
+
+        let google = reopened.provider_for(saved, Some(&saved.models[2])).unwrap();
+        assert_eq!(google.format(), WireFormat::GoogleGenerativeAi);
+        assert_eq!(google.base_url(), "https://opencode.ai/inference/go/v1");
+
+        let mistral = reopened.provider_for(saved, Some(&saved.models[3])).unwrap();
+        assert_eq!(mistral.format(), WireFormat::MistralConversations);
+        assert_eq!(mistral.base_url(), "https://opencode.ai/zen/go");
     }
 }

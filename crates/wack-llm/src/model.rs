@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum WireFormat {
     /// Anthropic's Messages API.
@@ -16,6 +16,10 @@ pub enum WireFormat {
     OpenaiResponses,
     /// Chat Completions, as spoken by OpenAI and most compatible servers.
     OpenaiChat,
+    /// Google's native Generative AI API (`streamGenerateContent?alt=sse`).
+    GoogleGenerativeAi,
+    /// Mistral's native Chat Completions format (typed content chunks and 9-character tool ids).
+    MistralConversations,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,12 +207,28 @@ pub struct Request {
     pub output_limit: Option<u32>,
     /// `None` sends no reasoning settings at all, for models without reasoning.
     pub effort: Option<Effort>,
+    /// Opaque conversation id for prompt-cache session affinity (`prompt_cache_key`,
+    /// `x-opencode-session`). Never a filesystem path or credential.
+    pub session_id: Option<String>,
 }
 
 impl Request {
     /// The output cap to send for `asked`: never above the model's own limit.
     pub fn output_cap(&self, asked: Option<u32>) -> Option<u32> {
         asked.map(|asked| self.output_limit.map_or(asked, |limit| asked.min(limit.max(1))))
+    }
+}
+
+/// Frames an error tool result for wire formats that have no native `is_error` flag
+/// (OpenAI Chat Completions, OpenAI Responses, and Mistral).
+pub(crate) fn format_tool_error(content: &str) -> String {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        "[Tool error]".to_string()
+    } else if trimmed.starts_with("[Tool error]") {
+        content.to_string()
+    } else {
+        format!("[Tool error]\n{content}")
     }
 }
 

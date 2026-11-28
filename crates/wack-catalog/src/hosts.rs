@@ -47,6 +47,26 @@ pub(crate) fn endpoint_key(address: &str) -> Option<(String, String)> {
             break;
         }
     }
+    // Strip versioned `/models` and Google `/models/<id>[:generateContent|:streamGenerateContent]`.
+    let segments: Vec<&str> = path.split('/').collect();
+    if let Some(index) = segments.iter().enumerate().find_map(|(index, segment)| {
+        (*segment == "models"
+            && index > 0
+            && matches!(segments[index - 1], "v1" | "v1beta" | "v1alpha")
+            && segments.len() - index <= 2)
+            .then_some(index)
+    }) {
+        let trailing_ok = match segments.get(index + 1) {
+            None => true,
+            Some(model_seg) => match model_seg.split_once(':') {
+                None => !model_seg.is_empty(),
+                Some((_, action)) => matches!(action, "generatecontent" | "streamgeneratecontent"),
+            },
+        };
+        if trailing_ok {
+            path = segments[..index].join("/");
+        }
+    }
     Some((host, path))
 }
 
@@ -124,6 +144,14 @@ mod tests {
         assert_eq!(endpoint_key("https://API.openai.com/v1/"), Some(("api.openai.com".into(), "/v1".into())));
         assert_eq!(endpoint_key("http://localhost:1234/v1/chat/completions"), Some(("127.0.0.1:1234".into(), "/v1".into())));
         assert_eq!(endpoint_key("api.anthropic.com/v1/messages"), Some(("api.anthropic.com".into(), "".into())));
+        assert_eq!(
+            endpoint_key("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"),
+            Some(("generativelanguage.googleapis.com".into(), "/v1beta".into()))
+        );
+        assert_eq!(
+            endpoint_key("https://api.mistral.ai/v1/models"),
+            Some(("api.mistral.ai".into(), "/v1".into()))
+        );
         assert_eq!(endpoint_key("https://${X}.example"), None);
         assert_eq!(endpoint_key("ftp://example.com"), None);
         assert_eq!(endpoint_key(""), None);

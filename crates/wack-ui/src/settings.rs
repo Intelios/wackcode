@@ -40,7 +40,7 @@ use wack_core::{
 use crate::{
     actions::{
         AddModelRow, ChooseFormat, CloseConnectionForm, CloseSettings, DiscardConnection, EditConnection, OpenConnectionForm,
-        OpenSettingsSection, RemoveConnection, RemoveModelRow, SaveConnection, SwitchConnection, ToggleConnectionKey,
+        OpenSettingsSection, RemoveConnection, RemoveModelRow, SaveConnection, SetModelFormat, SwitchConnection, ToggleConnectionKey,
         ToggleModelEffort, ToggleModelReasoning, ToggleModelRow, ToggleModelVision,
     },
     appearance_page::{self, AppearanceData},
@@ -71,6 +71,8 @@ pub struct ModelField {
     pub efforts: Vec<Reasoning>,
     /// The Vision switch: whether the model is sent pictures. A new row accepts.
     pub accepts_images: bool,
+    /// Optional per-model wire-format override (`None` inherits the connection's format).
+    pub format: Option<WireFormat>,
     /// The row is open to its fields, as version 2's were. A new row opens; a saved model's
     /// row starts folded to one line.
     pub open: bool,
@@ -268,6 +270,7 @@ impl ProviderForm {
                 }
                 row.open = false;
                 row.accepts_images = model.accepts_images;
+                row.format = model.format.filter(|format| *format != connection.format);
                 if model.reasons() {
                     row.reasoning = true;
                     row.efforts = model.levels();
@@ -279,10 +282,24 @@ impl ProviderForm {
         }
     }
 
-    /// Changes the wire format, and the address placeholder that goes with it.
+    /// Changes the wire format, and the address placeholder that goes with it. Any model override
+    /// that now matches the connection's own format collapses back to `None`.
     pub fn set_format(&mut self, format: WireFormat, cx: &mut App) {
         self.format = format;
+        for row in &mut self.models {
+            if row.format == Some(format) {
+                row.format = None;
+            }
+        }
         self.address.update(cx, |field, cx| field.set_placeholder(format_placeholder(format), cx));
+    }
+
+    /// Sets or clears one model's wire-format override. Choosing the connection's own format
+    /// clears the override so the model follows the connection again.
+    pub fn set_model_format(&mut self, index: usize, format: Option<WireFormat>) {
+        if let Some(row) = self.models.get_mut(index) {
+            row.format = format.filter(|format| *format != self.format);
+        }
     }
 
     pub fn add_model(&mut self, id: &str, context: Option<&str>, cx: &mut App) {
@@ -520,6 +537,7 @@ impl ProviderForm {
             reasoning: false,
             efforts: Vec::new(),
             accepts_images: true,
+            format: None,
             open: true,
             summary: None,
             filled: None,
@@ -550,6 +568,7 @@ impl ProviderForm {
                     output: text(&row.output),
                     efforts: if row.reasoning { saved_efforts(&row.efforts) } else { Vec::new() },
                     accepts_images: row.accepts_images,
+                    format: row.format.filter(|format| *format != self.format),
                 })
                 .filter(|model| !model.id.is_empty() || !model.context.is_empty() || !model.output.is_empty())
                 .collect(),
@@ -595,13 +614,14 @@ impl ProviderForm {
                 efforts: row.efforts.clone(),
                 accepts_images: row.accepts_images,
                 max_output,
+                format: row.format,
             });
         }
         if models.is_empty() {
             return Err("Add at least one model.".to_string());
         }
         let key = key_change(&values.key, self.revealed_key.as_deref()).unwrap_or_default().to_string();
-        if key_required && key.is_empty() {
+        if key_required && !wack_core::is_local_url(&values.address) && key.is_empty() {
             return Err("Enter the API key.".to_string());
         }
         Ok((
@@ -621,7 +641,7 @@ impl ProviderForm {
         !values.name.is_empty()
             && !values.address.is_empty()
             && values.models.iter().any(|model| !model.id.is_empty())
-            && (has_saved_key || !values.key.is_empty())
+            && (has_saved_key || !values.key.is_empty() || wack_core::is_local_url(&values.address))
     }
 
     /// The form differs from the saved connection. A new connection always does.
@@ -649,6 +669,7 @@ impl ProviderForm {
                 || row.name != saved.name.as_deref().unwrap_or_default()
                 || row.efforts != saved_efforts(&saved.efforts)
                 || row.accepts_images != saved.accepts_images
+                || row.format != saved.format
                 || tokens_changed(&row.context, saved.context_window)
                 || tokens_changed(&row.output, saved.max_output)
         })
@@ -684,6 +705,7 @@ struct ModelValue {
     output: String,
     efforts: Vec<Reasoning>,
     accepts_images: bool,
+    format: Option<WireFormat>,
 }
 
 /// "200000", "200k", "1M", "1.5m" in tokens.
@@ -703,14 +725,18 @@ pub fn format_name(format: WireFormat) -> &'static str {
         WireFormat::OpenaiChat => "Chat Completions",
         WireFormat::OpenaiResponses => "OpenAI Responses",
         WireFormat::AnthropicMessages => "Anthropic Messages",
+        WireFormat::GoogleGenerativeAi => "Google Gemini",
+        WireFormat::MistralConversations => "Mistral",
     }
 }
 
 fn format_short(format: WireFormat) -> &'static str {
     match format {
-        WireFormat::OpenaiChat => "Chat Completions",
+        WireFormat::OpenaiChat => "Chat",
         WireFormat::OpenaiResponses => "Responses",
         WireFormat::AnthropicMessages => "Anthropic",
+        WireFormat::GoogleGenerativeAi => "Google",
+        WireFormat::MistralConversations => "Mistral",
     }
 }
 
@@ -718,7 +744,9 @@ fn format_hint(format: WireFormat) -> &'static str {
     match format {
         WireFormat::OpenaiChat => "Most servers speak this. /chat/completions is added to the address for you.",
         WireFormat::OpenaiResponses => "OpenAI’s Responses API. /responses is added to the address for you.",
-        WireFormat::AnthropicMessages => "Anthropic’s Messages API. /v1/messages is added for you; a pasted /v1 is kept.",
+        WireFormat::AnthropicMessages => "Anthropic’s Messages API. /v1/messages is added for you.",
+        WireFormat::GoogleGenerativeAi => "Google’s Gemini API. /models/<id>:streamGenerateContent is added for you.",
+        WireFormat::MistralConversations => "Mistral’s API. /v1/chat/completions is added for you.",
     }
 }
 
@@ -726,6 +754,8 @@ fn format_placeholder(format: WireFormat) -> &'static str {
     match format {
         WireFormat::OpenaiChat | WireFormat::OpenaiResponses => "https://api.example.com/v1",
         WireFormat::AnthropicMessages => "https://api.anthropic.com",
+        WireFormat::GoogleGenerativeAi => "https://generativelanguage.googleapis.com/v1beta",
+        WireFormat::MistralConversations => "https://api.mistral.ai",
     }
 }
 
@@ -779,6 +809,8 @@ pub struct ProviderEditor {
     /// Whether a saved connection is switched on; `None` while adding one.
     pub enabled: Option<bool>,
     pub has_saved_key: bool,
+    /// The address points at this Mac (loopback), so an API key is optional.
+    pub is_local: bool,
     /// The key field is showing its text instead of bullets.
     pub key_revealed: bool,
     /// What it shows is the saved key, only being looked at.
@@ -834,6 +866,7 @@ impl ProvidersData {
                 editing: form.editing.clone(),
                 enabled: saved.as_ref().map(|row| row.connection.enabled),
                 has_saved_key: saved.as_ref().is_some_and(|row| row.has_key),
+                is_local: wack_core::is_local_url(&values.address),
                 key_revealed,
                 key_from_store,
                 key_present: saved.as_ref().is_some_and(|row| row.has_key) || !values.key.is_empty(),
@@ -1303,7 +1336,7 @@ fn add_connection(empty: bool, theme: &Theme) -> impl IntoElement {
                 .gap(px(2.))
                 .child(div().typography(Type::UiStrong).text_color(theme.text).child("API key"))
                 .child(div().typography(Type::Small).text_color(theme.text_dim).child(
-                    "Chat Completions, Responses or Anthropic Messages: a provider’s API, a gateway, or a server on your Mac.",
+                    "Chat, Responses, Anthropic, Google Gemini or Mistral: a provider’s API, a gateway, or a server on your Mac.",
                 )),
         )
         .child(Icon::ChevronRight.view(px(14.), theme.text_faint))
@@ -1351,6 +1384,8 @@ fn connection_row(index: usize, row: &ConnectionRow, theme: &Theme) -> impl Into
         ("Off", theme.text_faint)
     } else if row.has_key {
         ("Key saved", theme.text_faint)
+    } else if wack_core::is_local_url(&connection.base_url) {
+        ("Local", theme.text_faint)
     } else {
         ("No key", theme.warning)
     };
@@ -1516,6 +1551,7 @@ fn editor_head(editor: &ProviderEditor, theme: &Theme) -> impl IntoElement {
 fn editor_status(editor: &ProviderEditor, theme: &Theme) -> impl IntoElement {
     let (state, ink) = match editor.enabled {
         Some(false) => ("Off", theme.text_dim),
+        _ if editor.editing.is_some() && !editor.has_saved_key && editor.is_local => ("Local", theme.text_faint),
         _ if editor.editing.is_some() && !editor.has_saved_key => ("No key", theme.warning),
         Some(_) => ("Key saved", theme.text_faint),
         None => ("Not saved yet", theme.text_faint),
@@ -1535,10 +1571,16 @@ fn editor_status(editor: &ProviderEditor, theme: &Theme) -> impl IntoElement {
         )
 }
 
-fn connection_card(editor: &ProviderEditor, stack_form: bool, theme: &Theme) -> impl IntoElement {
-    let formats: Vec<(WireFormat, &'static str)> = [WireFormat::OpenaiChat, WireFormat::OpenaiResponses, WireFormat::AnthropicMessages]
-        .map(|format| (format, format_short(format)))
-        .to_vec();
+const ALL_FORMATS: [WireFormat; 5] = [
+    WireFormat::OpenaiChat,
+    WireFormat::OpenaiResponses,
+    WireFormat::AnthropicMessages,
+    WireFormat::GoogleGenerativeAi,
+    WireFormat::MistralConversations,
+];
+
+fn connection_card(editor: &ProviderEditor, _stack_form: bool, theme: &Theme) -> impl IntoElement {
+    let formats: Vec<(WireFormat, &'static str)> = ALL_FORMATS.map(|format| (format, format_short(format))).to_vec();
     let formats = segmented("format", &formats, editor.format, |format| Box::new(ChooseFormat { format }), theme);
     let key_hint: SharedString = if editor.key_from_store {
         "The saved key. Change it to replace it.".into()
@@ -1546,11 +1588,11 @@ fn connection_card(editor: &ProviderEditor, stack_form: bool, theme: &Theme) -> 
         "Typing a key replaces the saved one.".into()
     } else if editor.has_saved_key {
         "Leave blank to keep the saved key.".into()
+    } else if editor.is_local {
+        "Optional for a server on this Mac. Leave blank if it needs no key.".into()
     } else {
         "Stored on this Mac. Sent only to the address above.".into()
     };
-    let mut fields = div().flex().gap(px(14.));
-    fields = if stack_form { fields.flex_col() } else { fields.flex_row() };
     let mut card = card(Some("Connection"), None, Some("Where the API lives, and the key that reaches it"), theme).child(
         div()
             .px(px(18.))
@@ -1559,11 +1601,8 @@ fn connection_card(editor: &ProviderEditor, stack_form: bool, theme: &Theme) -> 
             .flex()
             .flex_col()
             .gap(px(16.))
-            .child(
-                fields
-                    .child(field("Name", None, text_input(editor.name.clone(), "connection-name", theme), theme))
-                    .child(field("API format", None, formats, theme)),
-            )
+            .child(field("Name", None, text_input(editor.name.clone(), "connection-name", theme), theme))
+            .child(field("API format", None, formats, theme))
             .child(field(
                 "Base URL",
                 Some(format_hint(editor.format).into()),
@@ -1598,7 +1637,7 @@ fn models_card(editor: &ProviderEditor, theme: &Theme) -> impl IntoElement {
     } else {
         for (index, row) in editor.models.iter().enumerate() {
             let suggest = editor.suggest.as_ref().filter(|suggest| suggest.row == index);
-            card = card.child(model_row(index, row, suggest, theme));
+            card = card.child(model_row(index, row, editor.format, suggest, theme));
         }
     }
     let fetching = !matches!(editor.fetch, FetchView::Idle);
@@ -1627,7 +1666,7 @@ fn models_card(editor: &ProviderEditor, theme: &Theme) -> impl IntoElement {
 const CONTEXT_WIDTH: f32 = 140.;
 const OUTPUT_WIDTH: f32 = 124.;
 
-fn model_row(index: usize, row: &ModelField, suggest: Option<&SuggestView>, theme: &Theme) -> impl IntoElement {
+fn model_row(index: usize, row: &ModelField, connection_format: WireFormat, suggest: Option<&SuggestView>, theme: &Theme) -> impl IntoElement {
     let ModelSummary { id, name, context, output } = row.summary.clone().unwrap_or_default();
     let limits: SharedString = match (context.is_empty(), output.is_empty()) {
         (false, false) => format!("{context} context · {output} out").into(),
@@ -1638,6 +1677,7 @@ fn model_row(index: usize, row: &ModelField, suggest: Option<&SuggestView>, them
     let badge = |word: &'static str| {
         div().flex_none().h(px(18.)).px(px(7.)).rounded_full().flex().items_center().bg(theme.hover).typography(Type::Small).text_color(theme.text_soft).child(word)
     };
+    let override_format = row.format.filter(|format| *format != connection_format);
     // The model by its name, with the id it is asked for by after it; or the id alone.
     let title = match (name.is_empty(), id.is_empty()) {
         (false, _) => div()
@@ -1666,6 +1706,7 @@ fn model_row(index: usize, row: &ModelField, suggest: Option<&SuggestView>, them
         .child(title)
         .child(div().flex_1())
         .when(!limits.is_empty(), |head| head.child(div().flex_none().typography(Type::Small).text_color(theme.text_dim).child(limits)))
+        .when_some(override_format, |head, format| head.child(badge(format_short(format))))
         .when(row.reasoning, |head| head.child(badge("Reasoning")))
         .when(row.accepts_images, |head| head.child(badge("Vision")))
         .when(!row.open, |head| head.child(remove_button(("remove-model-head", index), index, None, theme)));
@@ -1688,10 +1729,67 @@ fn model_row(index: usize, row: &ModelField, suggest: Option<&SuggestView>, them
                     .pl(px(21.))
                     .child(model_fields(index, row, suggest, theme))
                     .child(limits_line(index, row, theme))
+                    .child(model_format_block(index, row, connection_format, theme))
                     .children(row.reasoning.then(|| efforts_block(index, row, theme)))
                     .children(row.filled.as_ref().filter(|filled| row.summary.as_ref().is_some_and(|summary| summary.id == filled.id)).map(|filled| filled_note(filled, theme))),
             ))
         })
+}
+
+/// Optional per-model wire-format override for multi-API gateways (e.g. a Gemini or Claude model on
+/// an OpenAI-compatible connection). `Same` inherits the connection's format; the other four pills
+/// switch only this model.
+fn model_format_block(index: usize, row: &ModelField, connection_format: WireFormat, theme: &Theme) -> impl IntoElement {
+    let chosen = row.format.filter(|format| *format != connection_format);
+    let mut choices: Vec<(Option<WireFormat>, &'static str)> = Vec::with_capacity(ALL_FORMATS.len());
+    choices.push((None, "Same"));
+    for format in ALL_FORMATS {
+        if format != connection_format {
+            choices.push((Some(format), format_short(format)));
+        }
+    }
+    let summary: SharedString = match chosen {
+        None => format!("{} (connection default)", format_name(connection_format)).into(),
+        Some(format) => format!("{} (overrides connection)", format_name(format)).into(),
+    };
+    let track = div()
+        .flex_none()
+        .p(px(3.))
+        .rounded_full()
+        .bg(theme.hover)
+        .flex()
+        .gap(px(2.))
+        .children(choices.into_iter().enumerate().map(|(choice_index, (value, label))| {
+            let on = value == chosen;
+            div()
+                .id(SharedString::from(format!("model-format-{index}-{choice_index}")))
+                .h(px(26.))
+                .px(px(11.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .typography(if on { Type::UiStrong } else { Type::Ui })
+                .text_color(if on { theme.text } else { theme.text_dim })
+                .when(on, |choice| choice.bg(theme.raised).border_1().border_color(theme.border).shadow_sm())
+                .when(!on, |choice| choice.hover(|choice| choice.text_color(theme.text)))
+                .on_click(dispatch(SetModelFormat { index, format: value }))
+                .child(label)
+        }));
+    div()
+        .flex()
+        .flex_col()
+        .items_start()
+        .gap(px(7.))
+        .child(
+            div()
+                .flex()
+                .items_baseline()
+                .gap(px(8.))
+                .child(div().typography(Type::Ui).text_color(theme.text_soft).child("API format"))
+                .child(div().typography(Type::Small).text_color(theme.text_faint).child(summary)),
+        )
+        .child(track)
 }
 
 /// The bin that removes a model row.

@@ -1,21 +1,26 @@
 //! Talks to model providers.
 //!
-//! Three wire formats live here (Anthropic Messages, OpenAI Responses, OpenAI-compatible Chat
-//! Completions) behind one request, one stream of deltas and one response type, so nothing above
-//! this crate knows which provider it is talking to. This crate has no UI dependency and never
-//! reads credentials from disk: a key is handed in by the caller and lives only in the client that
-//! makes the request.
+//! Five wire formats live here (Anthropic Messages, OpenAI Responses, OpenAI-compatible Chat
+//! Completions, Google Generative AI, and Mistral native Chat Completions) behind one request,
+//! one stream of deltas and one response type, so nothing above this crate knows which provider it
+//! is talking to. This crate has no UI dependency and never reads credentials from disk: a key is
+//! handed in by the caller and lives only in the client that makes the request.
 
 mod anthropic;
 mod chat;
+mod compat;
 mod error;
+mod google;
 mod http;
+mod mistral;
 mod model;
 mod responses;
 mod retry;
 /// Server-sent events, shared with the MCP client's HTTP transports.
 pub mod sse;
 pub mod testing;
+/// Base URL canonicalization, per-model derivation and loopback detection.
+pub mod url;
 
 use async_trait::async_trait;
 

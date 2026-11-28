@@ -365,7 +365,7 @@ impl Store {
             level => level,
         };
         Ok(ChildModel {
-            provider: Arc::new(self.provider(&resolved.connection)?),
+            provider: Arc::new(self.provider_for(&resolved.connection, Some(&resolved.model))?),
             settings: Settings {
                 model: resolved.model.id.clone(),
                 effort: resolved.model.effort_for(level),
@@ -376,6 +376,7 @@ impl Store {
                 ultra_prompt: None,
                 compaction_prompt: self.prompts().compaction.clone(),
                 commit_attribution: false,
+                session_id: Some(session.to_string()),
             },
             recorder: Some(self.usage_recorder(&resolved.connection, session, workspace)),
         })

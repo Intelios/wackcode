@@ -57,7 +57,7 @@ pub use store::{
 // What the UI needs from the layers below, so it depends on the engine alone.
 pub use wack_agent::{AgentMode, Control, Event, HistoryEntry, Outcome, Recorder, TOOL_SEARCH, history, history_with_spend};
 pub use wack_agent::prompt::{WACKCODE_COAUTHOR_EMAIL, co_author_label, co_author_trailer};
-pub use wack_llm::{Message, RetryNotice, Role, Usage, WireFormat};
+pub use wack_llm::{Message, RetryNotice, Role, Usage, WireFormat, url::is_local_url};
 pub use wack_web::{WEB_FETCH, WEB_SEARCH};
 
 /// The MCP client the app owns one of, and what Settings shows of its connections.
@@ -99,7 +99,10 @@ pub mod tasks {
 
 /// The provider-neutral conversation model, for code that reads messages.
 pub mod llm {
-    pub use wack_llm::{Block, Image, Request};
+    pub use wack_llm::{
+        Block, Image, Request,
+        url::{is_local_url, normalize_base_url, resolve_base_url, validate_base_url},
+    };
 }
 
 /// Pictures: recognising them, viewing copies and a chat's saved originals.

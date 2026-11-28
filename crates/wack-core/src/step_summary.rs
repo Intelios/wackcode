@@ -102,6 +102,7 @@ pub fn request(model: &Model, intent: &str, steps: &[Step], system: Option<&str>
         max_output_tokens: Some(MAX_OUTPUT_TOKENS),
         output_limit: model.output_limit(),
         effort: crate::title::effort(model),
+        session_id: None,
     }
 }
 

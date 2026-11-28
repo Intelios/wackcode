@@ -27,7 +27,7 @@ use wack_llm::WireFormat;
 const HELP: &str = "wack: the WackCode agent without the app
 
   wack connect                 Add a provider connection. Asks for what it needs; the key is typed hidden.
-      --name <name>  --format anthropic|openai-responses|openai-chat  --base-url <url>
+      --name <name>  --format anthropic|openai-responses|openai-chat|google|mistral  --base-url <url>
       --model <id> (repeatable)  --context-window <tokens>
   wack connections             List connections.
   wack disconnect <name>       Remove a connection and its key.
@@ -97,6 +97,8 @@ fn parse_format(text: &str) -> Option<WireFormat> {
         "1" | "anthropic" | "anthropic-messages" => WireFormat::AnthropicMessages,
         "2" | "openai-responses" | "responses" => WireFormat::OpenaiResponses,
         "3" | "openai-chat" | "chat" | "compatible" | "openai-compatible" => WireFormat::OpenaiChat,
+        "4" | "google" | "google-generative-ai" | "gemini" => WireFormat::GoogleGenerativeAi,
+        "5" | "mistral" | "mistral-conversations" => WireFormat::MistralConversations,
         _ => return None,
     })
 }
@@ -106,6 +108,8 @@ fn format_name(format: WireFormat) -> &'static str {
         WireFormat::AnthropicMessages => "anthropic",
         WireFormat::OpenaiResponses => "openai-responses",
         WireFormat::OpenaiChat => "openai-chat",
+        WireFormat::GoogleGenerativeAi => "google-generative-ai",
+        WireFormat::MistralConversations => "mistral-conversations",
     }
 }
 
@@ -116,15 +120,18 @@ fn connect(args: &mut Args, folder: &Path) -> Result<ExitCode, String> {
     };
     let format = match args.value("--format")? {
         Some(format) => format,
-        None => terminal::ask("Type: 1 Anthropic, 2 OpenAI Responses, 3 OpenAI-compatible chat completions")?,
+        None => terminal::ask("Type: 1 Anthropic, 2 OpenAI Responses, 3 OpenAI Chat, 4 Google Gemini, 5 Mistral")?,
     };
-    let format = parse_format(&format).ok_or("The type must be anthropic, openai-responses or openai-chat.")?;
+    let format = parse_format(&format)
+        .ok_or("The type must be anthropic, openai-responses, openai-chat, google or mistral.")?;
     let base_url = match args.value("--base-url")? {
         Some(url) => url,
         None => {
             let usual = match format {
                 WireFormat::AnthropicMessages => "https://api.anthropic.com",
-                _ => "https://api.openai.com/v1",
+                WireFormat::GoogleGenerativeAi => "https://generativelanguage.googleapis.com/v1beta",
+                WireFormat::MistralConversations => "https://api.mistral.ai",
+                WireFormat::OpenaiChat | WireFormat::OpenaiResponses => "https://api.openai.com/v1",
             };
             let typed = terminal::ask(&format!("Address (Return for {usual})"))?;
             if typed.is_empty() { usual.to_string() } else { typed }
@@ -145,7 +152,12 @@ fn connect(args: &mut Args, folder: &Path) -> Result<ExitCode, String> {
     };
     args.finish()?;
 
-    let key = terminal::ask_hidden("API key (hidden)")?;
+    let prompt = if wack_core::is_local_url(&base_url) {
+        "API key (hidden, Return to skip for local server)"
+    } else {
+        "API key (hidden)"
+    };
+    let key = terminal::ask_hidden(prompt)?;
     let mut store = Store::open(folder)?;
     // Reasoning efforts are picked in Settings › Providers; a model added here does not reason.
     let models = models.into_iter().map(|id| Model::new(id, context_window)).collect();
@@ -380,9 +392,10 @@ async fn chat_run(store: &Store, connection: Connection, model: Model, effort: O
         ultra_prompt: prompts.ultra,
         compaction_prompt: prompts.compaction,
         commit_attribution: false,
+        session_id: (!stem.is_empty()).then_some(stem.clone()),
     };
     let parts = wack_core::ChatParts {
-        provider: Arc::new(store.provider(&connection)?),
+        provider: Arc::new(store.provider_for(&connection, Some(&model))?),
         session,
         settings,
         chat_prompt: prompts.chat,
@@ -553,7 +566,7 @@ async fn agent(args: &mut Args, folder: &Path) -> Result<ExitCode, String> {
     // The usage ledger records this run under the session file's stem, the closest thing to a
     // chat it has, and a write that fails is retried while the run lasts.
     let stem = session.path().file_stem().map(|stem| stem.to_string_lossy().into_owned());
-    let usage = stem.map(|stem| store.usage_recorder(connection, &stem, session.cwd()));
+    let usage = stem.as_deref().map(|stem| store.usage_recorder(connection, stem, session.cwd()));
     if store.usage_recording() {
         let writer = store.usage().clone();
         tokio::spawn(async move {
@@ -615,9 +628,10 @@ async fn agent(args: &mut Args, folder: &Path) -> Result<ExitCode, String> {
         ultra_prompt: prompts.ultra.clone(),
         compaction_prompt: prompts.compaction.clone(),
         commit_attribution: store.git_config().commit_attribution,
+        session_id: stem,
     };
     let profile = Profile::code_with(prompts.code.as_deref());
-    let agent = Agent::new(Arc::new(store.provider(connection)?), registry, session, &profile, settings);
+    let agent = Agent::new(Arc::new(store.provider_for(connection, Some(&model))?), registry, session, &profile, settings);
     let agent = match usage {
         Some(usage) => agent.with_recorder(usage),
         None => agent,

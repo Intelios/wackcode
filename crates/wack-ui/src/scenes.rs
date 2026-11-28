@@ -1512,6 +1512,18 @@ pub fn all() -> Vec<Scene> {
             build: |_, cx| providers_scene(Providers::Editing, false, cx),
         },
         Scene {
+            name: "settings-providers-mixed",
+            description: "Settings › Providers editing a multi-API gateway with per-model format overrides (Google badge and expanded Anthropic override).",
+            size: size(px(1180.), px(1200.)),
+            build: |_, cx| providers_scene(Providers::MixedFormats, false, cx),
+        },
+        Scene {
+            name: "settings-providers-local",
+            description: "Settings › Providers editing a keyless local server: Local status, optional key hint, Save ready without a key.",
+            size: size(px(1180.), px(1120.)),
+            build: |_, cx| providers_scene(Providers::LocalKeyless, false, cx),
+        },
+        Scene {
             name: "settings-providers-revealed",
             description: "Settings › Providers with the saved key shown by the eye: plain in its field, and nothing to save.",
             size: size(px(1180.), px(1000.)),
@@ -2705,6 +2717,10 @@ enum Providers {
     Listed,
     Adding,
     Editing,
+    /// A multi-API gateway with per-model format overrides.
+    MixedFormats,
+    /// A saved keyless loopback server (Ollama / LM Studio).
+    LocalKeyless,
     /// A saved key shown plainly by the eye.
     Revealed,
     Empty,
@@ -2770,6 +2786,39 @@ fn providers_scene_over(state: Providers, sidebar_hidden: bool, backdrop: Option
             form.error = Some("The address must start with https:// or http://.".into());
         }
         Providers::Editing => form.edit(&connections[0].clone(), cx),
+        Providers::MixedFormats => {
+            use wack_core::{Connection, Model, WireFormat};
+            let gateway = Connection {
+                id: "c-go".into(),
+                name: "OpenCode Go".into(),
+                format: WireFormat::OpenaiChat,
+                base_url: "https://opencode.ai/zen/go/v1".into(),
+                models: vec![
+                    Model { efforts: fixtures::reasoning_model().efforts, ..Model::new("kimi-k2.5", Some(262_144)) },
+                    Model {
+                        format: Some(WireFormat::GoogleGenerativeAi),
+                        efforts: fixtures::reasoning_model().efforts,
+                        ..Model::new("gemini-3-pro", Some(1_000_000))
+                    },
+                    Model {
+                        format: Some(WireFormat::AnthropicMessages),
+                        efforts: fixtures::reasoning_model().efforts,
+                        ..Model::new("minimax-m2.5", Some(200_000))
+                    },
+                ],
+                enabled: true,
+            };
+            connections.push(gateway.clone());
+            form.edit(&gateway, cx);
+            form.models[2].open = true;
+        }
+        Providers::LocalKeyless => {
+            connections[1].enabled = true;
+            connections[1].name = "Ollama".into();
+            connections[1].base_url = "http://localhost:11434/v1".into();
+            form.edit(&connections[1].clone(), cx);
+            form.models[0].open = true;
+        }
         Providers::Revealed => {
             form.edit(&connections[0].clone(), cx);
             form.show_saved_key("sk-ant-api03-fixture-key-only-not-real-7f3a9c2e5b", cx);

@@ -225,6 +225,7 @@ async fn run(hub: &Hub, specs: &[ServerSpec], folder: &Path, steps: Vec<wack_llm
         ultra_prompt: None,
         compaction_prompt: None,
         commit_attribution: false,
+        session_id: None,
     };
     let mut agent = Agent::new(Arc::new(provider.clone()), registry, session, &Profile::code(), settings);
     if let Some(feature) = assembly.feature {

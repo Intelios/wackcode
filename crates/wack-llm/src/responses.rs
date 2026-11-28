@@ -1,7 +1,6 @@
-//! OpenAI's Responses API, stateless: `store` is off and the whole conversation is sent each time.
-//!
-//! Reasoning items come back encrypted and are replayed as opaque blocks, which is what keeps a
-//! reasoning model coherent across tool calls without the provider storing the conversation.
+//! OpenAI's Responses API, stateless where supported (`store: false`, encrypted reasoning
+//! round-tripped as opaque blocks) and gated via [`Compat`] so third-party / local Responses
+//! servers do not receive unsupported fields.
 
 use std::collections::HashMap;
 
@@ -9,15 +8,27 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     Block, Delta, DeltaSink, Effort, LlmError, Message, Request, Response, Role, StopReason, Usage, WireFormat,
-    anthropic::tool_input, error::ErrorKind,
+    anthropic::tool_input,
+    compat::Compat,
+    error::ErrorKind,
+    model::format_tool_error,
 };
 
-pub fn body(request: &Request) -> Value {
+pub fn body(request: &Request, compat: &Compat) -> Value {
     let mut body = Map::new();
     body.insert("model".into(), json!(request.model));
     body.insert("stream".into(), json!(true));
-    body.insert("store".into(), json!(false));
-    body.insert("include".into(), json!(["reasoning.encrypted_content"]));
+    if compat.responses_send_store_false {
+        body.insert("store".into(), json!(false));
+    }
+    if compat.responses_include_encrypted_reasoning && (request.effort.is_some() || has_encrypted_reasoning(request)) {
+        body.insert("include".into(), json!(["reasoning.encrypted_content"]));
+    }
+    if compat.supports_prompt_cache_key
+        && let Some(session_id) = request.session_id.as_deref().filter(|id| !id.is_empty())
+    {
+        body.insert("prompt_cache_key".into(), json!(session_id));
+    }
     if let Some(max) = request.output_cap(request.max_output_tokens) {
         body.insert("max_output_tokens".into(), json!(max));
     }
@@ -38,7 +49,7 @@ pub fn body(request: &Request) -> Value {
 
     let mut input = Vec::new();
     for message in &request.messages {
-        push_message(message, &mut input);
+        push_message(message, compat, &mut input);
     }
     body.insert("input".into(), Value::Array(input));
 
@@ -61,7 +72,20 @@ pub fn body(request: &Request) -> Value {
     Value::Object(body)
 }
 
-fn push_message(message: &Message, out: &mut Vec<Value>) {
+fn has_encrypted_reasoning(request: &Request) -> bool {
+    request.messages.iter().any(|message| {
+        message.content.iter().any(|block| {
+            matches!(
+                block,
+                Block::Opaque { format: WireFormat::OpenaiResponses, value }
+                    if value["type"] == "reasoning"
+                        && value.get("encrypted_content").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+            )
+        })
+    })
+}
+
+fn push_message(message: &Message, compat: &Compat, out: &mut Vec<Value>) {
     let mut parts = Vec::new();
     let flush = |parts: &mut Vec<Value>, out: &mut Vec<Value>| {
         if !parts.is_empty() {
@@ -83,15 +107,16 @@ fn push_message(message: &Message, out: &mut Vec<Value>) {
                 let arguments = if input.is_object() { input.to_string() } else { "{}".to_string() };
                 out.push(json!({ "type": "function_call", "call_id": id, "name": name, "arguments": arguments }));
             }
-            (Block::ToolResult { tool_use_id, content, images, .. }, _) => {
+            (Block::ToolResult { tool_use_id, content, is_error, images }, _) => {
                 flush(&mut parts, out);
+                let text = if *is_error { format_tool_error(content) } else { content.clone() };
                 // With pictures the output is a list of input items; without, the plain string.
                 let output = if images.is_empty() {
-                    json!(content)
+                    json!(text)
                 } else {
                     let mut items = Vec::new();
-                    if !content.is_empty() {
-                        items.push(json!({ "type": "input_text", "text": content }));
+                    if !text.is_empty() {
+                        items.push(json!({ "type": "input_text", "text": text }));
                     }
                     items.extend(images.iter().map(|image| json!({ "type": "input_image", "image_url": image.data_url() })));
                     Value::Array(items)
@@ -99,6 +124,14 @@ fn push_message(message: &Message, out: &mut Vec<Value>) {
                 out.push(json!({ "type": "function_call_output", "call_id": tool_use_id, "output": output }));
             }
             (Block::Opaque { format: WireFormat::OpenaiResponses, value }, _) => {
+                // Under `store: false`, replaying a reasoning item without `encrypted_content`
+                // makes OpenAI reject the request with `"Item with id 'rs_...' not found"`.
+                if compat.responses_send_store_false
+                    && value["type"] == "reasoning"
+                    && value.get("encrypted_content").and_then(Value::as_str).is_none_or(str::is_empty)
+                {
+                    continue;
+                }
                 flush(&mut parts, out);
                 out.push(value.clone());
             }
@@ -228,8 +261,16 @@ mod tests {
     use super::*;
     use crate::testing;
 
+    fn openai() -> Compat {
+        Compat::resolve(WireFormat::OpenaiResponses, "https://api.openai.com/v1", "gpt-5")
+    }
+
+    fn local() -> Compat {
+        Compat::resolve(WireFormat::OpenaiResponses, "http://localhost:1234/v1", "qwen3")
+    }
+
     #[test]
-    fn body_replays_reasoning_and_calls_as_items() {
+    fn body_replays_encrypted_reasoning_and_calls_as_items() {
         let request = Request {
             model: "m".into(),
             system: vec![],
@@ -238,7 +279,8 @@ mod tests {
                 Message {
                     role: Role::Assistant,
                     content: vec![
-                        Block::Opaque { format: WireFormat::OpenaiResponses, value: json!({"type": "reasoning", "id": "rs_1"}) },
+                        Block::Opaque { format: WireFormat::OpenaiResponses, value: json!({"type": "reasoning", "id": "rs_1", "encrypted_content": "enc"}) },
+                        Block::Opaque { format: WireFormat::OpenaiResponses, value: json!({"type": "reasoning", "id": "rs_unencrypted"}) },
                         Block::Opaque { format: WireFormat::AnthropicMessages, value: json!({"type": "server_tool_use"}) },
                         Block::Text { text: "Looking.".into() },
                         Block::ToolUse { id: "call_1".into(), name: "ls".into(), input: json!({}) },
@@ -253,40 +295,56 @@ mod tests {
             max_output_tokens: None,
             output_limit: None,
             effort: Some(Effort::Max),
+            session_id: Some("chat-9".into()),
         };
-        let body = body(&request);
+        let built = body(&request, &openai());
         let kinds: Vec<_> =
-            body["input"].as_array().unwrap().iter().map(|item| item["type"].as_str().unwrap_or("message")).collect();
+            built["input"].as_array().unwrap().iter().map(|item| item["type"].as_str().unwrap_or("message")).collect();
         assert_eq!(kinds, ["message", "reasoning", "message", "function_call", "function_call_output"]);
-        assert_eq!(body["store"], false);
-        assert_eq!(body["reasoning"]["effort"], "xhigh");
-        assert_eq!(body["input"][4]["output"], "a.rs");
-        assert!(body.get("max_output_tokens").is_none());
+        assert_eq!(built["store"], false);
+        assert_eq!(built["include"], json!(["reasoning.encrypted_content"]));
+        assert_eq!(built["prompt_cache_key"], "chat-9");
+        assert_eq!(built["reasoning"]["effort"], "xhigh");
+        assert_eq!(built["input"][4]["output"], "a.rs");
+        assert!(built.get("max_output_tokens").is_none());
+
+        // Local Responses server omits store, include, and prompt_cache_key.
+        let local_body = body(&request, &local());
+        assert!(local_body.get("store").is_none());
+        assert!(local_body.get("include").is_none());
+        assert!(local_body.get("prompt_cache_key").is_none());
+
         let limit_only = Request { output_limit: Some(4_096), ..request.clone() };
-        assert!(super::body(&limit_only).get("max_output_tokens").is_none(), "a limit alone is never sent");
+        assert!(body(&limit_only, &openai()).get("max_output_tokens").is_none(), "a limit alone is never sent");
         let compaction = Request { max_output_tokens: Some(8_000), ..limit_only };
-        assert_eq!(super::body(&compaction)["max_output_tokens"], 4_096);
+        assert_eq!(body(&compaction, &openai())["max_output_tokens"], 4_096);
     }
 
     #[test]
-    fn tool_result_images_are_input_images_in_the_output() {
+    fn tool_result_images_and_errors_are_encoded_in_output() {
         let image = crate::Image::new("image/jpeg", "BBBB");
         let request = Request {
             model: "m".into(),
             system: vec![],
             messages: vec![Message {
                 role: Role::User,
-                content: vec![Block::ToolResult { tool_use_id: "call_1".into(), content: "Shot.".into(), is_error: false, images: vec![image] }],
+                content: vec![
+                    Block::ToolResult { tool_use_id: "call_1".into(), content: "Shot.".into(), is_error: false, images: vec![image] },
+                    Block::ToolResult { tool_use_id: "call_2".into(), content: "not found".into(), is_error: true, images: vec![] },
+                ],
             }],
             tools: vec![],
             max_output_tokens: None,
             output_limit: None,
             effort: None,
+            session_id: None,
         };
-        let body = body(&request);
-        let output = &body["input"][0]["output"];
+        let built = body(&request, &openai());
+        assert!(built.get("include").is_none(), "no include when neither reasoning nor encrypted history is present");
+        let output = &built["input"][0]["output"];
         assert_eq!(output[0], json!({"type": "input_text", "text": "Shot."}));
         assert_eq!(output[1], json!({"type": "input_image", "image_url": "data:image/jpeg;base64,BBBB"}));
+        assert_eq!(built["input"][1]["output"], "[Tool error]\nnot found");
     }
 
     const STREAM: &str = r#"data: {"type":"response.output_item.added","item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","arguments":""}}

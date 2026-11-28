@@ -1,6 +1,6 @@
 # AGENTS.md
 
-WackCode is a native macOS coding agent: a Rust app drawn with GPUI, with its own agent core. Version 2 (Tauri, React and the Pi coding agent) lives on `2.5-Legacy` and is reference material only. `README.md` still describes version 2 and is rewritten before release; until then, leave it alone.
+WackCode is a native macOS coding agent: a Rust app drawn with GPUI, with its own agent core. Version 2 (Tauri, React and the Pi coding agent) lives on `2.5-Legacy` and is reference material only.
 
 **Keep this file short:** it is sent with every agent request. It holds only rules that any change could break, plus the design direction. Area detail goes in `docs/`, and a feature's invariants go in comments next to its code, so read a file's header comment before changing it.
 

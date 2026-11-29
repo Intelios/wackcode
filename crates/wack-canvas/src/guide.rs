@@ -12,6 +12,7 @@ use crate::model::{
     MAX_TWEAKS_PER_ARTBOARD, MIN_ARTBOARD_SIZE, size_of,
 };
 
+pub const HEADING: &str = "# Canvas guide";
 pub const SECTIONS: &[&str] = &["basics", "explore", "themes", "tweaks", "comments", "fidelity", "craft", "example"];
 /// Cap on the user's brief passed after `/canvas`.
 pub const MAX_REQUEST_CHARS: usize = 20_000;
@@ -59,7 +60,7 @@ The canvas earns its keep when the user can compare real alternatives side by si
 2. **Diverge on purpose.** Draw 3–5 directions that differ on an axis you can name — density, hierarchy, navigation model, colour temperature, type personality, shape language — not five shades of one layout. Low-fidelity sketches are enough to choose a direction; polish comes after.
 3. **Make an honest case for each.** Give each a short evocative name and one line of `notes` saying what it bets on. In your reply, give each its main tradeoff too: a set where only your favourite gets a case is a rigged vote.
 4. **Keep names stable.** Once an artboard is "B · Dense" it keeps that name and id; never renumber or rename options across turns.
-5. **Keep the content identical** across directions: the same realistic data, labels and states, so the comparison is about design. Real-looking content always; never lorem ipsum or invented statistics (use a placeholder like [PRICE] for a fact you don't have).
+5. **Keep the content identical** across directions: the same realistic data, labels and states, so the comparison is about design. Write domain-specific nouns and realistic sample rows — never lorem ipsum, startup placeholder names (Acme, Nexus), buzzwords, or invented metrics, testimonials or trend percentages (use a placeholder like `[PRICE]` for a fact you don't have).
 6. **Show the hard parts.** The state that breaks naive layouts: a long name, an empty list, an error, a busy table. One artboard for a direction's weakest state beats five happy paths.
 7. **Converge on feedback.** When the user picks or mixes ("B's layout with D's colours"), revise in place or add a group such as "Round 2" so the history stays readable. Remove dead ends only when the user agrees or the canvas is crowded.
 8. **Cover the platforms that matter.** If the product ships on phones, put a Phone artboard beside the Desktop one in the same group.
@@ -112,20 +113,20 @@ When the chat has a project with a UI, the mockups should look like they belong 
 
 - **Read before drawing:** the stylesheet or theme file (colour tokens, spacing scale, radii, shadows, fonts), one or two representative components, and any design notes in the repository. Reuse its token names in your css so the user can map a mockup back to code.
 - **Mirror the real shell:** the actual navigation, header and density, so a new screen is judged in context. Reproduce the parts you need in plain HTML and CSS; an artboard can't load the project's files.
+- **Project and user intent override house defaults:** when the project's design system or the user's explicit brief calls for a specific pattern, typography or verbatim copy, follow it over the defaults in "craft".
 - **Don't invent a design system** when one exists. Exploring beyond it is fine when asked; say which artboards depart from it.
 - When the user picks a direction, the markup is a reference, not production code: build it with the project's own components and conventions. `canvas_look` with `html: true` returns an artboard's exact markup if it has left your context."##
             .to_string(),
         "craft" => r##"## Craft
 
-- **Hierarchy first:** one clear primary action per screen, a type scale with real steps (e.g. 12/14/16/20/28), weight and colour doing the work before size does.
-- **A spacing scale** (4/8/12/16/24/32/48) applied consistently, aligned to a grid. Lay out groups of siblings with flex or grid and `gap`, not margins on each.
-- **Real interface details:** focus and hover states, disabled buttons, badges with counts, truncation with ellipses, aligned numbers (`font-variant-numeric: tabular-nums`). Touch targets at least 44 px on phone artboards.
-- **Accessible as drawn:** real `<button>`, `<a href>` and `<input>` with `<label>`, never a clickable `<div>`; `aria-label` on icon-only buttons; text at 4.5:1 contrast, colours that must be told apart differing in lightness, not hue alone.
-- **Pages hold at phone width:** a web page or app screen uses a fluid root (max-width containers, %, rem, fr) so menus stack and toolbars wrap; wide tables scroll in their own box.
-- **Icons** as small inline SVGs in one consistent style and stroke. Never emoji as UI icons, never icon fonts.
-- **Avoid the generic look:** no gradient washes, glassmorphism or shadows on everything; no cards with a coloured left border; no hero sections on app screens; no centred-everything layouts for tools. Give each direction a point of view.
-- **States** — empty, loading (skeletons, not spinners everywhere), error, success — are part of the design; show one when it matters.
-- Keep markup lean: shared styles in one `<style>` block, no frameworks, no base64 blobs (name local images by path instead)."##
+Design with restraint and specificity so every artboard reads as made by a designer, not generated from a template. An existing project's design system or an explicit user request (for a specific aesthetic, uppercase brutalist display, or verbatim copy) always overrides these house defaults.
+
+- **No eyebrow or tracked-caps labels:** never put short inert text above a heading to announce it — whether stacked, in a pill, numbered (`01 / 04`), as a category tag over a card, or as a `TRUSTED BY` strip. Never set labels, captions, table headers, badges, chips or nav links in uppercase or small caps with wide letter-spacing; set them in the body font one step smaller, sentence case, untracked. Open sections with whitespace, a rule, a surface shift, or a heading that announces itself.
+- **Restrained, specific copy (never over-explain):** every heading, subtitle and helper line must earn its place. Omit explanatory subtitles under self-evident headings, especially on app screens, forms and settings. Never write AI copy clichés or filler buzzwords (*seamless*, *elevate*, *supercharge*, *empower*, *unlock*, *effortless*, *next-generation*, *Built for modern teams*, *"Not X. It's Y."* rebuttal cadences, startup placeholder names like *Acme* or *Nexus*, or glued arrows like `Learn more →`). Use concise domain nouns and verbs. Never invent fake metrics, testimonials, customer counts or trend percentages — use realistic sample rows or `[PRICE]`-style placeholders when facts aren't given.
+- **Clean typography:** keep each heading in one weight, one style and one colour — never italicise, bold, colour or highlight a single "accented" word inside a heading. Reserve monospace for real code, IDs or tabular measurements, never as decorative costume on ordinary labels or metadata. Use a type scale with real steps (e.g. 12/14/16/20/28), `text-wrap: balance` on display headings, and `font-variant-numeric: tabular-nums` on figures that compare.
+- **Tokens, surfaces and visual discipline:** declare colours, radii and fonts as `:root` custom properties, and keep the accent colour as a signal rather than washing surfaces. Step through a deliberate surface ladder — whitespace, 1 px hairline, tinted well, or card (with either a hairline border or a subtle shadow, never both) — instead of wrapping everything in cards. Never draw purple-to-blue/pink gradients, floating blurred glow blobs, glassmorphism by reflex, cards nested inside cards, thick coloured side stripes on cards, icon-in-coloured-circle above three identical feature cards, decorative pulsing/status dots, middle-dot meta strings (`A · B · C`), emoji as UI icons, or fake hand-drawn browser/OS title bars.
+- **App screens vs. marketing pages:** working product UIs (dashboards, settings, editors, consoles, tools) have no hero banner, marketing prose or card-grid filler — use compact 32–40 px controls (44 px touch targets on phones), tables or structured lists before cards, one clear primary action, and real empty/loading/error states (skeletons, not spinners everywhere). Marketing and editorial pages lead with a clear focal composition above the fold and vary section rhythm rather than repeating identical gaps and three-up grids.
+- **Layout, icons and accessibility:** apply a consistent spacing scale (4/8/12/16/24/32/48) with flex or grid and `gap`, never margins on every sibling. Use a fluid root (`max-width` containers, `%`, `rem`, `minmax(0, 1fr)`) so pages hold at phone width without horizontal overflow and wide tables scroll in their own box. Draw icons as small inline SVGs in one consistent stroke, never icon fonts. Use real `<button>`, `<a href>` and `<input>` with `<label>` (never a clickable `<div>`), instant `:focus-visible` rings, `aria-label` on icon-only controls, and at least 4.5:1 body text contrast (3:1 for large text, icons and borders). Keep markup lean: shared styles in one `<style>` block, no frameworks, no base64 blobs (name local images by path instead)."##
             .to_string(),
         "example" => r##"## Example
 
@@ -154,15 +155,28 @@ Then fix what the report shows, and give a short reply naming the three themes, 
     }
 }
 
-/// The sections asked for, in the guide's own order; all of them when none are named.
+/// The sections asked for, in the guide's own order; all of them when none are named (or none
+/// match). A partial request always carries `craft` so the anti-slop rules are never skipped.
 pub fn guide(sections: &[String]) -> String {
-    let wanted: Vec<&str> = if sections.is_empty() {
+    let matched: Vec<&str> = SECTIONS.iter().copied().filter(|name| sections.iter().any(|s| s == name)).collect();
+    let wanted: Vec<&str> = if matched.is_empty() {
         SECTIONS.to_vec()
     } else {
-        SECTIONS.iter().copied().filter(|name| sections.iter().any(|s| s == name)).collect()
+        SECTIONS.iter().copied().filter(|name| *name == "craft" || matched.contains(name)).collect()
     };
-    let mut parts = vec!["# Canvas guide".to_string()];
-    parts.extend(wanted.into_iter().map(section));
+    render(&wanted)
+}
+
+/// The whole guide tailored to whether the chat has a project (`fidelity` included only when it
+/// does), used by `/canvas` and when a model calls `canvas` before reading the guide.
+pub fn command_guide(has_project: bool) -> String {
+    let wanted: Vec<&str> = SECTIONS.iter().copied().filter(|name| has_project || *name != "fidelity").collect();
+    render(&wanted)
+}
+
+fn render(sections: &[&str]) -> String {
+    let mut parts = vec![HEADING.to_string()];
+    parts.extend(sections.iter().copied().map(section));
     parts.join("\n\n")
 }
 
@@ -181,13 +195,7 @@ pub fn command_prompt(request: &str, has_project: bool) -> String {
          The `canvas` and `canvas_look` tools are already loaded and the full canvas guide is below, \
          so skip `canvas_guide` and draw directions directly with `canvas`."
     };
-    let sections: Vec<String> = SECTIONS
-        .iter()
-        .copied()
-        .filter(|name| has_project || *name != "fidelity")
-        .map(str::to_string)
-        .collect();
-    let body = guide(&sections);
+    let body = command_guide(has_project);
     let ask = if brief.is_empty() {
         "The user invoked `/canvas` without a brief yet. Ask briefly what screen, flow or component \
          they want to explore (and any constraints or directions to try) before drawing."
@@ -210,7 +218,33 @@ mod tests {
         let whole = guide(&[]);
         let positions: Vec<usize> = SECTIONS.iter().map(|name| whole.find(&section(name)).unwrap()).collect();
         assert!(positions.windows(2).all(|w| w[0] < w[1]));
-        assert_eq!(guide(&["tweaks".into(), "nope".into()]), format!("# Canvas guide\n\n{}", section("tweaks")));
+        // Unknown section names alone fall back to the full guide.
+        assert_eq!(guide(&["nope".into()]), whole);
+    }
+
+    #[test]
+    fn partial_guide_requests_always_carry_craft_in_canonical_order() {
+        let partial = guide(&["tweaks".into(), "nope".into()]);
+        assert_eq!(partial, format!("{HEADING}\n\n{}\n\n{}", section("tweaks"), section("craft")));
+
+        let late = guide(&["example".into(), "explore".into()]);
+        assert_eq!(late, format!("{HEADING}\n\n{}\n\n{}\n\n{}", section("explore"), section("craft"), section("example")));
+    }
+
+    #[test]
+    fn craft_covers_the_anti_slop_floor_and_app_versus_marketing_rules() {
+        let craft = section("craft");
+        for phrase in [
+            "No eyebrow or tracked-caps labels",
+            "Restrained, specific copy (never over-explain)",
+            "one weight, one style and one colour",
+            "purple-to-blue/pink gradients",
+            "cards nested inside cards",
+            "App screens vs. marketing pages",
+            "explicit user request",
+        ] {
+            assert!(craft.contains(phrase), "missing {phrase:?} in craft");
+        }
     }
 
     #[test]

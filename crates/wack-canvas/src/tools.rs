@@ -5,6 +5,8 @@
 //! and are offered only where a canvas can be drawn (`Canvases::available`).
 //!
 //! Invariants:
+//! - The chat's first `canvas` call requires the canvas guide in the conversation (from `/canvas`
+//!   or `canvas_guide`); calling `canvas` cold returns the guide inline before writing anything.
 //! - `canvas` returns once the artboards it changed are drawn, with a report of each (size,
 //!   overflow, console errors and warnings), so the model learns of a broken artboard from the
 //!   call that broke it rather than from a screenshot it has to ask for.
@@ -21,7 +23,7 @@ use async_trait::async_trait;
 use base64::Engine;
 use serde_json::{Value, json};
 use wack_agent::{Tool, ToolContext, ToolOutput, ToolSpec, tool::Loading};
-use wack_llm::Image;
+use wack_llm::{Block, Image, Message};
 
 use crate::{
     canvases::Canvases,
@@ -65,7 +67,7 @@ impl Tool for Guide {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: CANVAS_GUIDE.into(),
-            description: "Read the canvas guide: how to draw artboards on a canvas, explore directions, make themes and tweaks, act on the user's comments, stay true to the project, and craft. Read it before your first canvas call in a chat; ask for sections to read just those.".into(),
+            description: "Read the canvas guide: how to draw artboards on a canvas, explore directions, make themes and tweaks, act on the user's comments, stay true to the project, and craft (anti-slop rules included). Read it before your first canvas call in a chat; ask for sections to read just those (craft is always included).".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -95,6 +97,7 @@ impl Tool for Draw {
             description: format!(
                 "Add, revise or remove artboards on a canvas: a board of whole HTML mockups the user pans, zooms, plays, comments on and tweaks in the Canvas pane beside the chat. Use it to explore UI directions side by side; a single chart or diagram doesn't need one. Read canvas_guide before your first call in a chat.\n\n\
                  Each artboard is a self-contained, offline HTML page at a fixed width (and a fixed height, or as tall as its content). Start a canvas with a title; later calls pass its id. Revise an artboard by its id with only the fields that change, and prefer `edits` (exact find-and-replace on the current markup) to resending it. Up to {MAX_ARTBOARDS_PER_CALL} artboards a call.\n\n\
+                 Design floor (unless an existing project's design system or the user's explicit brief asks otherwise): declare colours, radii and fonts as `:root` custom properties; no eyebrow text above headings and no tracked-caps labels (set labels, captions, table headers, chips and nav links in sentence case, untracked); keep each heading in one weight, style and colour (never italicise or colour a single accent word); write concise domain-specific copy without filler subtitles under obvious headings, AI buzzwords, glued arrows (`Learn more →`) or invented metrics; no purple-to-blue/pink gradients, glow blobs, card-in-card nesting, coloured card side stripes, fake window chrome or emoji icons; match project tokens first when present.\n\n\
                  The result reports every artboard it drew: its size, overflow, and console errors and warnings. Fix what it shows, then keep your reply short and ask which direction to take."
             ),
             input_schema: json!({
@@ -136,11 +139,22 @@ impl Tool for Draw {
         }
     }
 
-    async fn run(&self, input: Value, _context: &ToolContext<'_>) -> Result<ToolOutput, String> {
+    async fn run(&self, input: Value, context: &ToolContext<'_>) -> Result<ToolOutput, String> {
         let canvases = self.canvases.clone();
+        let needs_guide = !context.seen.messages.is_empty() && !seen_guide(context.seen.messages);
+        let has_project = context.confine.is_none();
         let planned = tokio::task::spawn_blocking({
             let canvases = canvases.clone();
-            move || canvases.apply(&input)
+            move || {
+                if needs_guide && canvases.list().is_empty() {
+                    return Err(format!(
+                        "Read the canvas guide before drawing the first artboard in this chat. \
+                         The full guide is below — review its exploration and craft rules (revise your markup to drop any eyebrow labels, tracked-caps tags, filler subtitles or generic card tells), then call `canvas` again.\n\n{}",
+                        guide::command_guide(has_project)
+                    ));
+                }
+                canvases.apply(&input)
+            }
         })
         .await
         .map_err(|_| "The canvas could not be saved.".to_string())??;
@@ -156,6 +170,16 @@ impl Tool for Draw {
         }
         Ok(text.into())
     }
+}
+
+/// Whether the conversation has already seen the canvas guide (from `/canvas`, `canvas_guide`,
+/// or a cold first `canvas` call's refusal).
+fn seen_guide(messages: &[Message]) -> bool {
+    messages.iter().flat_map(|message| &message.content).any(|block| match block {
+        Block::Text { text } => text.contains(guide::HEADING),
+        Block::ToolResult { content, .. } => content.contains(guide::HEADING),
+        _ => false,
+    })
 }
 
 /// The last artboard name in a `canvas` call still being written (its partial JSON): what the
@@ -477,5 +501,132 @@ mod tests {
         assert_eq!(pick_canvas(&one, None).unwrap().id, "t");
         assert!(pick_canvas(&[], None).unwrap_err().contains("no canvas yet"));
         assert!(pick_canvas(&one, Some("x")).unwrap_err().contains("Canvases: t."));
+    }
+
+    struct StubBackend;
+
+    impl wack_browser::Backend for StubBackend {
+        fn create(&self, tab: Arc<wack_browser::Tab>, url: String) -> wack_browser::tabs::BoxFuture<Result<(), String>> {
+            tab.update(|state| {
+                state.url = url;
+                state.loading = false;
+            });
+            Box::pin(async { Ok(()) })
+        }
+        fn close(&self, _id: wack_browser::TabId) {}
+        fn navigate(&self, _id: wack_browser::TabId, _nav: wack_browser::Nav) -> wack_browser::tabs::BoxFuture<Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn cdp(&self, _id: wack_browser::TabId, method: String, _params: Value) -> wack_browser::tabs::BoxFuture<Result<Value, String>> {
+            let reply = match method.as_str() {
+                "Page.captureScreenshot" => json!({ "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=" }),
+                "Runtime.evaluate" => json!({ "result": { "value": { "content": 300, "scroll": [400, 300], "elements": [] } } }),
+                _ => Value::Null,
+            };
+            Box::pin(async move { Ok(reply) })
+        }
+        fn answer_dialog(&self, _id: wack_browser::TabId, _accept: bool, _text: Option<String>) -> wack_browser::tabs::BoxFuture<Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn context_with<'a>(messages: &'a [Message], confined: bool) -> ToolContext<'a> {
+        let mut ctx = ToolContext::detached("/");
+        ctx.seen.messages = messages;
+        if confined {
+            ctx.confine = Some(std::path::PathBuf::from("/tmp/scratchpad"));
+        }
+        ctx
+    }
+
+    #[test]
+    fn canvas_spec_carries_the_anti_slop_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let canvases = Canvases::new(dir.path(), Some(Arc::new(StubBackend)));
+        let draw = tools(canvases).into_iter().find(|t| t.spec().name == CANVAS).unwrap();
+        let desc = draw.spec().description;
+        assert!(desc.contains("no eyebrow text above headings"));
+        assert!(desc.contains("no tracked-caps labels"));
+        assert!(desc.contains("card-in-card nesting"));
+    }
+
+    #[tokio::test]
+    async fn first_draw_requires_the_guide_in_agent_runs_but_passes_detached_slash_guide_and_existing_canvases() {
+        let payload = json!({
+            "title": "Settings",
+            "artboards": [{ "name": "Calm", "width": 400, "height": 300, "html": "<main><h1>Settings</h1></main>" }]
+        });
+
+        // 1. Detached calls (`seen.messages` empty, e.g. automation socket) run straight through.
+        let detached_dir = tempfile::tempdir().unwrap();
+        let detached_canvases = Canvases::new(detached_dir.path(), Some(Arc::new(StubBackend)));
+        let out = call(detached_canvases.clone(), CANVAS, payload.clone()).await.unwrap();
+        assert!(out.text.contains("Started canvas “Settings”"));
+        assert_eq!(detached_canvases.list().len(), 1);
+
+        // 2. Cold Code chat call without guide refuses, writes nothing, returns guide with `fidelity`,
+        //    and succeeds on the immediate retry once that refusal is in `seen.messages`.
+        let code_dir = tempfile::tempdir().unwrap();
+        let code_canvases = Canvases::new(code_dir.path(), Some(Arc::new(StubBackend)));
+        let draw = tools(code_canvases.clone()).into_iter().find(|t| t.spec().name == CANVAS).unwrap();
+        let cold = vec![Message::user("Design a settings page")];
+        let err = draw.run(payload.clone(), &context_with(&cold, false)).await.unwrap_err();
+        assert!(err.contains(guide::HEADING));
+        assert!(err.contains("## Fidelity to the project"));
+        assert!(err.contains("## Craft"));
+        assert!(code_canvases.list().is_empty(), "refused cold call writes nothing");
+
+        let retry = vec![
+            Message::user("Design a settings page"),
+            Message {
+                role: wack_llm::Role::User,
+                content: vec![Block::ToolResult { tool_use_id: "c1".into(), content: err, is_error: true, images: Vec::new() }],
+            },
+        ];
+        let ok = draw.run(payload.clone(), &context_with(&retry, false)).await.unwrap();
+        assert!(ok.text.contains("Started canvas “Settings”"));
+        assert_eq!(code_canvases.list().len(), 1);
+
+        // 3. After compaction wipes `seen.messages` back to a summary without the guide, an existing
+        //    canvas in the chat still revises cleanly without re-requiring the guide.
+        let compacted = vec![Message::user("Compacted summary without the guide heading.")];
+        let revise = json!({
+            "canvas": "settings",
+            "artboards": [{ "id": "calm", "edits": [{ "old": "Settings", "new": "Account" }] }]
+        });
+        let revised = draw.run(revise, &context_with(&compacted, false)).await.unwrap();
+        assert!(revised.text.contains("Updated canvas “Settings”"));
+
+        // 4. Cold Chat scratchpad (`confine.is_some()`) omits `fidelity` from the inline guide.
+        let chat_dir = tempfile::tempdir().unwrap();
+        let chat_canvases = Canvases::new(chat_dir.path(), Some(Arc::new(StubBackend)));
+        let chat_draw = tools(chat_canvases).into_iter().find(|t| t.spec().name == CANVAS).unwrap();
+        let chat_err = chat_draw.run(payload.clone(), &context_with(&cold, true)).await.unwrap_err();
+        assert!(chat_err.contains(guide::HEADING));
+        assert!(!chat_err.contains("## Fidelity to the project"));
+        assert!(chat_err.contains("## Craft"));
+
+        // 5. `/canvas` command prompt or a prior `canvas_guide` call passes on the first draw.
+        let slash_dir = tempfile::tempdir().unwrap();
+        let slash_canvases = Canvases::new(slash_dir.path(), Some(Arc::new(StubBackend)));
+        let slash_draw = tools(slash_canvases).into_iter().find(|t| t.spec().name == CANVAS).unwrap();
+        let slash_msgs = vec![Message::user(guide::command_prompt("Settings", true))];
+        assert!(slash_draw.run(payload.clone(), &context_with(&slash_msgs, false)).await.is_ok());
+
+        let guided_dir = tempfile::tempdir().unwrap();
+        let guided_canvases = Canvases::new(guided_dir.path(), Some(Arc::new(StubBackend)));
+        let all_tools = tools(guided_canvases);
+        let guide_tool = all_tools.iter().find(|t| t.spec().name == CANVAS_GUIDE).unwrap();
+        let guided_draw = all_tools.iter().find(|t| t.spec().name == CANVAS).unwrap();
+        let guide_out = guide_tool.run(json!({ "sections": ["explore"] }), &ToolContext::detached("/")).await.unwrap();
+        assert!(guide_out.text.contains("## Craft"), "partial canvas_guide still includes craft");
+        let guided_msgs = vec![
+            Message::user("Explore settings"),
+            Message {
+                role: wack_llm::Role::User,
+                content: vec![Block::ToolResult { tool_use_id: "g1".into(), content: guide_out.text, is_error: false, images: Vec::new() }],
+            },
+        ];
+        assert!(guided_draw.run(payload, &context_with(&guided_msgs, false)).await.is_ok());
     }
 }

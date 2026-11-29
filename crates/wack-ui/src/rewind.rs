@@ -237,6 +237,19 @@ pub fn card(card: &Card, theme: &Theme) -> AnyElement {
         )
         .child(div().typography(Type::Small).text_color(theme.text_dim).child(body))
         .child(files)
+        .when(card.preview.as_ref().is_some_and(|preview| preview.canvas_changed), |column| {
+            column.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .typography(Type::Small)
+                    .text_color(theme.text_dim)
+                    .child(Icon::Board.view(px(12.), theme.accent_text))
+                    .child("Canvases also go back to how they were before this message.")
+                    .tag("rewind-canvas-note"),
+            )
+        })
         .when_some(card.error.clone(), |column, error| column.child(div().typography(Type::Small).text_color(theme.danger).child(error)))
         .child(buttons)
         .tag("rewind-card")
@@ -353,7 +366,13 @@ fn tick(tick: Tick, theme: &Theme) -> impl IntoElement {
 
 /// The row a rewind leaves at the end of the transcript until anything runs: Undo brings back
 /// what it took away.
-pub fn rewound(files: bool, theme: &Theme) -> AnyElement {
+pub fn rewound(files: bool, canvas: bool, theme: &Theme) -> AnyElement {
+    let subtitle = match (files, canvas) {
+        (true, true) => "Undo brings back the messages after this point, and the files and canvases as they were.",
+        (true, false) => "Undo brings back the messages after this point, and the files as they were.",
+        (false, true) => "Undo brings back the messages after this point, and the canvases as they were.",
+        (false, false) => "Undo brings back the messages after this point.",
+    };
     div()
         .w_full()
         .flex()
@@ -372,11 +391,7 @@ pub fn rewound(files: bool, theme: &Theme) -> AnyElement {
                 .flex()
                 .flex_col()
                 .child(div().typography(Type::UiStrong).text_color(theme.text).child("Rewound"))
-                .child(div().typography(Type::Small).text_color(theme.text_dim).child(if files {
-                    "Undo brings back the messages after this point, and the files as they were."
-                } else {
-                    "Undo brings back the messages after this point."
-                })),
+                .child(div().typography(Type::Small).text_color(theme.text_dim).child(subtitle)),
         )
         .child(Button::new("undo-rewind", "Undo", Kind::Secondary).action(UndoRewind))
         .tag("rewound")

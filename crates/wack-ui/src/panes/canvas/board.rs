@@ -28,6 +28,12 @@ pub const ZOOM_STEP: f32 = 1.25;
 pub const FAR_ZOOM: f32 = 0.25;
 /// Space kept around what a fit shows, in screen points.
 pub const FIT_PADDING: f32 = 48.;
+/// Highest zoom offered inside Play.
+pub const PLAY_MAX_ZOOM: f32 = 2.;
+/// Window margins reserved around the stage in Present mode (clear of traffic lights and bottom bar).
+pub const PRESENT_TOP: f32 = 48.;
+pub const PRESENT_SIDE: f32 = 48.;
+pub const PRESENT_BOTTOM: f32 = 96.;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
@@ -245,6 +251,123 @@ pub fn between(from: Camera, to: Camera, t: f32) -> Camera {
     Camera { x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t, zoom }
 }
 
+/// The stage rectangle (in pane or window points) and Chromium layout metrics for a live
+/// artboard in Play or Present.
+///
+/// Invariant: `rect.width ≈ artboard_w * display` and `rect.height ≈ css_height * display`, and
+/// `rect` is centred inside the available area so the native view never overflows its host.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stage {
+    /// Where the stage sits, centred inside its available area.
+    pub rect: Rect,
+    /// Visual scale of the artboard (CSS px → screen pt).
+    pub zoom: f32,
+    /// `Emulation.setDeviceMetricsOverride` `scale`.
+    pub display: f32,
+    /// Visual-viewport pinch scale (`1.0` normally, `> 1.0` when zoomed past what fits).
+    pub page_scale: f32,
+    /// CSS viewport height passed to Chromium (exact height for fixed screens, or the visible
+    /// viewport height for tall auto-height pages so Chromium scrolls vertically).
+    pub css_height: u32,
+    /// True when the artboard's content is taller than the live viewport and scrolls vertically.
+    pub scrollable: bool,
+}
+
+impl Stage {
+    pub fn live_view(&self) -> wack_canvas::LiveView {
+        wack_canvas::LiveView {
+            height: self.css_height,
+            display: f64::from(self.display),
+            page_scale: f64::from(self.page_scale),
+        }
+    }
+}
+
+/// Lays out an artboard inside `area` for Play mode.
+///
+/// - Auto-height artboards (`fixed_h.is_none()`) default to `fit_width` (capped at 100%) and
+///   scroll vertically inside Chromium when taller than `area`, instead of squishing the whole
+///   page down to ~20%.
+/// - Fixed-height artboards (`fixed_h.is_some()`) default to fitting both axes so the whole
+///   screen is visible, and always keep `css_height == fixed_h` so `100vh` stays intact.
+/// - `requested_zoom` lets the user zoom inside Play without leaving it.
+pub fn play_stage(artboard_w: u32, fixed_h: Option<u32>, content_h: u32, area: Rect, requested_zoom: Option<f32>) -> Stage {
+    let w = artboard_w.max(1) as f32;
+    let total_h = fixed_h.unwrap_or(content_h).max(1) as f32;
+    let avail_w = area.width.max(1.);
+    let avail_h = area.height.max(1.);
+    let fit_w = (avail_w / w).clamp(MIN_ZOOM, 1.);
+    let fit_both = (avail_w / w).min(avail_h / total_h).clamp(MIN_ZOOM, 1.);
+
+    let default_zoom = if fixed_h.is_none() { fit_w } else { fit_both };
+    let zoom = requested_zoom.map_or(default_zoom, |z| z.clamp(MIN_ZOOM, PLAY_MAX_ZOOM));
+
+    let (display, page_scale, stage_w, stage_h, css_height, scrollable) = match fixed_h {
+        None => {
+            let max_display = (avail_w / w).clamp(MIN_ZOOM, PLAY_MAX_ZOOM);
+            let display = zoom.min(max_display).clamp(MIN_ZOOM, PLAY_MAX_ZOOM);
+            let page_scale = (zoom / display).max(1.);
+            let stage_w = (w * display).min(avail_w).max(1.);
+            let full_screen_h = total_h * display;
+            let scrollable = full_screen_h > avail_h + 1.;
+            let stage_h = full_screen_h.min(avail_h).max(1.);
+            let css_height = if scrollable {
+                (stage_h / display)
+                    .round()
+                    .clamp(wack_canvas::model::MIN_ARTBOARD_SIZE as f32, total_h) as u32
+            } else {
+                content_h.max(1)
+            };
+            (display, page_scale, stage_w, stage_h, css_height, scrollable)
+        }
+        Some(fh) => {
+            let max_display = (avail_w / w).min(avail_h / total_h).clamp(MIN_ZOOM, PLAY_MAX_ZOOM);
+            let display = zoom.min(max_display).clamp(MIN_ZOOM, PLAY_MAX_ZOOM);
+            let page_scale = (zoom / display).max(1.);
+            let stage_w = (w * display).min(avail_w).max(1.);
+            let stage_h = (total_h * display).min(avail_h).max(1.);
+            (display, page_scale, stage_w, stage_h, fh.max(1), false)
+        }
+    };
+
+    let rect = Rect {
+        x: area.x + (avail_w - stage_w) / 2.,
+        y: area.y + (avail_h - stage_h) / 2.,
+        width: stage_w,
+        height: stage_h,
+    };
+    Stage { rect, zoom, display, page_scale, css_height, scrollable }
+}
+
+/// Lays out an artboard inside the full window for Present mode.
+///
+/// When `live` is true (CEF available), auto-height pages fit width up to 100% and scroll
+/// natively, while fixed screens fit whole up to 100%. When `live` is false (static PNG
+/// fallback / gallery scenes), the whole artboard fits both axes up to 200% (pictures are 2×).
+pub fn present_stage(artboard_w: u32, fixed_h: Option<u32>, content_h: u32, viewport: (f32, f32), live: bool) -> Stage {
+    let area = Rect {
+        x: PRESENT_SIDE,
+        y: PRESENT_TOP,
+        width: (viewport.0 - 2. * PRESENT_SIDE).max(160.),
+        height: (viewport.1 - PRESENT_TOP - PRESENT_BOTTOM).max(160.),
+    };
+    if live {
+        return play_stage(artboard_w, fixed_h, content_h, area, None);
+    }
+    let w = artboard_w.max(1) as f32;
+    let total_h = fixed_h.unwrap_or(content_h).max(1) as f32;
+    let zoom = (area.width / w).min(area.height / total_h).clamp(MIN_ZOOM, 2.);
+    let stage_w = (w * zoom).max(1.);
+    let stage_h = (total_h * zoom).max(1.);
+    let rect = Rect {
+        x: area.x + (area.width - stage_w) / 2.,
+        y: area.y + (area.height - stage_h) / 2.,
+        width: stage_w,
+        height: stage_h,
+    };
+    Stage { rect, zoom, display: zoom, page_scale: 1., css_height: total_h.round() as u32, scrollable: false }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -313,5 +436,63 @@ mod tests {
         assert_eq!(between(from, to, 0.), from);
         let end = between(from, to, 1.);
         assert!((end.zoom - 2.).abs() < 1e-5 && end.x == 100.);
+    }
+
+    #[test]
+    fn play_stage_opens_tall_auto_height_pages_at_readable_width_with_scrolling() {
+        let area = Rect { x: 12., y: 56., width: 760., height: 620. };
+
+        // A 1440×3200 landing page fills pane width (~53%) and scrolls instead of squishing to 19%.
+        let tall = play_stage(1440, None, 3200, area, None);
+        assert!((tall.zoom - 760. / 1440.).abs() < 1e-4, "{tall:?}");
+        assert_eq!(tall.display, tall.zoom);
+        assert_eq!(tall.page_scale, 1.);
+        assert!(tall.scrollable);
+        assert!((tall.rect.width - 760.).abs() < 0.5 && (tall.rect.height - 620.).abs() < 0.5);
+        assert!((tall.css_height as f32 * tall.display - tall.rect.height).abs() <= 1.5);
+
+        // A 390×2200 phone feed opens at 100% native size and scrolls natively.
+        let phone = play_stage(390, None, 2200, area, None);
+        assert_eq!(phone.zoom, 1.);
+        assert_eq!(phone.display, 1.);
+        assert_eq!(phone.page_scale, 1.);
+        assert!(phone.scrollable);
+        assert_eq!((phone.rect.width, phone.rect.height, phone.css_height), (390., 620., 620));
+
+        // Zooming the phone feed to 150% uses crisp device scale since 585 <= 760.
+        let phone_zoomed = play_stage(390, None, 2200, area, Some(1.5));
+        assert_eq!(phone_zoomed.display, 1.5);
+        assert_eq!(phone_zoomed.page_scale, 1.);
+        assert!((phone_zoomed.rect.width - 585.).abs() < 0.5);
+        assert!(phone_zoomed.scrollable);
+
+        // Zooming the 1440 landing page to 100% engages visual-viewport page_scale cleanly.
+        let tall_100 = play_stage(1440, None, 3200, area, Some(1.0));
+        assert_eq!(tall_100.zoom, 1.0);
+        assert!((tall_100.display - 760. / 1440.).abs() < 1e-4);
+        assert!((tall_100.display * tall_100.page_scale - 1.0).abs() < 1e-4);
+        assert!(tall_100.rect.width <= area.width + 0.5 && tall_100.rect.height <= area.height + 0.5);
+
+        // Fixed-height screens fit both axes and keep exact css_height for 100vh.
+        let fixed = play_stage(1440, Some(900), 900, area, None);
+        assert!(!fixed.scrollable);
+        assert_eq!(fixed.css_height, 900);
+        assert!((fixed.rect.width - 760.).abs() < 0.5);
+        assert!((fixed.rect.height - 900. * fixed.display).abs() < 0.5);
+    }
+
+    #[test]
+    fn present_stage_scrolls_tall_pages_when_live_and_fits_whole_png_when_static() {
+        let live_tall = present_stage(1440, None, 3200, (1512., 940.), true);
+        assert!(live_tall.scrollable);
+        assert!(live_tall.zoom > 0.95 && live_tall.zoom <= 1.0);
+        assert!(live_tall.rect.y >= PRESENT_TOP - 0.5);
+
+        let static_tall = present_stage(1440, None, 3200, (1512., 940.), false);
+        assert!(!static_tall.scrollable);
+        assert!(static_tall.rect.height <= 940. - PRESENT_TOP - PRESENT_BOTTOM + 0.5);
+
+        let static_small = present_stage(320, Some(240), 240, (1512., 940.), false);
+        assert_eq!(static_small.zoom, 2.);
     }
 }

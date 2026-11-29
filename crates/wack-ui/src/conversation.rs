@@ -63,7 +63,7 @@ pub enum Entry {
     News(News),
     /// The user rewound the chat to here and nothing has run since, so it can be undone.
     /// `files`: the rewind put files back too.
-    Rewound { files: bool },
+    Rewound { files: bool, canvas: bool },
 }
 
 /// A compaction boundary in the conversation: what the summary carried into the model's context.
@@ -483,8 +483,8 @@ impl Conversation {
         }
         conversation.flush_notices();
         conversation.close_turn(None);
-        if let Some(HistoryEntry::Rewound { files }) = history.last() {
-            conversation.entries.push(Entry::Rewound { files: *files });
+        if let Some(HistoryEntry::Rewound { files, canvas }) = history.last() {
+            conversation.entries.push(Entry::Rewound { files: *files, canvas: *canvas });
         }
         conversation
     }
@@ -993,16 +993,16 @@ mod tests {
         assert_eq!(numbered, [(0, "one".into()), (1, "steered".into()), (2, "two".into()), (3, "three".into())]);
 
         // Rewinding message 2 leaves messages 0 and 1, and offers its undo last.
-        wack_core::rewind::rewind(&path, 2, None).unwrap();
+        wack_core::rewind::rewind(&path, 2, None, None).unwrap();
         let mut conversation = Conversation::from_history(&wack_core::history(&path).unwrap());
         assert_eq!(conversation.prompt_count(), 2);
         assert!(matches!(conversation.prompt(1), Some(Entry::Prompt { text, .. }) if text == "steered"));
-        assert_eq!(conversation.entries.last(), Some(&Entry::Rewound { files: false }));
+        assert_eq!(conversation.entries.last(), Some(&Entry::Rewound { files: false, canvas: false }));
         assert!(conversation.forget_rewind());
         assert!(!matches!(conversation.entries.last(), Some(Entry::Rewound { .. })));
 
         // Rewinding the message sent while the agent worked keeps the turn up to it.
-        wack_core::rewind::rewind(&path, 1, None).unwrap();
+        wack_core::rewind::rewind(&path, 1, None, None).unwrap();
         let conversation = Conversation::from_history(&wack_core::history(&path).unwrap());
         assert_eq!(conversation.prompt_count(), 1);
         let Some(Entry::Turn(turn)) = conversation.entries.iter().rev().find(|entry| matches!(entry, Entry::Turn(_))) else {

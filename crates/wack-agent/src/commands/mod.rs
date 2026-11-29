@@ -40,6 +40,7 @@ pub struct Builtin {
 pub const BUILTINS: &[Builtin] = &[
     Builtin { name: "compact", hint: Some("[focus]"), description: "Summarise older conversation context" },
     Builtin { name: "init", hint: None, description: "Create or refine this project's AGENTS.md" },
+    Builtin { name: "canvas", hint: Some("[brief]"), description: "Explore UI directions on a canvas beside the chat" },
     Builtin { name: "new", hint: None, description: "Open a new chat" },
     Builtin { name: "name", hint: Some("<name>"), description: "Rename this chat" },
     Builtin { name: "copy", hint: None, description: "Copy the latest reply" },
@@ -493,7 +494,7 @@ mod tests {
     #[test]
     fn the_first_claim_wins_and_later_ones_are_renamed() {
         let commands = catalog(&[template("review"), template("new")], &[skill("review", "a"), skill("pdf", "a"), skill("copy", "a")], &HashSet::new());
-        assert_eq!(names(&commands)[5..], ["review", "command:new", "skill:review", "pdf", "skill:copy"]);
+        assert_eq!(names(&commands)[6..], ["review", "command:new", "skill:review", "pdf", "skill:copy"]);
         let pdf = find(&commands, "pdf").unwrap();
         assert_eq!(pdf.aliases, ["skill:pdf"]);
         assert_eq!(find(&commands, "skill:pdf").unwrap().name, "pdf");
@@ -506,14 +507,14 @@ mod tests {
         let mut taken = template("pdf");
         taken.name = "skill:pdf".into();
         let commands = catalog(&[template("pdf"), taken], &[skill("pdf", "a")], &HashSet::new());
-        assert_eq!(names(&commands)[5..], ["pdf", "skill:pdf", "skill:pdf:2"]);
+        assert_eq!(names(&commands)[6..], ["pdf", "skill:pdf", "skill:pdf:2"]);
     }
 
     #[test]
     fn switching_one_off_frees_its_name() {
         let off = HashSet::from([file_key(Kind::Template, Path::new("/c/review.md")), builtin_key("copy")]);
         let commands = catalog(&[template("review")], &[skill("review", "a"), skill("copy", "a")], &off);
-        assert_eq!(names(&commands), ["compact", "init", "new", "name", "review", "skill:copy"]);
+        assert_eq!(names(&commands), ["compact", "init", "canvas", "new", "name", "review", "skill:copy"]);
     }
 
     #[test]

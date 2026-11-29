@@ -923,6 +923,8 @@ impl ChatSession {
         conversation.summaries = std::mem::take(&mut self.conversation.summaries);
         self.conversation = conversation;
         self.conversation.agents = self.agent_rows();
+        self.comment_drafts = self.canvases.drafts();
+        self.canvas_faces.clear();
         self.cache = ReplyCache::default();
         self.refresh_from(0);
         self.count_changes(cx);
@@ -1562,20 +1564,27 @@ fn watch_canvases(canvases: &wack_canvas::Canvases, cx: &mut Context<ChatSession
     cx.spawn(async move |this, cx| {
         while let Some(first) = receiver.next().await {
             let mut started = false;
+            let mut reloaded = false;
             let mut signal = Some(first);
             let mut drained = 0usize;
             while let Some(next) = signal {
-                if matches!(next, wack_canvas::Signal::Changed { created: true, .. }) {
-                    started = true;
+                match next {
+                    wack_canvas::Signal::Changed { created: true, .. } => started = true,
+                    wack_canvas::Signal::Reloaded => reloaded = true,
+                    _ => {}
                 }
                 drained += 1;
                 signal = if drained < MAX_EVENT_BATCH { receiver.try_recv().ok() } else { None };
             }
             let kept = this.update(cx, |chat, cx| {
-                if started {
+                if started && !reloaded {
                     cx.emit(ChatEvent::AgentStartedCanvas);
                 }
-                chat.panes.refresh_canvas(cx);
+                if reloaded {
+                    chat.panes.reload_canvas(cx);
+                } else {
+                    chat.panes.refresh_canvas(cx);
+                }
                 chat.comment_drafts = chat.canvases.drafts();
                 chat.canvas_faces.clear();
                 chat.fill_canvas_cards(0);

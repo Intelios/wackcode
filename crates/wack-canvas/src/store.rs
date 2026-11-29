@@ -23,7 +23,7 @@
 //!   file moves. Their bytes decide their type; a name only finds them.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap, HashSet},
     io::Write,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -31,6 +31,7 @@ use std::{
 };
 
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use wack_browser::site::{self, Served, Site};
@@ -38,6 +39,10 @@ use wack_browser::site::{self, Served, Site};
 use crate::model::{self, Artboard, Canvas};
 
 const INDEX: &str = "canvas.json";
+const SNAPSHOTS: &str = ".snapshots";
+const COMMENTS: &str = "comments.json";
+/// Snapshot id for a chat with no canvases yet.
+pub const EMPTY_SNAPSHOT: &str = "empty";
 /// A thumbnail's long edge, in pixels.
 pub const THUMB_EDGE: u32 = 640;
 const RUNTIME: &str = include_str!("runtime.js");
@@ -94,6 +99,9 @@ impl Store {
         let Ok(entries) = std::fs::read_dir(&self.root) else { return Vec::new() };
         let mut found: Vec<(std::time::SystemTime, Canvas)> = Vec::new();
         for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
             let dir = entry.path();
             let Ok(text) = std::fs::read_to_string(dir.join(INDEX)) else { continue };
             let Ok(mut canvas) = serde_json::from_str::<Canvas>(&text) else { continue };
@@ -146,6 +154,147 @@ impl Store {
     pub fn remove_all(&self) {
         let _ = std::fs::remove_dir_all(&self.root);
         self.live.write().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    /// The content-addressed id of the chat's current canvases and comments, without writing to
+    /// disk. Returns `EMPTY_SNAPSHOT` when the chat has no canvases.
+    pub fn snapshot_id(&self, canvases: &[Canvas]) -> Result<String, String> {
+        Ok(self.encode_snapshot(canvases)?.0)
+    }
+
+    /// Saves a content-addressed snapshot of the chat's canvases and comments under
+    /// `.snapshots/`, returning its id (`EMPTY_SNAPSHOT` when empty). Idempotent: identical state
+    /// hashes to the same id and writes nothing twice.
+    pub fn snapshot(&self, canvases: &[Canvas]) -> Result<String, String> {
+        let (id, bytes) = self.encode_snapshot(canvases)?;
+        if id == EMPTY_SNAPSHOT {
+            return Ok(id);
+        }
+        let folder = self.root.join(SNAPSHOTS);
+        let path = folder.join(format!("{id}.json"));
+        if !path.exists() {
+            private_dir(&self.root)?;
+            private_dir(&folder)?;
+            write_atomic(&path, &bytes)?;
+        }
+        Ok(id)
+    }
+
+    /// Restores the chat's canvases and comments to snapshot `id`, replacing the live map and
+    /// returning the restored canvases. Leaves `assets/` directories intact on disk so Undo
+    /// Rewind brings local images back cleanly (`remove_all` still wipes everything on delete).
+    pub fn restore_snapshot(&self, id: &str) -> Result<Vec<Canvas>, String> {
+        if !valid_snapshot_id(id) {
+            return Err("That canvas snapshot is no longer valid.".to_string());
+        }
+        let snapshot = if id == EMPTY_SNAPSHOT {
+            Snapshot { canvases: Vec::new() }
+        } else {
+            let path = self.root.join(SNAPSHOTS).join(format!("{id}.json"));
+            let bytes = std::fs::read(&path).map_err(|_| "The canvas snapshot for that message could not be read.".to_string())?;
+            serde_json::from_slice::<Snapshot>(&bytes).map_err(|_| "The canvas snapshot for that message is damaged.".to_string())?
+        };
+
+        let kept: HashSet<&str> = snapshot.canvases.iter().map(|entry| entry.canvas.id.as_str()).collect();
+        if let Ok(entries) = std::fs::read_dir(&self.root) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') || kept.contains(name.as_str()) {
+                    continue;
+                }
+                let dir = entry.path();
+                if dir.is_dir() {
+                    clear_canvas_except_assets(&dir);
+                }
+            }
+        }
+
+        let mut restored = Vec::with_capacity(snapshot.canvases.len());
+        for mut entry in snapshot.canvases {
+            let dir = self.dir(&entry.canvas.id);
+            private_dir(&self.root)?;
+            private_dir(&dir)?;
+
+            let mut expected_files: HashSet<String> = HashSet::new();
+            let mut valid_renders: HashSet<(String, u64)> = HashSet::new();
+            for artboard in &mut entry.canvas.artboards {
+                artboard.html = entry.html.get(&artboard.id).cloned();
+                artboard.css = entry.css.get(&artboard.id).cloned();
+                if let Some(html) = artboard.html.as_deref() {
+                    let name = format!("{}.html", artboard.id);
+                    write_atomic(&dir.join(&name), html.as_bytes())?;
+                    expected_files.insert(name);
+                }
+                if let Some(css) = artboard.css.as_deref() {
+                    let name = format!("{}.css", artboard.id);
+                    write_atomic(&dir.join(&name), css.as_bytes())?;
+                    expected_files.insert(name);
+                }
+                valid_renders.insert((artboard.id.clone(), artboard.rev));
+            }
+
+            if let Ok(files) = std::fs::read_dir(&dir) {
+                for file in files.flatten() {
+                    let name = file.file_name().to_string_lossy().to_string();
+                    if (name.ends_with(".html") || name.ends_with(".css")) && !expected_files.contains(&name) {
+                        let _ = std::fs::remove_file(file.path());
+                    }
+                }
+            }
+
+            match entry.comments.as_deref() {
+                Some(bytes) => write_atomic(&dir.join(COMMENTS), bytes)?,
+                None => {
+                    let _ = std::fs::remove_file(dir.join(COMMENTS));
+                }
+            }
+
+            if let Ok(renders) = std::fs::read_dir(self.renders(&entry.canvas.id)) {
+                for render in renders.flatten() {
+                    let name = render.file_name().to_string_lossy().to_string();
+                    let keep = render_key(&name).is_some_and(|(artboard, rev)| valid_renders.contains(&(artboard.to_string(), rev)));
+                    if !keep {
+                        let _ = std::fs::remove_file(render.path());
+                    }
+                }
+            }
+
+            let index = serde_json::to_vec_pretty(&entry.canvas).map_err(|_| "Could not write the canvas's index.".to_string())?;
+            write_atomic(&dir.join(INDEX), &index)?;
+            restored.push(entry.canvas);
+        }
+
+        let mut live = self.live.write().unwrap_or_else(|e| e.into_inner());
+        live.clear();
+        for canvas in &restored {
+            live.insert(canvas.id.clone(), Arc::new(canvas.clone()));
+        }
+        Ok(restored)
+    }
+
+    fn encode_snapshot(&self, canvases: &[Canvas]) -> Result<(String, Vec<u8>), String> {
+        if canvases.is_empty() {
+            return Ok((EMPTY_SNAPSHOT.to_string(), Vec::new()));
+        }
+        let mut entries = Vec::with_capacity(canvases.len());
+        for canvas in canvases {
+            let mut html = BTreeMap::new();
+            let mut css = BTreeMap::new();
+            for artboard in &canvas.artboards {
+                if let Some(text) = &artboard.html {
+                    html.insert(artboard.id.clone(), text.clone());
+                }
+                if let Some(text) = &artboard.css {
+                    css.insert(artboard.id.clone(), text.clone());
+                }
+            }
+            let comments = std::fs::read(self.dir(&canvas.id).join(COMMENTS)).ok();
+            entries.push(SnapshotCanvas { canvas: canvas.clone(), html, css, comments });
+        }
+        let bytes = serde_json::to_vec(&Snapshot { canvases: entries }).map_err(|_| "Could not snapshot the chat's canvases.".to_string())?;
+        let digest = Sha256::digest(&bytes);
+        let id: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
+        Ok((id, bytes))
     }
 
     /// The site a canvas's pages load from.
@@ -246,6 +395,44 @@ impl Store {
             Ok(())
         } else {
             Err(format!("Could not include local images. Fix or remove these paths:\n{}", failures.join("\n")))
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Snapshot {
+    canvases: Vec<SnapshotCanvas>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SnapshotCanvas {
+    canvas: Canvas,
+    html: BTreeMap<String, String>,
+    css: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    comments: Option<Vec<u8>>,
+}
+
+fn valid_snapshot_id(id: &str) -> bool {
+    id == EMPTY_SNAPSHOT || (id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+fn render_key(name: &str) -> Option<(&str, u64)> {
+    let (id, rest) = name.split_once('@')?;
+    let rev = rest.split('.').next()?.parse::<u64>().ok()?;
+    Some((id, rev))
+}
+
+fn clear_canvas_except_assets(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join(INDEX));
+    let _ = std::fs::remove_file(dir.join(COMMENTS));
+    let _ = std::fs::remove_dir_all(dir.join("renders"));
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.ends_with(".html") || name.ends_with(".css") {
+                let _ = std::fs::remove_file(entry.path());
+            }
         }
     }
 }
@@ -586,5 +773,90 @@ mod tests {
         assert!(!store.render_path("t", "a", 1, "png").exists());
         assert_eq!(store.render_report("t", "a", 2), Some(json!({"content": 2})));
         assert_eq!(store.render_report("t", "a", 1), None);
+    }
+
+    #[test]
+    fn snapshots_restore_canvases_comments_and_keep_assets_and_matching_renders() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("chat"));
+
+        // Empty snapshot writes nothing on disk.
+        let empty = store.snapshot(&[]).unwrap();
+        assert_eq!(empty, EMPTY_SNAPSHOT);
+        assert!(!store.root().exists());
+
+        // Turn 1: create canvas T with a local image, a render for A and C, and a draft comment.
+        let png = dir.path().join("hero.png");
+        std::fs::write(&png, [137, 80, 78, 71, 13, 10, 26, 10, 0, 0]).unwrap();
+        let mut t1 = canvas();
+        t1.artboards[0].html = Some(format!("<img src=\"{}\"><p>v1</p>", png.display()));
+        store.localize_images("t", &mut t1.artboards[0]).unwrap();
+        let asset_html = t1.artboards[0].html.clone().unwrap();
+        let ids: Vec<String> = t1.artboards.iter().map(|a| a.id.clone()).collect();
+        store.save(&t1, &ids, &[]).unwrap();
+        store.save_render("t", "a", 1, b"a-v1", &json!({"rev": 1})).unwrap();
+        store.save_render("t", "c", 1, b"c-v1", &json!({"rev": 1})).unwrap();
+        crate::comments::add(&store, "t", "a", 1, crate::comments::Anchor::default(), "draft note").unwrap();
+
+        let snap_before_t2 = store.snapshot(&[t1.clone()]).unwrap();
+        assert_eq!(snap_before_t2, store.snapshot_id(&[t1.clone()]).unwrap());
+        // Calling snapshot twice is idempotent and private.
+        assert_eq!(store.snapshot(&[t1.clone()]).unwrap(), snap_before_t2);
+        let mode = std::fs::metadata(store.root().join(SNAPSHOTS).join(format!("{snap_before_t2}.json"))).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        // `.snapshots` is never loaded as a canvas.
+        assert_eq!(store.load_all().len(), 1);
+
+        // Turn 2: arm the draft comment, revise A to rev 2, add artboard D, and add a second canvas U.
+        crate::comments::arm_drafts(&store, "t").unwrap();
+        let mut t2 = t1.clone();
+        t2.artboards[0].rev = 2;
+        t2.artboards[0].html = Some("<p>v2</p>".into());
+        t2.artboards.push(Artboard { id: "d".into(), name: "D".into(), width: 400, rev: 1, html: Some("<p>d</p>".into()), ..Artboard::default() });
+        store.save(&t2, &["a".into(), "d".into()], &[]).unwrap();
+        store.save_render("t", "a", 2, b"a-v2", &json!({"rev": 2})).unwrap();
+
+        let u = plan(&[t2.clone()], &json!({ "title": "Second", "artboards": [{ "name": "S", "width": 320, "html": "<p>s</p>" }] })).unwrap().canvas;
+        store.save(&u, &["s".into()], &[]).unwrap();
+        let snap_after_t2 = store.snapshot(&[t2.clone(), u.clone()]).unwrap();
+        assert_ne!(snap_after_t2, snap_before_t2);
+
+        // Rewind to before Turn 2: U vanishes, D vanishes, A reverts to v1, C keeps its cached render,
+        // and the comment returns as Draft!
+        let restored = store.restore_snapshot(&snap_before_t2).unwrap();
+        assert_eq!(restored, vec![t1.clone()]);
+        assert_eq!(store.load_all(), vec![t1.clone()]);
+        assert!(!store.dir("t").join("d.html").exists());
+        assert!(!store.render_path("t", "a", 2, "png").exists(), "stale rev 2 render is dropped");
+        assert!(store.render_path("t", "c", 1, "png").exists(), "unchanged artboard keeps its cached render");
+        let comments = crate::comments::load(&store, "t");
+        assert_eq!(comments.len(), 1);
+        assert_eq!(comments[0].state, crate::comments::State::Draft);
+        assert!(store.dir("t").join("a.html").exists());
+        assert_eq!(std::fs::read_to_string(store.dir("t").join("a.html")).unwrap(), asset_html);
+
+        // Rewind all the way to empty: canvas T disappears, but its assets/ stays for Undo.
+        let restored_empty = store.restore_snapshot(EMPTY_SNAPSHOT).unwrap();
+        assert!(restored_empty.is_empty());
+        assert!(store.load_all().is_empty());
+        assert!(store.dir("t").join("assets").exists(), "assets survive rewind so Undo restores images");
+
+        // Undo back to Turn 2: both canvases, comments, and assets are served intact.
+        let undone = store.restore_snapshot(&snap_after_t2).unwrap();
+        assert_eq!(undone, vec![t2.clone(), u.clone()]);
+        assert_eq!(store.load_all().len(), 2);
+        let comments = crate::comments::load(&store, "t");
+        assert_eq!(comments[0].state, crate::comments::State::Sent);
+
+        // Undo back to Turn 1: the site serves T's asset and v1 markup from live memory.
+        store.restore_snapshot(&snap_before_t2).unwrap();
+        let site = store.site("t");
+        let served = site.serve("a.html");
+        assert_eq!(served.status, 200);
+        assert!(String::from_utf8_lossy(&served.body).contains("<p>v1</p>"));
+
+        // Invalid snapshot ids are rejected cleanly.
+        assert!(store.restore_snapshot("../escape").is_err());
+        assert!(store.restore_snapshot("not-a-valid-hex-id").is_err());
     }
 }

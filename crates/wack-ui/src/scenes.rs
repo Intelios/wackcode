@@ -2452,6 +2452,12 @@ pub fn all() -> Vec<Scene> {
             build: |_, cx| canvas_scene(CanvasScene::Present, None, cx),
         },
         Scene {
+            name: "canvas-play-tall",
+            description: "Play on a tall auto-height landing page (1440×2800): readable width with scrolling and Play zoom controls.",
+            size: size(px(1680.), px(1000.)),
+            build: |_, cx| canvas_scene(CanvasScene::PlayTall, None, cx),
+        },
+        Scene {
             name: "canvas-empty",
             description: "The Canvas pane before the agent has drawn anything.",
             size: size(px(1480.), px(940.)),
@@ -3061,6 +3067,7 @@ enum CanvasScene {
     Far,
     Empty,
     Play,
+    PlayTall,
     Present,
     Tweaks,
     TweaksPlay,
@@ -3076,15 +3083,24 @@ fn canvas_scene(scene: CanvasScene, backdrop: Option<crate::backdrop::Picture>, 
         let mut layout = Layout::default();
         let id = layout.open(PaneKind::Canvas);
         let mut panes = ChatPanes::new(layout, "/Users/you/Documents/GitHub/wackcode".into());
-        let folder = std::env::temp_dir().join(format!("wackcode-gallery-canvas-{}", if scene == CanvasScene::Empty { "empty" } else { "board" }));
-        let canvases = if scene == CanvasScene::Empty {
-            let _ = std::fs::remove_dir_all(&folder);
-            wack_canvas::Canvases::new(&folder, None)
-        } else {
-            fixtures::canvases(&folder)
+        let folder = std::env::temp_dir().join(format!(
+            "wackcode-gallery-canvas-{}",
+            match scene {
+                CanvasScene::Empty => "empty",
+                CanvasScene::PlayTall => "tall",
+                _ => "board",
+            }
+        ));
+        let canvases = match scene {
+            CanvasScene::Empty => {
+                let _ = std::fs::remove_dir_all(&folder);
+                wack_canvas::Canvases::new(&folder, None)
+            }
+            CanvasScene::PlayTall => fixtures::tall_canvases(&folder),
+            _ => fixtures::canvases(&folder),
         };
         let items = match scene {
-            CanvasScene::Empty => fixtures::agent_turn(),
+            CanvasScene::Empty | CanvasScene::PlayTall => fixtures::agent_turn(),
             CanvasScene::Drawing => fixtures::canvas_drawing_turn(&canvases),
             _ => fixtures::canvas_turn(&canvases, false),
         };
@@ -3096,6 +3112,7 @@ fn canvas_scene(scene: CanvasScene, backdrop: Option<crate::backdrop::Picture>, 
                     CanvasScene::Errors => pane.stage(Some("empty-state"), None),
                     CanvasScene::Far => pane.stage(None, Some(0.16)),
                     CanvasScene::Play => pane.stage_play("dense"),
+                    CanvasScene::PlayTall => pane.stage_play("editorial"),
                     CanvasScene::Tweaks => {
                         pane.stage(Some("calm"), None);
                         pane.stage_tweaks();

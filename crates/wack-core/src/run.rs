@@ -97,6 +97,10 @@ pub struct RunSetup {
     /// The chat's checkpoint store: a run for a message of the user's snapshots `cwd` into it
     /// first, so a rewind can put the files back. `None` takes no snapshot.
     pub checkpoints: Option<crate::checkpoints::Checkpoints>,
+    /// A canvas snapshot already captured before the message (e.g. before `arm_drafts` turned
+    /// draft comments into sent comments). `None` takes one when the run starts if `canvases` is
+    /// set.
+    pub canvas_snapshot: Option<String>,
 }
 
 pub enum Job {
@@ -189,6 +193,7 @@ impl Store {
             run_command: project.command(crate::store::CommandKind::Run).map(str::to_string),
             commands: None,
             checkpoints: Some(self.checkpoints(chat)),
+            canvas_snapshot: None,
         })
     }
 
@@ -238,6 +243,7 @@ impl Store {
             run_command: None,
             commands: None,
             checkpoints: Some(self.checkpoints(chat)),
+            canvas_snapshot: None,
         })
     }
 }
@@ -304,7 +310,7 @@ pub fn chat_agent(parts: ChatParts) -> Result<Agent, String> {
 /// Runs `job` to the end, reporting everything to `events`, the last event always being
 /// [`RunEvent::Finished`].
 pub async fn run(
-    setup: RunSetup,
+    mut setup: RunSetup,
     job: Job,
     control: Control,
     events: Arc<dyn Fn(RunEvent) + Send + Sync>,
@@ -336,20 +342,45 @@ pub async fn run(
         };
         wack_mcp::assemble(hub, &setup.mcp_servers, &setup.mcp_folder, &control.stop_token(), starting).await
     };
-    // Where the files stand before the user's message, beside the servers starting. A folder
-    // that can't be snapshotted (no Git, a home folder, too many new files) just has none, and
-    // a rewind past this message leaves the files as they are.
+    // Where the files and canvases stand before the user's message, beside the servers starting.
+    // A folder that can't be snapshotted (no Git, a home folder, too many new files) just has no
+    // file snapshot; canvases still snapshot independently.
     let user_message = matches!(job, Job::Prompt(_) | Job::Command { .. } | Job::Attached { .. });
     let snapshot = async {
         let store = setup.checkpoints.clone().filter(|_| user_message)?;
         let cwd = setup.cwd.clone();
         tokio::task::spawn_blocking(move || store.snapshot(&cwd)).await.ok()?.ok()
     };
-    let (mcp, tree) = tokio::join!(servers, snapshot);
-    if let Some(tree) = tree
-        && let Err(message) = session.checkpoint(&tree)
+    let pre_canvas = if user_message { setup.canvas_snapshot.take() } else { None };
+    let canvas_snapshot = async {
+        if !user_message {
+            return None;
+        }
+        if pre_canvas.is_some() {
+            return pre_canvas;
+        }
+        let canvases = setup.canvases.clone()?;
+        tokio::task::spawn_blocking(move || canvases.snapshot()).await.ok()?.ok()
+    };
+    let (mcp, tree, canvas_snap) = tokio::join!(servers, snapshot, canvas_snapshot);
+    if (tree.is_some() || canvas_snap.is_some())
+        && let Err(message) = session.checkpoint(tree.as_deref(), canvas_snap.as_deref())
     {
         return finished(Err(message), None);
+    }
+    // `/canvas` includes the guide inline, so pre-load `canvas` and `canvas_look` on turn 1
+    // (skipping `tool_search` and `canvas_guide`).
+    let canvas_command = match &job {
+        Job::Command { command, .. } => command.name == "canvas",
+        Job::Attached { command: Some(command), .. } => command.name == "canvas",
+        _ => false,
+    };
+    if canvas_command && setup.canvases.as_ref().is_some_and(|canvases| canvases.available()) {
+        for tool in [wack_canvas::tools::CANVAS, wack_canvas::tools::CANVAS_LOOK] {
+            if let Err(message) = session.load_tool(tool) {
+                return finished(Err(message), None);
+            }
+        }
     }
     if setup.kind == ChatKind::Chat {
         let parts = ChatParts {
@@ -545,6 +576,7 @@ mod tests {
             run_command: None,
             commands: None,
             checkpoints: None,
+            canvas_snapshot: None,
         }
     }
 
@@ -627,10 +659,52 @@ mod tests {
         let session = folder.path().join("sessions/chat.jsonl");
         let checkpoint = wack_agent::prompt_checkpoint(&session, 0).unwrap().expect("a snapshot before the message");
         std::fs::write(project.join("app.rs"), "fn main() { changed(); }\n").unwrap();
-        let changes = store.changes(&project, &checkpoint).unwrap();
+        let changes = store.changes(&project, checkpoint.tree.as_deref().unwrap()).unwrap();
         assert_eq!(changes.iter().map(|change| change.path.as_str()).collect::<Vec<_>>(), ["app.rs"]);
         let lines = std::fs::read_to_string(&session).unwrap();
         assert_eq!(lines.matches("\"type\":\"checkpoint\"").count(), 1);
+    }
+
+    struct StubBackend;
+
+    impl wack_browser::Backend for StubBackend {
+        fn create(&self, _tab: Arc<wack_browser::Tab>, _url: String) -> wack_browser::tabs::BoxFuture<Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn close(&self, _id: wack_browser::TabId) {}
+        fn navigate(&self, _id: wack_browser::TabId, _nav: wack_browser::Nav) -> wack_browser::tabs::BoxFuture<Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn cdp(&self, _id: wack_browser::TabId, _method: String, _params: serde_json::Value) -> wack_browser::tabs::BoxFuture<Result<serde_json::Value, String>> {
+            Box::pin(async { Ok(serde_json::Value::Null) })
+        }
+        fn answer_dialog(&self, _id: wack_browser::TabId, _accept: bool, _text: Option<String>) -> wack_browser::tabs::BoxFuture<Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn canvas_command_preloads_canvas_tools_and_records_canvas_snapshot() {
+        for kind in [ChatKind::Code, ChatKind::Chat] {
+            let folder = tempfile::tempdir().unwrap();
+            let provider = ScriptedProvider::new([say("drawn")]);
+            let mut s = if kind == ChatKind::Chat { chat_setup(provider.clone(), folder.path()) } else { setup(provider.clone(), folder.path()) };
+            let canvases = wack_canvas::Canvases::new(folder.path().join("canvases"), Some(Arc::new(StubBackend)));
+            s.canvases = Some(canvases);
+            let session_path = s.session_path.clone();
+            let command = CommandUse { name: "canvas".into(), args: "Settings".into(), kind: wack_agent::commands::Kind::Builtin };
+            let (_, sink) = collect();
+            run(s, Job::Command { text: crate::skills::canvas_prompt("Settings", kind == ChatKind::Code), command }, Control::new(), sink).await;
+
+            let requests = provider.requests();
+            let tools: Vec<&str> = requests[0].tools.iter().map(|tool| tool.name.as_str()).collect();
+            assert!(tools.contains(&wack_canvas::tools::CANVAS), "{kind:?}: {tools:?}");
+            assert!(tools.contains(&wack_canvas::tools::CANVAS_LOOK), "{kind:?}: {tools:?}");
+            assert!(!tools.contains(&wack_canvas::tools::CANVAS_GUIDE), "guide is already inline");
+
+            let cp = wack_agent::prompt_checkpoint(&session_path, 0).unwrap().expect("canvas checkpoint recorded");
+            assert_eq!(cp.canvas.as_deref(), Some(wack_canvas::store::EMPTY_SNAPSHOT));
+        }
     }
 
     #[tokio::test]

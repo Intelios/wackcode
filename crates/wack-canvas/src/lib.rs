@@ -24,5 +24,5 @@ pub mod tools;
 pub use canvases::{Canvases, Signal};
 pub use feature::CanvasFeature;
 pub use model::{Artboard, Canvas, Tweak, TweakKind};
-pub use render::{Element, Report};
+pub use render::{Element, LiveView, Report};
 pub use store::Store;

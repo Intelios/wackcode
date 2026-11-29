@@ -145,7 +145,7 @@ pub fn entry_items(
                 )));
             }
             Entry::Notice { text, failed } => items.push(Item::Notice { text: text.clone().into(), failed: *failed }),
-            Entry::Rewound { files } => items.push(Item::Rewound { files: *files }),
+            Entry::Rewound { files, canvas } => items.push(Item::Rewound { files: *files, canvas: *canvas }),
             Entry::News(news) => {
                 let mut row = news_row(news, &format!("news-{index}"));
                 row.open = row.detail.is_some() && open.contains(row.key.as_ref());

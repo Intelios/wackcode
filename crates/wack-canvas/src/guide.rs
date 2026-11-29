@@ -13,6 +13,8 @@ use crate::model::{
 };
 
 pub const SECTIONS: &[&str] = &["basics", "explore", "themes", "tweaks", "comments", "fidelity", "craft", "example"];
+/// Cap on the user's brief passed after `/canvas`.
+pub const MAX_REQUEST_CHARS: usize = 20_000;
 
 fn section(name: &str) -> String {
     match name {
@@ -164,6 +166,38 @@ pub fn guide(sections: &[String]) -> String {
     parts.join("\n\n")
 }
 
+/// What `/canvas [brief]` expands to: the guide inline plus the user's request, so the agent
+/// skips `canvas_guide` and starts drawing right away with `canvas` and `canvas_look` ready.
+pub fn command_prompt(request: &str, has_project: bool) -> String {
+    let brief: String = request.trim().chars().take(MAX_REQUEST_CHARS).collect();
+    let context = if has_project {
+        "The user invoked `/canvas` to explore UI directions on the visual canvas beside the chat. \
+         The `canvas` and `canvas_look` tools are already loaded and the full canvas guide is below, \
+         so skip `canvas_guide`. If this project already has a UI or design system, read its relevant \
+         tokens or components first so mockups feel native unless asked otherwise — and change none of \
+         the project's files while exploring."
+    } else {
+        "The user invoked `/canvas` to explore UI directions on the visual canvas beside the chat. \
+         The `canvas` and `canvas_look` tools are already loaded and the full canvas guide is below, \
+         so skip `canvas_guide` and draw directions directly with `canvas`."
+    };
+    let sections: Vec<String> = SECTIONS
+        .iter()
+        .copied()
+        .filter(|name| has_project || *name != "fidelity")
+        .map(str::to_string)
+        .collect();
+    let body = guide(&sections);
+    let ask = if brief.is_empty() {
+        "The user invoked `/canvas` without a brief yet. Ask briefly what screen, flow or component \
+         they want to explore (and any constraints or directions to try) before drawing."
+            .to_string()
+    } else {
+        brief
+    };
+    format!("{context}\n\n{body}\n\n## User's request\n\n{ask}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,5 +211,22 @@ mod tests {
         let positions: Vec<usize> = SECTIONS.iter().map(|name| whole.find(&section(name)).unwrap()).collect();
         assert!(positions.windows(2).all(|w| w[0] < w[1]));
         assert_eq!(guide(&["tweaks".into(), "nope".into()]), format!("# Canvas guide\n\n{}", section("tweaks")));
+    }
+
+    #[test]
+    fn command_prompt_adapts_to_project_presence_and_empty_or_long_briefs() {
+        let code = command_prompt("Explore dark settings", true);
+        assert!(code.contains("## Fidelity to the project"));
+        assert!(code.contains("change none of the project's files"));
+        assert!(code.ends_with("## User's request\n\nExplore dark settings"));
+
+        let chat = command_prompt("", false);
+        assert!(!chat.contains("## Fidelity to the project"));
+        assert!(chat.contains("without a brief yet"));
+
+        let huge = "a".repeat(MAX_REQUEST_CHARS + 500);
+        let prompt = command_prompt(&huge, true);
+        let tail = prompt.rsplit_once("## User's request\n\n").unwrap().1;
+        assert_eq!(tail.chars().count(), MAX_REQUEST_CHARS);
     }
 }

@@ -592,6 +592,10 @@ impl Shell {
     }
 
     fn back(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(canvas) = self.current_panes(cx).and_then(|panes| panes.presenting_canvas(cx)) {
+            canvas.update(cx, |pane, cx| pane.escape(cx));
+            return;
+        }
         let Some(app) = self.app() else {
             return;
         };
@@ -1482,6 +1486,7 @@ impl Render for Shell {
             Source::Live(app) => app.read(cx).lightbox.clone(),
             _ => None,
         };
+        let presenting = self.current_panes(cx).or(self.scene_panes.as_ref()).and_then(|panes| panes.presenting_canvas(cx));
         tags::root(
             div()
                 .key_context(actions::context())
@@ -2550,20 +2555,26 @@ impl Render for Shell {
                 .relative()
                 .size_full()
                 .flex()
-                .bg(if over_picture { theme.window } else { theme.sidebar })
+                .bg(if presenting.is_some() || over_picture { theme.window } else { theme.sidebar })
                 .text_color(theme.text)
                 .typography(Type::Ui)
                 // Browser pages are placed by what this frame painted between these two.
                 .child(present_mark(crate::browser::begin_frame))
-                .children(behind)
-                .children(sidebar)
-                .child(main)
-                .children(side)
-                .child(over)
-                .children(lights)
-                .children(chat_menu)
-                .children(prompt_menu)
-                .children(lightbox.map(|lightbox| crate::pictures::LightboxView { lightbox }))
+                .map(|root| match presenting {
+                    // Present renders on GPUI's base layer at window root so live interactive
+                    // artboards sit beneath GPUI's overlay tooltips while background tabs park.
+                    Some(canvas) => root.child(div().flex_1().size_full().child(canvas)).children(lights),
+                    None => root
+                        .children(behind)
+                        .children(sidebar)
+                        .child(main)
+                        .children(side)
+                        .child(over)
+                        .children(lights)
+                        .children(chat_menu)
+                        .children(prompt_menu)
+                        .children(lightbox.map(|lightbox| crate::pictures::LightboxView { lightbox })),
+                })
                 .child(present_mark(crate::browser::end_frame)),
         )
     }

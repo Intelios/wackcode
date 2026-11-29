@@ -148,6 +148,24 @@ impl ChatPanes {
         }
     }
 
+    /// Replaces the Canvas pane's state after a rewind or undo rewind restored a snapshot.
+    pub fn reload_canvas(&self, cx: &mut App) {
+        for (model, _) in self.models.values() {
+            if let PaneModel::Canvas(pane) = model {
+                pane.update(cx, |pane, cx| pane.reloaded(cx));
+            }
+        }
+    }
+
+    /// The Canvas pane currently presenting fullscreen, if any (hosted by `Shell` on GPUI's base
+    /// layer so live interactive artboards sit beneath GPUI's overlay tooltips).
+    pub fn presenting_canvas(&self, cx: &App) -> Option<Entity<CanvasPane>> {
+        self.models.values().find_map(|(model, _)| match model {
+            PaneModel::Canvas(pane) if pane.read(cx).is_presenting() => Some(pane.clone()),
+            _ => None,
+        })
+    }
+
     /// Tells the Canvas pane what the model is drawing now (`None`: nothing).
     pub fn canvas_writing(&self, writing: Option<crate::conversation::Writing>, cx: &mut App) {
         for (model, _) in self.models.values() {

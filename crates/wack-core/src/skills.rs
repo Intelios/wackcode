@@ -121,9 +121,22 @@ pub enum Outgoing {
     Builtin { name: &'static str, args: String },
 }
 
-/// What `text` sends, against the catalogue `commands`. `Err` is a sentence for the user: an
-/// unknown command, or a built-in given the wrong arguments.
+/// What `/canvas [brief]` expands to: the full guide inline plus the user's request.
+pub fn canvas_prompt(args: &str, has_project: bool) -> String {
+    wack_canvas::guide::command_prompt(args, has_project)
+}
+
+/// What `text` sends, against the catalogue `commands` (defaults to a Code chat without a canvas
+/// engine, as `wack` uses).
 pub fn resolve_message(commands: &[Command], text: &str, cwd: &Path) -> Result<Outgoing, String> {
+    resolve_message_in(commands, text, cwd, true, false)
+}
+
+/// What `text` sends, against the catalogue `commands`, knowing whether the chat has a project
+/// folder (`has_project`) and a live canvas engine (`has_canvas`). `Err` is a sentence for the
+/// user: an unknown command, a built-in given the wrong arguments, or `/canvas` where there is no
+/// browser engine.
+pub fn resolve_message_in(commands: &[Command], text: &str, cwd: &Path, has_project: bool, has_canvas: bool) -> Result<Outgoing, String> {
     let Some((name, args)) = parse_line(text) else { return Ok(Outgoing::Message(text.to_string())) };
     let Some(command) = find(commands, name) else {
         return Err(format!("There is no /{name} command. To send the text as it is, choose Send as message."));
@@ -132,10 +145,16 @@ pub fn resolve_message(commands: &[Command], text: &str, cwd: &Path) -> Result<O
         match builtin.name {
             "new" | "copy" | "init" if !args.is_empty() => return Err(format!("/{} takes nothing after it.", builtin.name)),
             "name" if args.is_empty() => return Err("Type the chat's new name after /name.".into()),
+            "canvas" if !has_canvas => return Err("/canvas needs the WackCode app with its browser engine.".into()),
             _ => {}
         }
     }
     let used = CommandUse { name: command.name.clone(), args: args.to_string(), kind: command.kind };
+    if let Action::Builtin(builtin) = &command.action
+        && builtin.name == "canvas"
+    {
+        return Ok(Outgoing::Prompt { text: canvas_prompt(args, has_project), command: used });
+    }
     match commands::expand(command, args, cwd) {
         Some(Ok(text)) => Ok(Outgoing::Prompt { text, command: used }),
         Some(Err(message)) => Err(message),
@@ -245,6 +264,12 @@ impl Store {
             .into_iter()
             .map(|command| CommandEntry { enabled: !off.contains(&command.key), command })
             .collect()
+    }
+
+    /// Whether a skill or command key (`builtin:<name>`, `skill:<path>`, `template:<path>`) is
+    /// currently switched on.
+    pub fn command_enabled(&self, key: &str) -> bool {
+        !self.skills_config().off.iter().any(|entry| entry == key)
     }
 
     /// Switches one skill or command on or off by its key.
@@ -672,7 +697,7 @@ mod tests {
         let mut reopened = Store::open(f.store.folder()).unwrap();
         reopened.set_home_override(f.home.path().to_path_buf());
         let names: Vec<String> = reopened.command_catalog().into_iter().map(|command| command.name).collect();
-        assert_eq!(names, ["compact", "init", "new", "name"]);
+        assert_eq!(names, ["compact", "init", "canvas", "new", "name"]);
         assert!(!reopened.skills_overview()[0].skills[0].enabled);
     }
 
@@ -698,6 +723,18 @@ mod tests {
         assert!(resolve_message(&commands, "/new now", cwd).is_err());
         assert!(resolve_message(&commands, "/name", cwd).is_err());
         assert!(resolve_message(&commands, "/nope", cwd).unwrap_err().contains("/nope"));
+        // Without a browser engine (CLI), `/canvas` refuses cleanly.
+        assert!(resolve_message(&commands, "/canvas Settings", cwd).unwrap_err().contains("browser engine"));
+        // With a browser engine, `/canvas` expands with the full guide tailored to Code vs Chat.
+        let Outgoing::Prompt { text, command } = resolve_message_in(&commands, "/canvas Settings dark", cwd, true, true).unwrap() else { panic!() };
+        assert_eq!(command, CommandUse { name: "canvas".into(), args: "Settings dark".into(), kind: Kind::Builtin });
+        assert!(text.contains("# Canvas guide") && text.contains("## Fidelity to the project") && text.ends_with("## User's request\n\nSettings dark"));
+        let Outgoing::Prompt { text, .. } = resolve_message_in(&commands, "/canvas", cwd, false, true).unwrap() else { panic!() };
+        assert!(text.contains("# Canvas guide") && !text.contains("## Fidelity to the project") && text.contains("without a brief yet"));
+        // Switching `/canvas` off removes it from resolution.
+        store.set_command_enabled(&builtin_key("canvas"), false).unwrap();
+        let off_commands = store.command_catalog();
+        assert!(resolve_message_in(&off_commands, "/canvas Settings", cwd, true, true).unwrap_err().contains("/canvas"));
     }
 
     #[test]

@@ -86,6 +86,24 @@ pub struct Drawn {
     pub png: Vec<u8>,
 }
 
+/// How a live page (Play or Present) is laid out inside its host view.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LiveView {
+    /// CSS viewport height (equals artboard height for fixed screens, or `stage_h / display`
+    /// for tall auto-height pages so Chromium scrolls vertically).
+    pub height: u32,
+    /// `Emulation.setDeviceMetricsOverride` `scale` (≤ fit_width).
+    pub display: f64,
+    /// Visual-viewport pinch scale (`1.0` normally, `> 1.0` when zoomed past `fit_width`).
+    pub page_scale: f64,
+}
+
+impl LiveView {
+    pub fn plain(height: u32, display: f64) -> Self {
+        Self { height, display, page_scale: 1. }
+    }
+}
+
 /// What a page is drawn from.
 pub struct Job {
     pub site: Arc<dyn Site>,
@@ -127,14 +145,13 @@ impl Renderer {
         drawn
     }
 
-    /// The live page for an artboard (Play, export), laid out at `width` × `height` CSS pixels
-    /// and shown scaled by `display`. Not behind the drawing turn: it is its own page. The
-    /// caller closes it (`Backend::close`).
-    pub async fn open(&self, job: &Job, height: u32, display: f64) -> Result<Arc<Tab>, String> {
+    /// The live page for an artboard (Play, Present, export), laid out according to `view`. Not
+    /// behind the drawing turn: it is its own page. The caller closes it (`Backend::close`).
+    pub async fn open(&self, job: &Job, view: LiveView) -> Result<Arc<Tab>, String> {
         let tab = Tab::for_site(job.site.clone());
         self.backend.create(tab.clone(), job.address.clone()).await?;
         let page = Page { backend: self.backend.clone(), tab: tab.clone() };
-        if let Err(error) = page.lay_out(job.width, height, 0., display).await {
+        if let Err(error) = page.lay_out_live(job.width, view, false).await {
             self.backend.close(tab.id);
             return Err(error);
         }
@@ -195,9 +212,9 @@ impl Renderer {
         Page { backend: self.backend.clone(), tab: tab.clone() }.evaluate(expression).await
     }
 
-    /// Shows an open live page at another scale, its layout unchanged.
-    pub async fn rescale(&self, tab: &Arc<Tab>, width: u32, height: u32, display: f64) -> Result<(), String> {
-        Page { backend: self.backend.clone(), tab: tab.clone() }.lay_out(width, height, 0., display).await
+    /// Shows an open live page at another viewport height or scale.
+    pub async fn rescale(&self, tab: &Arc<Tab>, width: u32, view: LiveView) -> Result<(), String> {
+        Page { backend: self.backend.clone(), tab: tab.clone() }.lay_out_live(width, view, true).await
     }
 
 }
@@ -219,6 +236,15 @@ impl Page {
         )
         .await
         .map(|_| ())
+    }
+
+    async fn lay_out_live(&self, width: u32, view: LiveView, always_set_page_scale: bool) -> Result<(), String> {
+        self.lay_out(width, view.height, 0., view.display).await?;
+        let page_scale = if view.page_scale.is_finite() { view.page_scale.clamp(1., 4.) } else { 1. };
+        if always_set_page_scale || (page_scale - 1.).abs() > 1e-4 {
+            self.cdp("Emulation.setPageScaleFactor", json!({ "pageScaleFactor": page_scale })).await?;
+        }
+        Ok(())
     }
 
     /// Waits for the page to load its document, then for the runtime to say it has settled.

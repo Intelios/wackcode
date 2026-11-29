@@ -658,7 +658,7 @@ fn two_turns_conversation(conversation: &mut Conversation) {
 /// Two turns, then a rewind to before the second message: its row offers Undo.
 pub fn rewound_turns() -> Vec<Item> {
     let mut items = finished_turn();
-    items.push(Item::Rewound { files: true });
+    items.push(Item::Rewound { files: true, canvas: true });
     items
 }
 
@@ -667,7 +667,7 @@ pub fn rewound_turns() -> Vec<Item> {
 pub fn rewind_card(purpose: crate::rewind::Purpose, changes: bool) -> crate::rewind::Card {
     use wack_core::checkpoints::{Action, Change};
     let mut card = crate::rewind::Card::new(1, purpose);
-    let changes = if changes {
+    let list = if changes {
         vec![
             Change { path: "crates/wack-llm/src/sse.rs".into(), action: Action::Revert },
             Change { path: "crates/wack-llm/tests/sse_tail.rs".into(), action: Action::Delete },
@@ -676,7 +676,13 @@ pub fn rewind_card(purpose: crate::rewind::Purpose, changes: bool) -> crate::rew
     } else {
         Vec::new()
     };
-    card.found(wack_core::rewind::Preview { checkpoint: Some("a".repeat(40)), changes, problem: None });
+    card.found(wack_core::rewind::Preview {
+        checkpoint: Some("a".repeat(40)),
+        changes: list,
+        problem: None,
+        canvas_checkpoint: changes.then(|| "b".repeat(32)),
+        canvas_changed: changes,
+    });
     card.ticked.remove("notes/decoder.md");
     card
 }
@@ -1746,6 +1752,9 @@ pub fn canvases(dir: &Path) -> wack_canvas::Canvases {
         .iter()
         .map(|(name, group, width, height)| {
             let mut artboard = json!({ "name": name, "group": group, "width": width, "height": height, "html": "<main><h1>Settings</h1></main>" });
+            if *name == "Dense" {
+                artboard["notes"] = json!("Compact controls with inline status");
+            }
             if *name == "Calm" {
                 artboard["tweaks"] = json!([
                     { "id": "accent", "label": "Accent", "kind": "color", "default": "#2f6df6", "var": "--accent" },
@@ -1791,6 +1800,44 @@ pub fn canvases(dir: &Path) -> wack_canvas::Canvases {
     let _ = canvases.add_comment("settings", "calm", rev, at, "Make the heading warmer, less formal.");
     let (rev, at) = anchor("calm", "0/4");
     let _ = canvases.add_comment("settings", "calm", rev, at, "This should be the accent colour.");
+    canvases
+}
+
+/// A canvas holding a tall auto-height desktop landing page (1440×2800) for testing scrollable
+/// Play mode at readable width.
+pub fn tall_canvases(dir: &Path) -> wack_canvas::Canvases {
+    let _ = std::fs::remove_dir_all(dir);
+    let canvases = wack_canvas::Canvases::new(dir, None);
+    canvases
+        .apply(&json!({
+            "title": "Landing",
+            "artboards": [
+                {
+                    "name": "Editorial",
+                    "group": "Desktop",
+                    "width": 1440,
+                    "notes": "Long auto-height page with scrollable sections",
+                    "html": "<main><h1>Landing</h1></main>"
+                },
+                {
+                    "name": "Mobile Feed",
+                    "group": "Phone",
+                    "width": 390,
+                    "html": "<main><h1>Feed</h1></main>"
+                }
+            ]
+        }))
+        .expect("the tall fixture canvas is valid");
+    let store = canvases.store();
+    let canvas = canvases.get("landing").expect("the tall fixture canvas was saved");
+    for (artboard, height) in canvas.artboards.iter().zip([2800u32, 2000u32]) {
+        let width = artboard.width;
+        let picture = std::fs::read(page_picture(width, height)).unwrap_or_default();
+        let report = wack_canvas::Report { rev: artboard.rev, width, height, content: height, scale: 1., ..Default::default() };
+        let report = serde_json::to_value(&report).unwrap_or_default();
+        let _ = store.save_render("landing", &artboard.id, artboard.rev, &picture, &report);
+        let _ = store.save_thumbnail("landing", &artboard.id, artboard.rev, &picture);
+    }
     canvases
 }
 

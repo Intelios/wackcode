@@ -25,7 +25,7 @@ use wack_browser::Backend;
 use crate::{
     comments::{self, Comment},
     model::{self, Canvas, Planned},
-    render::{Drawn, Job, Renderer, Report},
+    render::{Drawn, Job, LiveView, Renderer, Report},
     store::Store,
 };
 
@@ -34,6 +34,8 @@ use crate::{
 pub enum Signal {
     /// A canvas was made or changed (artboards, title, tweaks, comments).
     Changed { canvas: String, created: bool },
+    /// The chat's canvases were replaced from a snapshot (rewind or undo rewind).
+    Reloaded,
     /// An artboard's picture is being drawn, or is done.
     Drawing { canvas: String, artboard: String },
     Drawn { canvas: String, artboard: String, rev: u64 },
@@ -244,21 +246,19 @@ impl Canvases {
         Ok(job.height.or_else(|| self.report(canvas, id).map(|report| report.height)).unwrap_or(crate::render::FIRST_HEIGHT))
     }
 
-    /// A live page of an artboard (Play), shown scaled by `display`, and the revision it shows.
-    /// The caller closes it with `close_live`.
-    pub async fn open_live(&self, canvas: &str, id: &str, display: f64) -> Result<(Arc<wack_browser::Tab>, u64), String> {
+    /// A live page of an artboard (Play or Present), laid out according to `view`, and the
+    /// revision it shows. The caller closes it with `close_live`.
+    pub async fn open_live(&self, canvas: &str, id: &str, view: LiveView) -> Result<(Arc<wack_browser::Tab>, u64), String> {
         let renderer = self.inner.renderer.clone().ok_or(NO_ENGINE)?;
         let job = self.job(canvas, id)?;
-        let height = self.live_height(canvas, id)?;
-        let tab = renderer.open(&job, height, display).await?;
+        let tab = renderer.open(&job, view).await?;
         Ok((tab, job.rev))
     }
 
-    pub async fn rescale_live(&self, tab: &Arc<wack_browser::Tab>, canvas: &str, id: &str, display: f64) -> Result<(), String> {
+    pub async fn rescale_live(&self, tab: &Arc<wack_browser::Tab>, canvas: &str, id: &str, view: LiveView) -> Result<(), String> {
         let renderer = self.inner.renderer.clone().ok_or(NO_ENGINE)?;
         let job = self.job(canvas, id)?;
-        let height = self.live_height(canvas, id)?;
-        renderer.rescale(tab, job.width, height, display).await
+        renderer.rescale(tab, job.width, view).await
     }
 
     /// An artboard exported as `format`: the bytes to save.
@@ -502,6 +502,30 @@ impl Canvases {
         crate::store::write_atomic(&dir.join(VIEW), &bytes)
     }
 
+    /// Saves a content-addressed snapshot of the chat's canvases and comments and returns its id.
+    pub fn snapshot(&self) -> Result<String, String> {
+        let canvases = self.loaded();
+        let list = canvases.as_deref().unwrap_or(&[]);
+        self.inner.store.snapshot(list)
+    }
+
+    /// True when the chat's canvases or comments differ from snapshot `snapshot`.
+    pub fn changed_since(&self, snapshot: &str) -> bool {
+        let canvases = self.loaded();
+        let list = canvases.as_deref().unwrap_or(&[]);
+        self.inner.store.snapshot_id(list).map_or(true, |now| now != snapshot)
+    }
+
+    /// Replaces the chat's canvases and comments with snapshot `snapshot`, telling the observer.
+    pub fn restore(&self, snapshot: &str) -> Result<(), String> {
+        let mut canvases = self.loaded();
+        let restored = self.inner.store.restore_snapshot(snapshot)?;
+        *canvases = Some(restored);
+        drop(canvases);
+        self.signal(Signal::Reloaded);
+        Ok(())
+    }
+
     /// Removes every canvas of the chat, with the chat.
     pub fn remove_all(&self) {
         self.inner.store.remove_all();
@@ -563,5 +587,55 @@ mod tests {
         let canvases = Canvases::new(dir.path(), None);
         let drawn = canvases.draw("t", &["a".into()]).await;
         assert!(drawn[0].1.as_ref().unwrap_err().contains("browser engine"));
+    }
+
+    #[test]
+    fn snapshot_restore_and_changed_since_track_canvases_tweaks_and_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let canvases = Canvases::new(dir.path().join("chat"), None);
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let log = heard.clone();
+        canvases.set_observer(move |signal| log.lock().unwrap().push(signal));
+
+        let s0 = canvases.snapshot().unwrap();
+        assert_eq!(s0, crate::store::EMPTY_SNAPSHOT);
+        assert!(!canvases.changed_since(&s0));
+
+        canvases
+            .apply(&json!({ "title": "Directions", "artboards": [{ "name": "A", "width": 400, "html": "<p>one</p>",
+                "tweaks": [{ "id": "dark", "label": "Dark", "kind": "toggle", "default": false, "attr": "theme" }] }] }))
+            .unwrap();
+        canvases.add_comment("directions", "a", 1, comments::Anchor::default(), "Try bigger type").unwrap();
+        assert!(canvases.changed_since(&s0));
+        let s1 = canvases.snapshot().unwrap();
+        assert!(!canvases.changed_since(&s1));
+
+        // Arm drafts, tweak, and add another artboard.
+        canvases.arm_drafts();
+        canvases.set_tweak("directions", "a", "dark", Some(json!(true))).unwrap();
+        canvases
+            .apply(&json!({ "canvas": "directions", "artboards": [{ "name": "B", "width": 400, "html": "<p>two</p>" }] }))
+            .unwrap();
+        assert!(canvases.changed_since(&s1));
+        assert_eq!(canvases.draft_count(), 0);
+        let s2 = canvases.snapshot().unwrap();
+
+        heard.lock().unwrap().clear();
+        canvases.restore(&s1).unwrap();
+        assert_eq!(*heard.lock().unwrap(), vec![Signal::Reloaded]);
+        assert!(!canvases.changed_since(&s1));
+        assert_eq!(canvases.get("directions").unwrap().artboards.len(), 1);
+        assert!(canvases.get("directions").unwrap().artboards[0].tweak_values.is_empty());
+        assert_eq!(canvases.draft_count(), 1, "restoring before arm_drafts brings back the draft comment");
+
+        // Undo back to s2 brings back artboard B, the tweak, and the sent comment.
+        canvases.restore(&s2).unwrap();
+        assert_eq!(canvases.get("directions").unwrap().artboards.len(), 2);
+        assert_eq!(canvases.get("directions").unwrap().artboards[0].tweak_values["dark"], json!(true));
+        assert_eq!(canvases.draft_count(), 0);
+
+        // Restore all the way back to empty.
+        canvases.restore(&s0).unwrap();
+        assert!(canvases.is_empty());
     }
 }

@@ -26,8 +26,9 @@ use crate::{
 };
 
 pub const PANEL_WIDTH: f32 = 276.;
+const PANEL_WIDTH_NARROW: f32 = 236.;
 /// The least width Play keeps for a page beside the panel.
-const MIN_PLAY_ROOM: f32 = 340.;
+const MIN_PLAY_ROOM: f32 = 240.;
 const SWATCH: f32 = 22.;
 const KNOB: f32 = 14.;
 /// Swatches a colour with no options of its own offers: the default and hue turns of it. With
@@ -118,17 +119,24 @@ impl CanvasPane {
         self.canvas()?.artboards.iter().find(|a| &a.id == id).filter(|a| !a.tweaks.is_empty())
     }
 
+    /// Width of the Tweaks panel, tightening slightly in mid-width panes so Play and Tweaks stay
+    /// side by side without overlapping.
+    pub(super) fn panel_width(&self) -> f32 {
+        let width = self.size().0;
+        if (496. ..640.).contains(&width) { PANEL_WIDTH_NARROW } else { PANEL_WIDTH }
+    }
+
     /// Room Play keeps clear on the right for the panel, so the live page (a native view, drawn
     /// over GPUI) never covers it. A pane too narrow to spare it keeps the whole width, and a
     /// page the panel would cover waits behind its picture (`panel_left`).
     pub(super) fn panel_room(&self) -> f32 {
-        let room = PANEL_WIDTH + 2. * EDGE;
+        let room = self.panel_width() + 2. * EDGE;
         if self.tweak_target().is_some() && self.size().0 - room >= MIN_PLAY_ROOM { room } else { 0. }
     }
 
     /// Where the panel's left edge is, in pane points, while it shows.
     pub(super) fn panel_left(&self) -> Option<f32> {
-        self.tweak_target().map(|_| self.size().0 - EDGE - PANEL_WIDTH)
+        self.tweak_target().map(|_| self.size().0 - EDGE - self.panel_width())
     }
 
     pub(super) fn toggle_tweaks(&mut self, cx: &mut Context<Self>) {
@@ -202,7 +210,7 @@ impl CanvasPane {
             .absolute()
             .top(px(EDGE + PILL_HEIGHT + 8.))
             .right(px(EDGE))
-            .w(px(PANEL_WIDTH))
+            .w(px(self.panel_width()))
             .max_h(px((height - 2. * EDGE - PILL_HEIGHT - 8.).max(120.)))
             .flex()
             .flex_col()

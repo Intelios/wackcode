@@ -27,7 +27,7 @@ use wack_core::{
     AutoTitleConfig, Project, Reasoning, Runner, Store, Ui, WindowState, WireFormat,
     chat_refs::{self, ChatRef},
     files::{self, WorkspaceFiles},
-    skills::{Command, CommandUse, Outgoing, active_slash, find, matching, parse_line, pick, resolve_message},
+    skills::{Command, CommandUse, Outgoing, active_slash, canvas_prompt, find, matching, parse_line, pick, resolve_message_in},
     step_summary, title, title_from,
 };
 
@@ -68,8 +68,9 @@ const CONFIRM_FOR: Duration = Duration::from_secs(4);
 const MENTION_LIMIT: usize = 8;
 /// How many files and folders Code's `@` picker offers at once.
 const FILE_MENTION_LIMIT: usize = 20;
-/// The only slash commands a Chat chat has: the app's own. Anything else goes as written.
-const CHAT_AREA_COMMANDS: [&str; 4] = ["new", "name", "copy", "compact"];
+/// The slash commands a Chat chat has: the app's own built-ins, including `/canvas`. Anything else
+/// goes as written.
+const CHAT_AREA_COMMANDS: [&str; 5] = ["new", "name", "copy", "compact", "canvas"];
 pub const PLAN_PLACEHOLDER: &str = "Describe the work — in Plan mode WackCode inspects and proposes a plan for your approval…";
 pub const ULTRA_PLAN_PLACEHOLDER: &str = "Describe the work — in Ultra Plan WackCode interviews you one question at a time…";
 
@@ -89,10 +90,14 @@ pub fn placeholder(mode: AgentMode, new_chat: bool) -> &'static str {
 }
 
 /// What a Chat chat's message sends: one of the app's own commands (`/new`, `/name`, `/copy`,
-/// `/compact`), or the words as written. A Chat chat has no skills or templates, so any other
-/// `/word` is just text.
+/// `/compact`, `/canvas`), or the words as written. A Chat chat has no skills or templates, so any
+/// other `/word` is just text.
 pub fn chat_area_outgoing(text: &str) -> Outgoing {
     match parse_line(text) {
+        Some(("canvas", args)) => Outgoing::Prompt {
+            text: canvas_prompt(args, false),
+            command: CommandUse { name: "canvas".into(), args: args.to_string(), kind: wack_core::skills::Kind::Builtin },
+        },
         Some((name, args)) => match CHAT_AREA_COMMANDS.iter().find(|builtin| **builtin == name) {
             Some(&name) => Outgoing::Builtin { name, args: args.to_string() },
             None => Outgoing::Message(text.to_string()),
@@ -2369,7 +2374,7 @@ impl AppState {
         let cwd = project.as_deref().and_then(|id| self.store.project(id)).map(|project| project.path.clone()).unwrap_or_else(|| PathBuf::from("/"));
         let outgoing = match &project {
             Some(_) => self.outgoing(None, &text, &cwd),
-            None => Ok(self.with_refs(None, chat_area_outgoing(&text))),
+            None => Ok(self.with_refs(None, self.chat_area_outgoing_for(&text))),
         };
         let (job, opening) = match outgoing {
             Err(message) => {
@@ -2485,6 +2490,16 @@ impl AppState {
         format!("{}\n{}", command.line(), description).trim().to_string()
     }
 
+    /// What sending `text` from a Chat-area composer does, honouring Settings › Commands switches.
+    fn chat_area_outgoing_for(&self, text: &str) -> Outgoing {
+        if let Some((name, _)) = parse_line(text)
+            && !self.store.command_enabled(&wack_core::skills::builtin_key(name))
+        {
+            return Outgoing::Message(text.to_string());
+        }
+        chat_area_outgoing(text)
+    }
+
     /// What sending `text` from `owner`'s composer does, against the commands on disk now. An
     /// unknown `/name` is refused once; sent again unchanged, it goes as written.
     fn outgoing(&mut self, owner: Option<&str>, text: &str, cwd: &Path) -> Result<Outgoing, String> {
@@ -2498,7 +2513,7 @@ impl AppState {
             self.literal = Some((owner, text.to_string()));
             return Err(format!("There is no /{name} command. Press ↩ again to send it as a message."));
         }
-        resolve_message(&self.commands, text, cwd)
+        resolve_message_in(&self.commands, text, cwd, true, true)
     }
 
     /// Asks the title model for a name for a chat that has just started, alongside its first run.
@@ -3433,7 +3448,7 @@ impl AppState {
         }
         let cwd = session.read(cx).cwd().to_path_buf();
         let chat_area = self.store.chat(chat).is_some_and(Chat::is_chat_area);
-        let outgoing = if chat_area { Ok(self.with_refs(Some(chat), chat_area_outgoing(&text))) } else { self.outgoing(Some(chat), &text, &cwd) };
+        let outgoing = if chat_area { Ok(self.with_refs(Some(chat), self.chat_area_outgoing_for(&text))) } else { self.outgoing(Some(chat), &text, &cwd) };
         let outgoing = match outgoing {
             Ok(outgoing) => outgoing,
             Err(message) => {
@@ -3820,10 +3835,16 @@ impl AppState {
                         let _ = tx.unbounded_send(event);
                     }),
                 });
+                // Snapshot canvases BEFORE `arm_drafts` turns drafted comments into sent comments,
+                // so rewinding to before this message restores the drafts back to the composer.
+                let user_message = matches!(job, Job::Prompt(_) | Job::Command { .. } | Job::Attached { .. });
+                if user_message {
+                    setup.canvas_snapshot = session.read(cx).canvases.snapshot().ok();
+                }
                 // Comments drafted on the chat's canvases go with the user's message: armed now,
                 // told in the note before it (`CanvasFeature`), with a picture of each element
                 // for a model that sees pictures.
-                let armed = if matches!(job, Job::Prompt(_) | Job::Command { .. } | Job::Attached { .. }) {
+                let armed = if user_message {
                     session.read(cx).canvases.arm_drafts()
                 } else {
                     Vec::new()
@@ -3971,7 +3992,15 @@ impl AppState {
             }
             false
         };
-        match parse_line(text).map(|_| resolve_message(&self.store.command_catalog(), text, &cwd)) {
+        let chat_area = self.store.chat(chat).is_some_and(Chat::is_chat_area);
+        let resolved = parse_line(text).map(|_| {
+            if chat_area {
+                Ok(self.chat_area_outgoing_for(text))
+            } else {
+                resolve_message_in(&self.store.command_catalog(), text, &cwd, true, true)
+            }
+        });
+        match resolved {
             None => self.run(chat, with_pictures(Job::Prompt(text.to_string()), pictures), cx),
             Some(Ok(Outgoing::Message(text))) => self.run(chat, with_pictures(Job::Prompt(text), pictures), cx),
             Some(Ok(Outgoing::Prompt { text, command })) => self.run(chat, with_pictures(Job::Command { text, command }, pictures), cx),
@@ -5413,7 +5442,7 @@ impl AppState {
         let text = crate::attachments::compose(words, &prompt.files);
         let cwd = session.read(cx).cwd().to_path_buf();
         let outgoing = if listed.is_chat_area() {
-            match chat_area_outgoing(&text) {
+            match self.chat_area_outgoing_for(&text) {
                 // The chats it referenced go again while their `@"Name"` is still in the words.
                 Outgoing::Message(text) => Outgoing::Message(chat_refs::encode(&text, &chat_refs::surviving(&text, &prompt.refs))),
                 other => other,
@@ -5450,23 +5479,23 @@ impl AppState {
         self.look_before_rewind(&chat, number, cx);
     }
 
-    /// The chat's file, folder and checkpoint store, for the engine to work on off the UI
+    /// The chat's file, folder, checkpoint store and canvases, for the engine to work on off the UI
     /// thread.
-    fn rewind_parts(&self, chat: &str, cx: &App) -> Option<(PathBuf, PathBuf, wack_core::checkpoints::Checkpoints)> {
+    fn rewind_parts(&self, chat: &str, cx: &App) -> Option<(PathBuf, PathBuf, wack_core::checkpoints::Checkpoints, wack_canvas::Canvases)> {
         let listed = self.store.chat(chat)?;
         let session = self.sessions.get(chat)?.read(cx);
-        Some((session.session_path().to_path_buf(), session.cwd().to_path_buf(), self.store.checkpoints(listed)))
+        Some((session.session_path().to_path_buf(), session.cwd().to_path_buf(), self.store.checkpoints(listed), session.canvases.clone()))
     }
 
     /// Asks the engine what rewinding to before message `number` would find. An edit or a retry
     /// with no changed files to ask about goes straight on.
     fn look_before_rewind(&mut self, chat: &str, number: usize, cx: &mut Context<Self>) {
-        let Some((path, cwd, store)) = self.rewind_parts(chat, cx) else {
+        let Some((path, cwd, store, canvases)) = self.rewind_parts(chat, cx) else {
             return;
         };
         let chat = chat.to_string();
         cx.spawn(async move |app, cx| {
-            let preview = cx.background_spawn(async move { wack_core::rewind::preview(&path, number, &store, &cwd) }).await;
+            let preview = cx.background_spawn(async move { wack_core::rewind::preview(&path, number, &store, &cwd, Some(&canvases)) }).await;
             let _ = app.update(cx, |app, cx| app.found_before_rewind(&chat, number, preview, cx));
         })
         .detach();
@@ -5559,7 +5588,7 @@ impl AppState {
         let Some(session) = self.sessions.get(chat).cloned() else {
             return;
         };
-        let Some((path, cwd, store)) = self.rewind_parts(chat, cx) else {
+        let Some((path, cwd, store, canvases)) = self.rewind_parts(chat, cx) else {
             return;
         };
         let card = {
@@ -5589,7 +5618,7 @@ impl AppState {
             let result = cx
                 .background_spawn(async move {
                     let restore = restore.as_ref().map(|(checkpoint, paths)| wack_core::rewind::Restore { store: &store, cwd: &cwd, checkpoint, paths });
-                    wack_core::rewind::rewind(&path, number, restore)
+                    wack_core::rewind::rewind(&path, number, restore, Some(&canvases))
                 })
                 .await;
             let _ = app.update(cx, |app, cx| app.rewound(&chat, number, purpose, result, cx));
@@ -5703,7 +5732,7 @@ impl AppState {
         let Some((chat, session)) = self.chat_on_screen() else {
             return;
         };
-        let Some((path, cwd, store)) = self.rewind_parts(&chat, cx) else {
+        let Some((path, cwd, store, canvases)) = self.rewind_parts(&chat, cx) else {
             return;
         };
         if session.read(cx).running() || session.read(cx).rewinding {
@@ -5714,7 +5743,7 @@ impl AppState {
             cx.notify();
         });
         cx.spawn(async move |_, cx| {
-            let result = cx.background_spawn(async move { wack_core::rewind::undo(&path, &store, &cwd) }).await;
+            let result = cx.background_spawn(async move { wack_core::rewind::undo(&path, &store, &cwd, Some(&canvases)) }).await;
             session.update(cx, |session, cx| {
                 session.rewinding = false;
                 session.reload(cx);
@@ -6717,19 +6746,30 @@ impl AppState {
         }
     }
 
-    /// The `@` picker's half of [`Self::composer_changed`], for a Chat-area composer: it lists
-    /// the area's other chats for an `@word`, and lights a typed `/new`, `/name`, `/copy` or
-    /// `/compact` (the only commands there).
+    /// The `@` and `/` pickers for a Chat-area composer: lists the area's other chats for an
+    /// `@word`, offers the enabled Chat-area built-in commands (including `/canvas`) for `/word`,
+    /// and lights a typed command.
     fn mention_changed(&mut self, owner: Option<String>, field: &Entity<TextField>, text: &str, caret: usize, cx: &mut Context<Self>) {
-        let word = chat_refs::active_mention(text, caret);
-        if self.slash_dismissed.as_ref().is_some_and(|(from, start)| *from != owner || word.as_ref().is_none_or(|(range, _)| range.start != *start)) {
+        enum Trigger {
+            Chat(std::ops::Range<usize>, String),
+            Slash(std::ops::Range<usize>),
+        }
+        let trigger = if let Some((range, query)) = chat_refs::active_mention(text, caret) {
+            Some(Trigger::Chat(range, query))
+        } else {
+            active_slash(text, caret).map(Trigger::Slash)
+        };
+        let start = trigger.as_ref().map(|trigger| match trigger {
+            Trigger::Chat(range, _) | Trigger::Slash(range) => range.start,
+        });
+        if self.slash_dismissed.as_ref().is_some_and(|(from, at)| *from != owner || start != Some(*at)) {
             self.slash_dismissed = None;
         }
-        let word = word.filter(|(range, _)| self.slash_dismissed.as_ref() != Some(&(owner.clone(), range.start)));
+        let trigger = trigger.filter(|_| self.slash_dismissed.as_ref() != Some(&(owner.clone(), start.unwrap())));
         let previous = self.slash.take().filter(|slash| slash.owner == owner);
         let other = previous.is_none() && self.slash.is_some();
-        match word {
-            Some((range, query)) => {
+        match trigger {
+            Some(Trigger::Chat(range, query)) => {
                 let chats: Vec<ChatRef> = self
                     .store
                     .chat_area_chats()
@@ -6745,7 +6785,7 @@ impl AppState {
                         (chat, age)
                     })
                     .collect();
-                let fresh = previous.as_ref().is_none_or(|slash| slash.range.start != range.start);
+                let fresh = previous.as_ref().is_none_or(|slash| !matches!(slash.matches, Matches::Chats(_)) || slash.range.start != range.start);
                 let (selected, scroll) = match previous {
                     Some(slash) if !fresh && slash.query == query => (slash.selected.min(matches.len().saturating_sub(1)), slash.scroll),
                     Some(slash) => (0, slash.scroll),
@@ -6758,10 +6798,40 @@ impl AppState {
                 self.slash = Some(Slash { owner: owner.clone(), range, query, matches: Matches::Chats(matches), selected, scroll });
                 field.update(cx, |field, cx| field.set_completing(completing, cx));
             }
+            Some(Trigger::Slash(range)) => {
+                let fresh = previous.as_ref().is_none_or(|slash| !matches!(slash.matches, Matches::Commands(_)) || slash.range.start != range.start);
+                if fresh || self.commands.is_empty() {
+                    self.commands = self.store.command_catalog();
+                }
+                let chat_commands: Vec<Command> = self
+                    .commands
+                    .iter()
+                    .filter(|command| CHAT_AREA_COMMANDS.contains(&command.name.as_str()))
+                    .cloned()
+                    .collect();
+                let query = text.get(range.start + 1..caret.max(range.start + 1)).unwrap_or("").to_string();
+                let matches = Matches::Commands(matching(&chat_commands, &query).into_iter().cloned().collect());
+                let (selected, scroll) = match previous {
+                    Some(slash) if !fresh && slash.query == query => (slash.selected.min(matches.len().saturating_sub(1)), slash.scroll),
+                    Some(slash) => (0, slash.scroll),
+                    None => (0, gpui::ScrollHandle::new()),
+                };
+                if selected == 0 {
+                    scroll.scroll_to_item(0);
+                }
+                let completing = !matches.is_empty();
+                self.slash = Some(Slash { owner: owner.clone(), range, query, matches, selected, scroll });
+                field.update(cx, |field, cx| field.set_completing(completing, cx));
+            }
             None if !other => field.update(cx, |field, cx| field.set_completing(false, cx)),
             None => {}
         }
-        let lit = parse_line(text).filter(|(name, _)| CHAT_AREA_COMMANDS.contains(name)).map(|(name, _)| 0..1 + name.len());
+        if text.starts_with('/') && self.commands.is_empty() {
+            self.commands = self.store.command_catalog();
+        }
+        let lit = parse_line(text)
+            .filter(|(name, _)| CHAT_AREA_COMMANDS.contains(name) && self.store.command_enabled(&wack_core::skills::builtin_key(name)))
+            .map(|(name, _)| 0..1 + name.len());
         field.update(cx, |field, cx| field.set_highlight(lit, cx));
         cx.notify();
     }
@@ -6805,6 +6875,9 @@ impl AppState {
         let text = field.read(cx).text();
         let (name, args) = parse_line(text.trim_start())?;
         if !args.is_empty() {
+            return None;
+        }
+        if self.is_chat_area_owner(owner) && !CHAT_AREA_COMMANDS.contains(&name) {
             return None;
         }
         crate::slash_menu::hint_note(find(&self.commands, name)?)

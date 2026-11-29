@@ -122,7 +122,7 @@ pub enum Item {
     ChatTidied(crate::compaction_card::CompactionCard),
     /// A rewind just made, which Undo takes back until anything runs. `files`: it put files
     /// back too.
-    Rewound { files: bool },
+    Rewound { files: bool, canvas: bool },
 }
 
 /// A slash command as the user typed it.
@@ -594,7 +594,7 @@ pub fn item(item: &Item, previous: Option<&Item>, theme: &Theme, handlers: &Hand
                 .tag("prompt")
                 .into_any_element()
         }
-        Item::Rewound { files } => crate::rewind::rewound(*files, theme),
+        Item::Rewound { files, canvas } => crate::rewind::rewound(*files, *canvas, theme),
         Item::Work(work) => work_log(work, theme, handlers),
         Item::Earlier { key, label, open } => fold_line(key, label, *open, theme, handlers),
         Item::Commit(commit) => crate::commit::view(commit, theme, handlers),

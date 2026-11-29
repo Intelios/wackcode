@@ -5,25 +5,23 @@
 //!   their pictures to its store, so closing the pane, moving it or switching chats loses nothing.
 //! - The board is drawn here, in GPUI, from pictures of the artboards (the owner's call): panning
 //!   and zooming never wait on Chromium, and glass, labels and pills draw over it freely.
-//! - Only an artboard being played is a live page (`play`): a canvas page laid out at the
-//!   artboard's size, scaled to the camera's zoom and placed exactly over its picture once the
-//!   camera has arrived. The camera holds still while it plays, a pane resize fits and rescales
-//!   it, and it is shown only while wholly inside the pane (a page is a native view, drawn over
-//!   anything GPUI does not mask). The pane owns the page: Done, Esc, a press on the board, a
-//!   revision (which reopens it) or the pane going away closes it.
+//! - Only an artboard being played (or presented) is a live page: a canvas page laid out at the
+//!   artboard's CSS width and either its fixed height or a scrollable viewport height, placed over
+//!   its picture (which aligns top-left at the same scale so the handoff never jumps). Play lets
+//!   you zoom in place (`⌘+`/`⌘−`/`⌘0`/`Fit`) and rescales live on pane resize; Present renders
+//!   at the window root on GPUI's base layer so live interactive pages sit cleanly between GPUI's
+//!   backdrop and overlay tooltips while background tabs park automatically.
 //! - Tweaks (`tweaks.rs`) are the agent's levers on the selected or played artboard, moved with
 //!   no model call. Play fits beside their panel, so the live page never covers it.
 //! - Comments (`comments.rs`) are pinned with the Comment tool to elements found in a picture's
 //!   element map, with no page opened; they go to the agent with the user's next message.
-//! - Present shows pictures, not live pages: it draws over the whole window, and pages sit
-//!   beneath GPUI's overlay plane.
 //! - A picture shown is the newest the store has, which may be a revision behind while the next
 //!   is drawn; the label says so. At a distance the board draws the small copy, so a large picture
 //!   never shimmers.
 //! - The camera follows the agent's changes until the user moves it; after that, an arrival pill
-//!   offers to go and look. Glides and arrival rings follow Reduce Motion.
+//!   offers to go and look. Glides, arrival rings and Present slide transitions follow Reduce Motion.
 //! - What the pane caches (the canvases, the pictures it found) is refreshed only when the chat's
-//!   canvases signal (`refresh`), never read from disk while drawing a frame.
+//!   canvases signal (`refresh` or `reloaded`), never read from disk while drawing a frame.
 
 pub mod board;
 mod comments;
@@ -63,8 +61,8 @@ const PLAY_RADIUS: f32 = 6.;
 const PLAY_BAND: f32 = 56.;
 /// About how wide the zoom pill draws (− 100% + Fit, Comment, Present).
 const ZOOM_PILL: f32 = 234.;
-/// The room a presented artboard keeps from the window's edges.
-const PRESENT_MARGIN: f32 = 64.;
+/// Duration of the directional horizontal slide between Present slides.
+const PRESENT_SLIDE: Duration = Duration::from_millis(260);
 /// Below this pane width the pills say less.
 const NARROW: f32 = 480.;
 const EDGE: f32 = 12.;
@@ -99,19 +97,40 @@ struct Glide {
     since: Instant,
 }
 
-/// An artboard being played: its live page placed over its picture, at the camera's zoom.
+/// An artboard being played: its live page placed over its picture inside the Play stage.
 struct Playing {
     canvas: String,
     artboard: String,
     /// The page, once open; until then the picture shows with "Opening…".
     tab: Option<std::sync::Arc<wack_browser::Tab>>,
-    /// The zoom the page is scaled to, and the pane size it was fitted in: the page is shown
-    /// only while the camera is exactly there, so it never sits off its picture.
-    zoom: f32,
+    /// User-chosen zoom (`None` = default fit: `fit_width` for auto-height, `fit_both` for fixed).
+    requested_zoom: Option<f32>,
+    /// Stage geometry and CEF layout applied to `tab`.
+    stage: board::Stage,
+    /// Pane size when `stage` was computed.
     size: (f32, f32),
     failed: Option<String>,
     /// Bumped on every (re)open, so a late answer for an older page is closed, not shown.
     turn: u64,
+}
+
+/// Fullscreen Present mode: rendered on GPUI's base layer at window root so live interactive
+/// artboards sit over the instant 2× PNG handoff while background tabs park automatically.
+struct Presenting {
+    canvas: String,
+    artboard: String,
+    index: usize,
+    /// Slide transition direction (`-1` = previous, `1` = next, `0` = initial open).
+    direction: i32,
+    since: Instant,
+    tab: Option<std::sync::Arc<wack_browser::Tab>>,
+    /// Stage geometry and CEF layout applied to `tab`; `None` until the first render knows viewport.
+    stage: Option<board::Stage>,
+    viewport: (f32, f32),
+    failed: Option<String>,
+    turn: u64,
+    /// True once `&self.focus` has been focused for this Present session.
+    focused: bool,
 }
 
 struct Drag {
@@ -155,8 +174,8 @@ pub struct CanvasPane {
     export_menu: bool,
     /// What an export is doing, or how it ended: shown in the selection pill.
     export_note: Option<(String, bool)>,
-    /// Presenting: the artboard shown, as an index into the board's order.
-    presenting: Option<usize>,
+    /// Presenting: the active slide and its live interactive page, hosted at window root by Shell.
+    presenting: Option<Presenting>,
     /// The Tweaks panel is open; it shows the played or selected artboard's tweaks.
     tweaks_open: bool,
     tweak_drag: Option<tweaks::TweakDrag>,
@@ -261,12 +280,37 @@ impl CanvasPane {
         self.fit_zoom = zoom;
     }
 
+    /// True while Present mode is active and should take over the window on GPUI's base layer.
+    pub fn is_presenting(&self) -> bool {
+        self.presenting.is_some()
+    }
+
     /// Sets the pane up for a gallery scene of Play: the artboard playing, its page still
     /// opening (scenes have no engine). The first paint fits it.
     pub fn stage_play(&mut self, id: &str) {
         let Some(canvas) = self.current.clone() else { return };
         self.selected = Some(id.to_string());
-        self.playing = Some(Playing { canvas, artboard: id.to_string(), tab: None, zoom: 0., size: (0., 0.), failed: None, turn: 0 });
+        let stage = self
+            .artboard_metrics(&canvas, id)
+            .map(|(w, fh, ch)| board::play_stage(w, fh, ch, self.play_area(), None))
+            .unwrap_or(board::Stage {
+                rect: Rect::default(),
+                zoom: 1.,
+                display: 1.,
+                page_scale: 1.,
+                css_height: 600,
+                scrollable: false,
+            });
+        self.playing = Some(Playing {
+            canvas,
+            artboard: id.to_string(),
+            tab: None,
+            requested_zoom: None,
+            stage,
+            size: (0., 0.),
+            failed: None,
+            turn: 0,
+        });
     }
 
     /// What the model is drawing now, from the chat's live turn.
@@ -293,10 +337,35 @@ impl CanvasPane {
         cx.notify();
     }
 
+    /// All canvases were replaced from a snapshot (rewind or undo rewind): drop transient edit
+    /// state, stop or reopen Play/Present if affected, and redraw any uncached revisions.
+    pub fn reloaded(&mut self, cx: &mut Context<Self>) {
+        self.asked.clear();
+        self.arrivals.clear();
+        self.unseen.clear();
+        self.fading.clear();
+        self.hover = None;
+        self.region = None;
+        self.editing = None;
+        self.tweak_drag = None;
+        self.tweak_preview = None;
+        self.tweak_rev = None;
+        self.tweak_error = None;
+        self.export_menu = false;
+        self.export_note = None;
+        self.switcher = false;
+        self.reload(false, cx);
+        if self.selected.as_ref().is_some_and(|id| self.canvas().is_none_or(|c| !c.artboards.iter().any(|a| &a.id == id))) {
+            self.selected = None;
+        }
+        cx.notify();
+    }
+
     fn reload(&mut self, announce: bool, cx: &mut Context<Self>) {
         let list = self.canvases.list();
         let mut changed: Vec<(String, String, bool)> = Vec::new();
         let mut revs = HashMap::new();
+        let mut shown_map = HashMap::new();
         for canvas in &list {
             for artboard in &canvas.artboards {
                 let key = (canvas.id.clone(), artboard.id.clone());
@@ -317,9 +386,10 @@ impl CanvasPane {
                     badge: report.as_ref().and_then(badge_of),
                     map: report.as_ref().filter(|r| !r.elements.is_empty()).map(|r| Rc::new(r.elements.clone())),
                 };
-                self.shown.insert(key, shown);
+                shown_map.insert(key, shown);
             }
         }
+        self.shown = shown_map;
         // A new canvas the agent started comes to the front.
         let newest_new = list.iter().rev().find(|c| !self.list.iter().any(|old| old.id == c.id)).map(|c| c.id.clone());
         if self.current.as_ref().is_none_or(|id| !list.iter().any(|c| &c.id == id)) {
@@ -346,7 +416,34 @@ impl CanvasPane {
         if gone {
             self.stop_playing(cx);
         } else if replay && let Some(id) = self.playing.as_ref().map(|p| p.artboard.clone()) {
+            let zoom = self.playing.as_ref().and_then(|p| p.requested_zoom);
             self.play(&id, cx);
+            if let Some(z) = zoom
+                && let Some(p) = self.playing.as_mut()
+            {
+                p.requested_zoom = Some(z);
+                self.refit_playing(cx);
+            }
+        }
+        // The presented artboard vanished or changed: exit or reopen its live page cleanly.
+        let present_gone = self.presenting.as_ref().is_some_and(|p| !self.list.iter().any(|c| c.id == p.canvas && c.artboards.iter().any(|a| a.id == p.artboard)));
+        let present_changed = self.presenting.as_ref().is_some_and(|p| changed.iter().any(|(canvas, id, _)| canvas == &p.canvas && id == &p.artboard));
+        if present_gone {
+            self.exit_presenting(cx);
+        } else if let Some(artboard) = self.presenting.as_ref().map(|p| p.artboard.clone()) {
+            let next_index = self.board().frames.iter().position(|f| f.id == artboard);
+            if let Some(p) = self.presenting.as_mut() {
+                if let Some(index) = next_index {
+                    p.index = index;
+                }
+                if present_changed {
+                    if let Some(old) = p.tab.take() {
+                        self.canvases.close_live(old.id);
+                    }
+                    p.stage = None;
+                    p.failed = None;
+                }
+            }
         }
         if announce {
             let here: Vec<(String, bool)> =
@@ -498,15 +595,40 @@ impl CanvasPane {
         }
     }
 
-    /// Plays an artboard: fits it in the pane (never above 100%), then opens its live page
-    /// there. A second Play of the same artboard leaves it playing.
+    /// Area inside the pane available for the Play stage, clear of top pills, bottom Play pill,
+    /// and Tweaks panel (when side-by-side).
+    fn play_area(&self) -> Rect {
+        let (width, height) = self.size();
+        let top = EDGE + PILL_HEIGHT + 12.;
+        let bottom = PLAY_BAND + EDGE;
+        let room = self.panel_room();
+        Rect {
+            x: EDGE,
+            y: top,
+            width: (width - room - 2. * EDGE).max(160.),
+            height: (height - top - bottom).max(160.),
+        }
+    }
+
+    /// `(width, fixed_height, content_height)` in CSS pixels for one artboard.
+    fn artboard_metrics(&self, canvas_id: &str, artboard_id: &str) -> Option<(u32, Option<u32>, u32)> {
+        let canvas = self.list.iter().find(|c| c.id == canvas_id)?;
+        let artboard = canvas.artboards.iter().find(|a| a.id == artboard_id)?;
+        let content_h = artboard
+            .height
+            .or_else(|| self.shown.get(&(canvas_id.to_string(), artboard_id.to_string())).and_then(|s| s.height).map(|h| h.round() as u32))
+            .unwrap_or(board::AUTO_HEIGHT as u32);
+        Some((artboard.width, artboard.height, content_h))
+    }
+
+    /// Plays an artboard: opens its live page centred in the Play stage (auto-height pages fit
+    /// width and scroll vertically; fixed screens fit whole).
     pub fn play(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(canvas) = self.current.clone() else { return };
         if !self.canvases.available() {
             return;
         }
-        let (width, height) = self.size();
-        let Some(bounds) = self.board().frame(id).map(|frame| frame.rect) else { return };
+        let Some((w, fixed_h, content_h)) = self.artboard_metrics(&canvas, id) else { return };
         if let Some(old) = self.playing.take().and_then(|p| p.tab) {
             self.canvases.close_live(old.id);
         }
@@ -518,18 +640,27 @@ impl CanvasPane {
         self.selected = Some(id.to_string());
         self.following = false;
         self.drag = None;
-        self.playing = Some(Playing { canvas: canvas.clone(), artboard: id.to_string(), tab: None, zoom: 1., size: (width, height), failed: None, turn });
-        // Fitted beside the Tweaks panel when it shows this artboard's tweaks.
-        let to = fit_below_pills(bounds, (width - self.panel_room()).max(1.), (height - PLAY_BAND).max(1.), 1.);
+        // Set `playing` before measuring `play_area()` so `tweak_target()` sees the played board.
+        let placeholder = board::Stage { rect: Rect::default(), zoom: 1., display: 1., page_scale: 1., css_height: content_h, scrollable: false };
+        self.playing = Some(Playing {
+            canvas: canvas.clone(),
+            artboard: id.to_string(),
+            tab: None,
+            requested_zoom: None,
+            stage: placeholder,
+            size: self.size(),
+            failed: None,
+            turn,
+        });
+        let stage = board::play_stage(w, fixed_h, content_h, self.play_area(), None);
         if let Some(playing) = self.playing.as_mut() {
-            playing.zoom = to.zoom;
+            playing.stage = stage;
         }
-        self.glide_to(to, cx);
         let canvases = self.canvases.clone();
         let artboard = id.to_string();
         let pane = cx.entity().downgrade();
-        let display = f64::from(to.zoom);
-        let opened = Tokio::spawn(cx, async move { canvases.open_live(&canvas, &artboard, display).await });
+        let view = stage.live_view();
+        let opened = Tokio::spawn(cx, async move { canvases.open_live(&canvas, &artboard, view).await });
         cx.spawn(async move |_, cx| {
             let result = opened.await.unwrap_or_else(|_| Err("The page could not be opened.".into()));
             let _ = pane.update(cx, |pane, cx| {
@@ -581,30 +712,140 @@ impl CanvasPane {
         cx.notify();
     }
 
-    /// Presents the canvas from the selected artboard (or the first): each one fitted to the
-    /// whole window, from its picture. Play is how an artboard is used live.
+    /// Presents the canvas fullscreen on GPUI's base layer (hosted by `Shell`), starting from the
+    /// selected artboard or the first, with live interactive pages over an instant 2× PNG handoff.
     pub fn present(&mut self, cx: &mut Context<Self>) {
         self.stop_playing(cx);
+        if let Some(old) = self.presenting.take().and_then(|p| p.tab) {
+            self.canvases.close_live(old.id);
+        }
+        let Some(canvas) = self.current.clone() else { return };
         let board = self.board();
         if board.frames.is_empty() {
             return;
         }
         let start = self.selected.as_ref().and_then(|id| board.frames.iter().position(|f| &f.id == id)).unwrap_or(0);
-        self.presenting = Some(start);
+        let artboard = board.frames[start].id.clone();
+        self.presenting = Some(Presenting {
+            canvas,
+            artboard: artboard.clone(),
+            index: start,
+            direction: 0,
+            since: Instant::now(),
+            tab: None,
+            stage: None,
+            viewport: (0., 0.),
+            failed: None,
+            turn: 0,
+            focused: false,
+        });
         self.export_menu = false;
         self.commenting = false;
         self.editing = None;
-        self.selected = Some(board.frames[start].id.clone());
+        self.selected = Some(artboard);
         cx.notify();
+    }
+
+    fn open_present_live(&mut self, viewport: (f32, f32), cx: &mut Context<Self>) {
+        let Some((canvas, artboard)) = self.presenting.as_ref().map(|p| (p.canvas.clone(), p.artboard.clone())) else { return };
+        let Some((w, fixed_h, content_h)) = self.artboard_metrics(&canvas, &artboard) else { return };
+        let stage = board::present_stage(w, fixed_h, content_h, viewport, self.canvases.available());
+        if let Some(p) = self.presenting.as_mut() {
+            p.stage = Some(stage);
+            p.viewport = viewport;
+        }
+        if !self.canvases.available() {
+            return;
+        }
+        self.play_turns += 1;
+        let turn = self.play_turns;
+        if let Some(p) = self.presenting.as_mut() {
+            if let Some(old) = p.tab.take() {
+                self.canvases.close_live(old.id);
+            }
+            p.turn = turn;
+            p.failed = None;
+        }
+        let canvases = self.canvases.clone();
+        let pane = cx.entity().downgrade();
+        let view = stage.live_view();
+        let opened = Tokio::spawn(cx, async move { canvases.open_live(&canvas, &artboard, view).await });
+        cx.spawn(async move |_, cx| {
+            let result = opened.await.unwrap_or_else(|_| Err("The page could not be opened.".into()));
+            let _ = pane.update(cx, |pane, cx| {
+                match (pane.presenting.as_mut().filter(|p| p.turn == turn), result) {
+                    (Some(presenting), Ok((tab, _))) => presenting.tab = Some(tab),
+                    (Some(presenting), Err(error)) => presenting.failed = Some(error),
+                    (None, Ok((tab, _))) => pane.canvases.close_live(tab.id),
+                    (None, Err(_)) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn rescale_present_live(&mut self, viewport: (f32, f32), cx: &mut Context<Self>) {
+        let Some((canvas, artboard, old_stage, tab)) = self
+            .presenting
+            .as_ref()
+            .map(|p| (p.canvas.clone(), p.artboard.clone(), p.stage, p.tab.clone()))
+        else {
+            return;
+        };
+        let Some((w, fixed_h, content_h)) = self.artboard_metrics(&canvas, &artboard) else { return };
+        let stage = board::present_stage(w, fixed_h, content_h, viewport, self.canvases.available());
+        if let Some(p) = self.presenting.as_mut() {
+            p.stage = Some(stage);
+            p.viewport = viewport;
+        }
+        if let Some(tab) = tab
+            && old_stage.is_none_or(|old| old.live_view() != stage.live_view())
+        {
+            let canvases = self.canvases.clone();
+            let view = stage.live_view();
+            Tokio::spawn(cx, async move { canvases.rescale_live(&tab, &canvas, &artboard, view).await }).detach();
+        }
     }
 
     fn step_presenting(&mut self, by: i32, cx: &mut Context<Self>) {
         let board = self.board();
-        let Some(index) = self.presenting else { return };
-        let next = (index as i64 + i64::from(by)).clamp(0, board.frames.len().saturating_sub(1) as i64) as usize;
-        self.presenting = Some(next);
-        self.selected = board.frames.get(next).map(|f| f.id.clone());
+        let count = board.frames.len();
+        if count < 2 {
+            return;
+        }
+        let Some(p) = self.presenting.as_mut() else { return };
+        let next = (p.index as isize + by as isize).rem_euclid(count as isize) as usize;
+        let Some(frame) = board.frames.get(next) else { return };
+        if let Some(old) = p.tab.take() {
+            self.canvases.close_live(old.id);
+        }
+        let viewport = p.viewport;
+        p.index = next;
+        p.artboard = frame.id.clone();
+        p.direction = by.signum();
+        p.since = Instant::now();
+        p.stage = None;
+        p.failed = None;
+        self.selected = Some(frame.id.clone());
+        crate::browser::release_page_focus();
+        if viewport.0 > 0. && viewport.1 > 0. {
+            self.open_present_live(viewport, cx);
+        }
         cx.notify();
+    }
+
+    fn exit_presenting(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(p) = self.presenting.take() else { return false };
+        if let Some(tab) = p.tab {
+            self.canvases.close_live(tab.id);
+        }
+        crate::browser::release_page_focus();
+        if let Some(id) = self.selected.clone() {
+            self.go_to(&[id], cx);
+        }
+        cx.notify();
+        true
     }
 
     /// Copies the artboard's own markup (a variant's with its CSS), as the agent wrote it.
@@ -622,32 +863,44 @@ impl CanvasPane {
     pub fn stop_playing(&mut self, cx: &mut Context<Self>) {
         if let Some(tab) = self.playing.take().and_then(|p| p.tab) {
             self.canvases.close_live(tab.id);
+            crate::browser::release_page_focus();
         }
         cx.notify();
     }
 
-    /// The pane changed size while playing: fit again and rescale the page to match.
+    /// Recomputes Play's stage (pane resized, Tweaks toggled, or Play zoom changed) and rescales
+    /// the live page when its `LiveView` changed.
     fn refit_playing(&mut self, cx: &mut Context<Self>) {
-        let Some(playing) = self.playing.as_ref() else { return };
-        let (width, height) = self.size();
-        let Some(bounds) = self.board().frame(&playing.artboard).map(|frame| frame.rect) else { return };
-        let to = fit_below_pills(bounds, (width - self.panel_room()).max(1.), (height - PLAY_BAND).max(1.), 1.);
-        let (canvas, artboard, tab) = (playing.canvas.clone(), playing.artboard.clone(), playing.tab.clone());
+        let Some((canvas, artboard, requested_zoom, old_stage, tab)) = self
+            .playing
+            .as_ref()
+            .map(|p| (p.canvas.clone(), p.artboard.clone(), p.requested_zoom, p.stage, p.tab.clone()))
+        else {
+            return;
+        };
+        let Some((w, fixed_h, content_h)) = self.artboard_metrics(&canvas, &artboard) else { return };
+        let stage = board::play_stage(w, fixed_h, content_h, self.play_area(), requested_zoom);
+        let size = self.size();
         if let Some(playing) = self.playing.as_mut() {
-            playing.zoom = to.zoom;
-            playing.size = (width, height);
+            playing.stage = stage;
+            playing.size = size;
         }
-        self.set_camera(to);
-        if let Some(tab) = tab {
+        if let Some(tab) = tab
+            && old_stage.live_view() != stage.live_view()
+        {
             let canvases = self.canvases.clone();
-            let display = f64::from(to.zoom);
-            Tokio::spawn(cx, async move { canvases.rescale_live(&tab, &canvas, &artboard, display).await }).detach();
+            let view = stage.live_view();
+            Tokio::spawn(cx, async move { canvases.rescale_live(&tab, &canvas, &artboard, view).await }).detach();
         }
         cx.notify();
     }
 
     fn fit_all(&mut self, cx: &mut Context<Self>) {
-        self.stop_playing(cx);
+        if let Some(playing) = self.playing.as_mut() {
+            playing.requested_zoom = None;
+            self.refit_playing(cx);
+            return;
+        }
         let (width, height) = self.size();
         if let Some(bounds) = self.board().bounds() {
             self.following = true;
@@ -765,7 +1018,12 @@ impl CanvasPane {
     }
 
     fn zoom_by(&mut self, inwards: bool, cx: &mut Context<Self>) {
-        self.stop_playing(cx);
+        if let Some(playing) = self.playing.as_mut() {
+            let next = board::step(playing.stage.zoom, inwards).clamp(board::MIN_ZOOM, board::PLAY_MAX_ZOOM);
+            playing.requested_zoom = Some(next);
+            self.refit_playing(cx);
+            return;
+        }
         let (width, height) = self.size();
         let camera = self.camera();
         let to = camera.zoom_to(width / 2., height / 2., board::step(camera.zoom, inwards));
@@ -785,7 +1043,11 @@ impl CanvasPane {
     }
 
     fn actual_size(&mut self, cx: &mut Context<Self>) {
-        self.stop_playing(cx);
+        if let Some(playing) = self.playing.as_mut() {
+            playing.requested_zoom = Some(1.);
+            self.refit_playing(cx);
+            return;
+        }
         let (width, height) = self.size();
         let to = self.camera().zoom_to(width / 2., height / 2., 1.);
         self.moved_by_hand();
@@ -820,17 +1082,12 @@ impl CanvasPane {
         }
     }
 
-    fn escape(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn escape(&mut self, cx: &mut Context<Self>) {
         if self.editing.is_some() {
             self.close_editor(cx);
             return;
         }
-        if self.presenting.take().is_some() {
-            // Back on the board at the artboard last shown.
-            if let Some(id) = self.selected.clone() {
-                self.go_to(&[id], cx);
-            }
-            cx.notify();
+        if self.exit_presenting(cx) {
             return;
         }
         if self.export_menu {
@@ -859,6 +1116,7 @@ impl CanvasPane {
     }
 
     fn choose(&mut self, id: String, cx: &mut Context<Self>) {
+        self.stop_playing(cx);
         self.current = Some(id.clone());
         self.selected = None;
         self.switcher = false;
@@ -908,6 +1166,9 @@ fn ease_out(t: f32) -> f32 {
 
 impl Render for CanvasPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.presenting.is_some() {
+            return self.render_present(window, cx);
+        }
         let theme = Theme::get(cx).clone();
         let still = cx.reduce_motion();
         let (width, height) = self.size();
@@ -1099,22 +1360,32 @@ impl Render for CanvasPane {
             layer = layer.children(marks);
         }
 
-        // Play: the board dims, and the played artboard's live page sits exactly on its picture
-        // once the camera has arrived at the zoom the page is scaled to.
+        // Play: the board dims, and the played artboard's live page sits centred in the Play
+        // stage (scrollable for tall auto-height pages, zoomable in place without exiting Play).
         let mut play_pill = None;
         if let (Some(playing), Some(canvas)) = (&self.playing, &canvas)
-            && let Some(frame) = board.frame(&playing.artboard)
+            && let Some(artboard) = canvas.artboards.iter().find(|a| a.id == playing.artboard)
         {
-            let screen = camera.to_screen(frame.rect);
-            let arrived = self.glide.is_none() && (camera.zoom - playing.zoom).abs() < 1e-4;
+            let shown = self.shown.get(&(canvas.id.clone(), playing.artboard.clone())).cloned().unwrap_or_default();
+            let content_h = artboard
+                .height
+                .or_else(|| shown.height.map(|h| h.round() as u32))
+                .unwrap_or(board::AUTO_HEIGHT as u32);
+            let stage = if playing.stage.rect.width > 0. {
+                playing.stage
+            } else {
+                board::play_stage(artboard.width, artboard.height, content_h, self.play_area(), playing.requested_zoom)
+            };
+            let screen = stage.rect;
             layer = layer.child(
                 div()
                     .absolute()
                     .inset_0()
                     .bg(Hsla { a: 0.72, ..theme.window }),
             );
-            let shown = self.shown.get(&(canvas.id.clone(), playing.artboard.clone())).cloned().unwrap_or_default();
-            let mut stage = div()
+            let img_w = artboard.width as f32 * stage.zoom;
+            let img_h = content_h as f32 * stage.zoom;
+            let mut stage_view = div()
                 .absolute()
                 .left(px(screen.x))
                 .top(px(screen.y))
@@ -1123,14 +1394,27 @@ impl Render for CanvasPane {
                 .rounded(px(PLAY_RADIUS))
                 .overflow_hidden()
                 .bg(theme.raised)
+                .border_1()
+                .border_color(theme.border_strong)
                 .shadow_lg()
-                .when_some(shown.full.or(shown.thumb), |stage, path| stage.child(img(path).size_full().object_fit(ObjectFit::Fill)));
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .when_some(shown.full.or(shown.thumb), |stage_view, path| {
+                    stage_view.child(
+                        img(path)
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .w(px(img_w.max(1.)))
+                            .h(px(img_h.max(1.)))
+                            .object_fit(ObjectFit::Fill),
+                    )
+                });
             // A pane too narrow to play beside the Tweaks panel keeps the page behind its
             // picture while the panel would cover it.
             let covered = self.panel_left().is_some_and(|left| screen.right() > left);
-            if let (Some(tab), true, false) = (playing.tab.as_ref(), arrived, covered) {
+            if let (Some(tab), false) = (playing.tab.as_ref(), covered) {
                 let (id, focus) = (tab.id, self.focus.clone());
-                stage = stage.child(
+                stage_view = stage_view.child(
                     gpui::canvas(
                         |_, _, _| (),
                         move |bounds, _, window, _| {
@@ -1146,16 +1430,20 @@ impl Render for CanvasPane {
                     .inset_0(),
                 );
             }
-            layer = layer.child(stage);
-            let artboard = canvas.artboards.iter().find(|a| a.id == playing.artboard);
-            let has_tweaks = artboard.is_some_and(|a| !a.tweaks.is_empty());
+            layer = layer.child(stage_view);
+            let has_tweaks = !artboard.tweaks.is_empty();
             let room = self.panel_room();
+            let avail = (width - room - 2. * EDGE).max(160.);
+            let show_status = playing.failed.is_some() || (covered && playing.tab.is_some()) || avail >= 520.;
+            let show_zoom_buttons = avail >= 380.;
             let status = match (&playing.failed, &playing.tab) {
                 (Some(error), _) => error.clone(),
-                (None, None) => "Opening the live page…".into(),
+                (None, None) => "Opening…".into(),
                 (None, Some(_)) if covered => "Close Tweaks to use it".into(),
-                (None, Some(_)) => format!("Live · {}%", (playing.zoom * 100.).round()),
+                (None, Some(_)) if stage.scrollable => "Live · Scroll".into(),
+                (None, Some(_)) => "Live".into(),
             };
+            let zoomed_custom = playing.requested_zoom.is_some();
             let pane = cx.entity();
             play_pill = Some(
                 div()
@@ -1170,7 +1458,7 @@ impl Render for CanvasPane {
                             .h(px(PILL_HEIGHT + 4.))
                             .pl(px(14.))
                             .pr(px(4.))
-                            .max_w(px((width - room - 2. * EDGE).max(160.)))
+                            .max_w(px(avail))
                             .rounded_full()
                             .bg(theme.raised)
                             .border_1()
@@ -1178,11 +1466,79 @@ impl Render for CanvasPane {
                             .shadow_sm()
                             .flex()
                             .items_center()
-                            .gap(px(10.))
+                            .gap(px(6.))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .child(Icon::Play.view(px(12.), if playing.failed.is_some() { theme.danger } else { theme.accent_text }))
-                            .child(div().min_w_0().flex_shrink(1.).typography(Type::UiStrong).text_color(theme.text).whitespace_nowrap().text_ellipsis().child(artboard.map(|a| a.name.clone()).unwrap_or_default()))
-                            .child(div().flex_none().typography(Type::Small).text_color(if playing.failed.is_some() { theme.danger } else { theme.text_dim }).whitespace_nowrap().child(status))
+                            .child(div().min_w_0().flex_shrink(1.).typography(Type::UiStrong).text_color(theme.text).whitespace_nowrap().text_ellipsis().child(artboard.name.clone()))
+                            .when(show_status, |row| {
+                                row.child(
+                                    div()
+                                        .flex_none()
+                                        .typography(Type::Small)
+                                        .text_color(if playing.failed.is_some() { theme.danger } else { theme.text_dim })
+                                        .whitespace_nowrap()
+                                        .child(status),
+                                )
+                            })
+                            .child(div().flex_none().w(px(1.)).h(px(16.)).mx(px(2.)).bg(theme.border))
+                            .when(show_zoom_buttons, |row| {
+                                let pane = pane.clone();
+                                row.child(
+                                    circle("canvas-play-zoom-out", Icon::Minus, "Zoom out  ⌘−", &theme)
+                                        .on_click(move |_, _, cx| pane.update(cx, |pane, cx| pane.zoom_by(false, cx)))
+                                        .tag("canvas-play-zoom-out"),
+                                )
+                            })
+                            .child({
+                                let pane = pane.clone();
+                                div()
+                                    .id("canvas-play-zoom-actual")
+                                    .flex_none()
+                                    .min_w(px(40.))
+                                    .h(px(CIRCLE))
+                                    .px(px(6.))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|zoom| zoom.bg(theme.hover))
+                                    .tooltip(tip("Actual size  ⌘0"))
+                                    .typography(Type::Small)
+                                    .text_color(theme.text_soft)
+                                    .on_click(move |_, _, cx| pane.update(cx, |pane, cx| pane.actual_size(cx)))
+                                    .child(format!("{:.0}%", stage.zoom * 100.))
+                                    .tag("canvas-play-zoom-actual")
+                            })
+                            .when(show_zoom_buttons, |row| {
+                                let pane = pane.clone();
+                                row.child(
+                                    circle("canvas-play-zoom-in", Icon::Plus, "Zoom in  ⌘+", &theme)
+                                        .on_click(move |_, _, cx| pane.update(cx, |pane, cx| pane.zoom_by(true, cx)))
+                                        .tag("canvas-play-zoom-in"),
+                                )
+                            })
+                            .when(zoomed_custom, |row| {
+                                let pane = pane.clone();
+                                row.child(
+                                    div()
+                                        .id("canvas-play-zoom-fit")
+                                        .flex_none()
+                                        .h(px(CIRCLE))
+                                        .px(px(8.))
+                                        .rounded_full()
+                                        .flex()
+                                        .items_center()
+                                        .cursor_pointer()
+                                        .hover(|fit| fit.bg(theme.hover))
+                                        .tooltip(tip("Reset Play fit  ⇧1"))
+                                        .typography(Type::Small)
+                                        .text_color(theme.text_soft)
+                                        .on_click(move |_, _, cx| pane.update(cx, |pane, cx| pane.fit_all(cx)))
+                                        .child("Fit")
+                                        .tag("canvas-play-zoom-fit"),
+                                )
+                            })
                             .when(has_tweaks, |row| {
                                 let pane = pane.clone();
                                 row.child(
@@ -1191,6 +1547,12 @@ impl Render for CanvasPane {
                                         .on_click(move |_, _, cx| pane.update(cx, |pane, cx| pane.toggle_tweaks(cx)))
                                         .tag("canvas-play-tweaks"),
                                 )
+                            })
+                            .child({
+                                let pane = pane.clone();
+                                circle("canvas-play-present", Icon::Eye, "Present fullscreen  ⌘↩", &theme)
+                                    .on_click(move |_, _, cx| pane.update(cx, |pane, cx| pane.present(cx)))
+                                    .tag("canvas-play-present")
                             })
                             .child(
                                 div()
@@ -1273,8 +1635,12 @@ impl Render for CanvasPane {
             .absolute()
             .top(px(EDGE))
             .left(px(EDGE))
-            // Room is kept for the zoom pill on the right; a narrow pane drops the count.
-            .max_w(px((width - ZOOM_PILL - 3. * EDGE).max(96.)))
+            // Room is kept for the zoom pill on the right (or the Tweaks panel while playing).
+            .max_w(px(if self.playing.is_some() {
+                (width - self.panel_room() - 2. * EDGE).max(96.)
+            } else {
+                (width - ZOOM_PILL - 3. * EDGE).max(96.)
+            }))
             .h(px(PILL_HEIGHT))
             .px(px(14.))
             .rounded_full()
@@ -1645,79 +2011,11 @@ impl Render for CanvasPane {
                 .tag("canvas-selection")
         });
 
-        // Present: one artboard at a time over the whole window, from its picture.
-        let presented = self.presenting.and_then(|index| board.frames.get(index).map(|frame| (index, frame.clone()))).map(|(index, frame)| {
-            let viewport = window.viewport_size();
-            let (view_width, view_height) = (f32::from(viewport.width), f32::from(viewport.height));
-            let origin = self.bounds.get().map_or(gpui::point(px(0.), px(0.)), |bounds| bounds.origin);
-            let shown = self.shown.get(&(canvas.id.clone(), frame.id.clone())).cloned().unwrap_or_default();
-            let (width, height) = (frame.rect.width.max(1.), frame.rect.height.max(1.));
-            // Up to twice its size: the pictures are drawn at 2x.
-            let fit = ((view_width - 2. * PRESENT_MARGIN) / width).min((view_height - 2.6 * PRESENT_MARGIN) / height).clamp(0.05, 2.);
-            let name = canvas.artboards.iter().find(|a| a.id == frame.id).map(|a| a.name.clone()).unwrap_or_default();
-            let count = board.frames.len();
-            let step = |by: i32| {
-                let pane = pane.clone();
-                move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut gpui::App| pane.update(cx, |pane, cx| pane.step_presenting(by, cx))
-            };
-            let close = {
-                let pane = pane.clone();
-                move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut gpui::App| pane.update(cx, |pane, cx| pane.escape(cx))
-            };
-            let picture = div()
-                .w(px(width * fit))
-                .h(px(height * fit))
-                .rounded(px(10.))
-                .overflow_hidden()
-                .bg(theme.raised)
-                .shadow_lg()
-                .when_some(shown.full.or(shown.thumb), |picture, path| picture.child(img(path).size_full().object_fit(ObjectFit::Fill)));
-            deferred(
-                div()
-                    .id("canvas-present")
-                    .absolute()
-                    .left(-origin.x)
-                    .top(-origin.y)
-                    .w(viewport.width)
-                    .h(viewport.height)
-                    .bg(Hsla { a: 1., ..theme.window })
-                    .occlude()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(16.))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-                    .child(crate::motion::enter(SharedString::from(format!("canvas-present-{}", frame.id)), picture))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(12.))
-                            .child(circle("canvas-present-previous", Icon::ArrowLeft, "Previous  ←", &theme).bg(theme.raised).cursor_pointer().on_click(step(-1)))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .items_center()
-                                    .max_w(px(480.))
-                                    .child(div().max_w(px(480.)).truncate().typography(Type::UiStrong).text_color(theme.text).child(name))
-                                    .child(div().typography(Type::Small).text_color(theme.text_dim).child(format!("{} of {count} · ← → to step · esc to close", index + 1))),
-                            )
-                            .child(circle("canvas-present-next", Icon::ArrowRight, "Next  →", &theme).bg(theme.raised).cursor_pointer().on_click(step(1)))
-                            .child(circle("canvas-present-close", Icon::Close, "Back to the board  esc", &theme).bg(theme.raised).cursor_pointer().on_click(close)),
-                    )
-                    .tag("canvas-present"),
-            )
-            .with_priority(20)
-        });
-
         let tweaks_panel = self.tweak_target().map(|artboard| self.tweaks_panel(&canvas, artboard, height, &theme, pane.clone()));
         let editor = self.comment_editor(&canvas, &board, camera, (width, height), &theme, &pane);
         // What the model is writing now, under the top pills (and clear of the Tweaks panel).
         let writing = self.writing.as_ref().filter(|_| self.playing.is_none()).map(|writing| {
-            let right = if self.tweak_target().is_some() { tweaks::PANEL_WIDTH + 2. * EDGE } else { 0. };
+            let right = if self.tweak_target().is_some() { self.panel_width() + 2. * EDGE } else { 0. };
             div()
                 .absolute()
                 .top(px(EDGE + PILL_HEIGHT + 8.))
@@ -1749,7 +2047,7 @@ impl Render for CanvasPane {
         let commenting = self.commenting;
         root.child(title)
             .children(switcher)
-            .child(zoom_pill)
+            .children((!playing).then_some(zoom_pill))
             .children(arrivals.filter(|_| !playing))
             .children(hint.filter(|_| !playing && !commenting))
             .children(comment_hint)
@@ -1757,16 +2055,283 @@ impl Render for CanvasPane {
             .children(editor)
             .children(play_pill)
             .children(tweaks_panel)
-            .children(presented)
             .tag("canvas-pane")
             .into_any_element()
     }
 }
 
+impl CanvasPane {
+    /// Base-layer fullscreen Present view hosted by `Shell` between `browser::begin_frame` and
+    /// `browser::end_frame`. Draws the 2× PNG immediately (with directional slide motion) and
+    /// hands off seamlessly to the live interactive CEF page once settled.
+    fn render_present(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = Theme::get(cx).clone();
+        let still = cx.reduce_motion();
+        let viewport = window.viewport_size();
+        let (view_w, view_h) = (f32::from(viewport.width), f32::from(viewport.height));
+
+        let (need_focus, need_open, need_rescale) = match &self.presenting {
+            Some(p) => (
+                !p.focused,
+                p.stage.is_none(),
+                p.stage.is_some() && ((p.viewport.0 - view_w).abs() > 0.5 || (p.viewport.1 - view_h).abs() > 0.5),
+            ),
+            None => return div().size_full().into_any_element(),
+        };
+        if need_focus {
+            if let Some(p) = self.presenting.as_mut() {
+                p.focused = true;
+            }
+            window.focus(&self.focus, cx);
+        }
+        if need_open {
+            self.open_present_live((view_w, view_h), cx);
+        } else if need_rescale {
+            self.rescale_present_live((view_w, view_h), cx);
+        }
+
+        let Some(canvas) = self.canvas().cloned() else {
+            return div().size_full().bg(theme.window).into_any_element();
+        };
+        let board = self.board();
+        let count = board.frames.len();
+        let Some(p) = &self.presenting else {
+            return div().size_full().bg(theme.window).into_any_element();
+        };
+        let Some(artboard) = canvas.artboards.iter().find(|a| a.id == p.artboard) else {
+            return div().size_full().bg(theme.window).into_any_element();
+        };
+        let shown = self.shown.get(&(canvas.id.clone(), artboard.id.clone())).cloned().unwrap_or_default();
+        let content_h = artboard
+            .height
+            .or_else(|| shown.height.map(|h| h.round() as u32))
+            .unwrap_or(board::AUTO_HEIGHT as u32);
+        let stage = p.stage.unwrap_or_else(|| board::present_stage(artboard.width, artboard.height, content_h, (view_w, view_h), self.canvases.available()));
+
+        let sliding = !still && p.direction != 0 && p.since.elapsed() < PRESENT_SLIDE;
+        if sliding {
+            window.request_animation_frame();
+        }
+        let progress = if sliding { ease_out(p.since.elapsed().as_secs_f32() / PRESENT_SLIDE.as_secs_f32()) } else { 1. };
+        let offset_x = if sliding { (1. - progress) * 40. * p.direction as f32 } else { 0. };
+        let opacity = if sliding { 0.35 + 0.65 * progress } else { 1. };
+
+        let img_w = artboard.width as f32 * stage.zoom;
+        let img_h = content_h as f32 * stage.zoom;
+        let mut stage_view = div()
+            .absolute()
+            .left(px(stage.rect.x + offset_x))
+            .top(px(stage.rect.y))
+            .w(px(stage.rect.width.max(1.)))
+            .h(px(stage.rect.height.max(1.)))
+            .rounded(px(10.))
+            .overflow_hidden()
+            .bg(theme.raised)
+            .border_1()
+            .border_color(theme.border)
+            .shadow_lg()
+            .opacity(opacity)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when_some(shown.full.or(shown.thumb), |stage_view, path| {
+                stage_view.child(
+                    img(path)
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w(px(img_w.max(1.)))
+                        .h(px(img_h.max(1.)))
+                        .object_fit(ObjectFit::Fill),
+                )
+            });
+
+        if !sliding
+            && p.failed.is_none()
+            && let Some(tab) = p.tab.as_ref()
+        {
+            let (id, focus) = (tab.id, self.focus.clone());
+            stage_view = stage_view.child(
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let _ = crate::browser::show(window, id, &focus, bounds, 10.);
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
+        }
+
+        let pane = cx.entity();
+        let can_step = count >= 2;
+        let step = |by: i32| {
+            let pane = pane.clone();
+            move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut gpui::App| {
+                pane.update(cx, |pane, cx| {
+                    pane.step_presenting(by, cx);
+                    window.focus(&pane.focus, cx);
+                })
+            }
+        };
+        let close = {
+            let pane = pane.clone();
+            move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut gpui::App| pane.update(cx, |pane, cx| pane.escape(cx))
+        };
+        let nav_button = |id: &'static str, icon: Icon, label: &'static str, by: i32| {
+            let button = div()
+                .id(id)
+                .flex_none()
+                .size(px(30.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon.view(px(13.), theme.text_soft));
+            if can_step {
+                button.cursor_pointer().hover(|b| b.bg(theme.hover)).tooltip(tip(label)).on_click(step(by)).tag(id)
+            } else {
+                button.opacity(0.35).tag(id)
+            }
+        };
+
+        let live_engine = self.canvases.available();
+        let dot_colour = if p.failed.is_some() {
+            Some(theme.danger)
+        } else if p.tab.is_some() {
+            Some(theme.accent_line)
+        } else if live_engine {
+            Some(theme.text_faint)
+        } else {
+            None
+        };
+        let mut meta = vec![format!("{} / {count}", p.index + 1)];
+        if let Some(error) = &p.failed {
+            meta.push(error.clone());
+        } else if let Some(notes) = artboard.notes.as_deref().filter(|n| !n.trim().is_empty()) {
+            meta.push(notes.trim().to_string());
+        } else if live_engine {
+            meta.push(if p.tab.is_some() {
+                if stage.scrollable { "Live · Scroll".into() } else { "Live".into() }
+            } else {
+                "Opening…".into()
+            });
+        }
+        let bar = div()
+            .absolute()
+            .bottom(px(18.))
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .h(px(46.))
+                    .max_w(px((view_w - 2. * board::PRESENT_SIDE).max(280.)))
+                    .px(px(8.))
+                    .rounded_full()
+                    .bg(theme.raised)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_md()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(nav_button("canvas-present-previous", Icon::ArrowLeft, "Previous  ←", -1))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_shrink(1.)
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .max_w(px(520.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .max_w_full()
+                                    .when_some(dot_colour, |row, colour| row.child(div().flex_none().size(px(6.)).rounded_full().bg(colour)))
+                                    .child(div().min_w_0().flex_shrink(1.).truncate().typography(Type::UiStrong).text_color(theme.text).child(artboard.name.clone()))
+                                    .when_some(artboard.group.clone(), |row, group| {
+                                        row.child(
+                                            div()
+                                                .flex_none()
+                                                .px(px(7.))
+                                                .py(px(1.))
+                                                .rounded_full()
+                                                .bg(theme.hover)
+                                                .typography(Type::Small)
+                                                .text_color(theme.text_soft)
+                                                .whitespace_nowrap()
+                                                .child(group),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .max_w_full()
+                                    .truncate()
+                                    .typography(Type::Small)
+                                    .text_color(if p.failed.is_some() { theme.danger } else { theme.text_dim })
+                                    .child(meta.join(" · ")),
+                            ),
+                    )
+                    .child(nav_button("canvas-present-next", Icon::ArrowRight, "Next  →", 1))
+                    .child(div().flex_none().w(px(1.)).h(px(20.)).bg(theme.border))
+                    .child(
+                        div()
+                            .id("canvas-present-close")
+                            .flex_none()
+                            .h(px(30.))
+                            .px(px(12.))
+                            .rounded_full()
+                            .bg(theme.hover)
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .cursor_pointer()
+                            .hover(|close| close.bg(theme.accent_wash))
+                            .typography(Type::Small)
+                            .text_color(theme.text)
+                            .tooltip(tip("Back to the board  esc"))
+                            .on_click(close)
+                            .child(Icon::Close.view(px(11.), theme.text_soft))
+                            .child("Exit")
+                            .tag("canvas-present-close"),
+                    ),
+            );
+
+        div()
+            .id("canvas-present")
+            .track_focus(&self.focus)
+            .key_context(CANVAS_CONTEXT)
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .bg(theme.window)
+            .on_mouse_down(MouseButton::Left, cx.listener(|pane, _, window, cx| {
+                crate::browser::release_page_focus();
+                window.focus(&pane.focus, cx);
+            }))
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .on_action(cx.listener(|pane, _: &CanvasEscape, _, cx| pane.escape(cx)))
+            .on_action(cx.listener(|pane, action: &CanvasMove, _, cx| pane.step_selection(action.dx, action.dy, cx)))
+            .child(div().absolute().top_0().left_0().right_0().h(px(36.)).window_control_area(gpui::WindowControlArea::Drag))
+            .child(stage_view)
+            .child(bar)
+            .tag("canvas-present")
+            .into_any_element()
+    }
+}
+
 impl Drop for CanvasPane {
-    /// A played page is the pane's own: it closes with the pane.
+    /// Any live page (Play or Present) is the pane's own: it closes with the pane.
     fn drop(&mut self) {
         if let Some(tab) = self.playing.take().and_then(|p| p.tab) {
+            self.canvases.close_live(tab.id);
+        }
+        if let Some(tab) = self.presenting.take().and_then(|p| p.tab) {
             self.canvases.close_live(tab.id);
         }
     }

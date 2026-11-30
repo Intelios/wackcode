@@ -48,8 +48,10 @@ pub fn body(request: &Request, compat: &Compat) -> Value {
     }
 
     let mut input = Vec::new();
+    // Calls made by another provider may carry ids this one refuses (`ids.rs`).
+    let mut ids = crate::ids::CallIds::default();
     for message in &request.messages {
-        push_message(message, compat, &mut input);
+        push_message(message, compat, &mut ids, &mut input);
     }
     body.insert("input".into(), Value::Array(input));
 
@@ -85,7 +87,7 @@ fn has_encrypted_reasoning(request: &Request) -> bool {
     })
 }
 
-fn push_message(message: &Message, compat: &Compat, out: &mut Vec<Value>) {
+fn push_message(message: &Message, compat: &Compat, ids: &mut crate::ids::CallIds, out: &mut Vec<Value>) {
     let mut parts = Vec::new();
     let flush = |parts: &mut Vec<Value>, out: &mut Vec<Value>| {
         if !parts.is_empty() {
@@ -105,7 +107,7 @@ fn push_message(message: &Message, compat: &Compat, out: &mut Vec<Value>) {
             (Block::ToolUse { id, name, input }, _) => {
                 flush(&mut parts, out);
                 let arguments = if input.is_object() { input.to_string() } else { "{}".to_string() };
-                out.push(json!({ "type": "function_call", "call_id": id, "name": name, "arguments": arguments }));
+                out.push(json!({ "type": "function_call", "call_id": ids.call(id), "name": name, "arguments": arguments }));
             }
             (Block::ToolResult { tool_use_id, content, is_error, images }, _) => {
                 flush(&mut parts, out);
@@ -121,7 +123,7 @@ fn push_message(message: &Message, compat: &Compat, out: &mut Vec<Value>) {
                     items.extend(images.iter().map(|image| json!({ "type": "input_image", "image_url": image.data_url() })));
                     Value::Array(items)
                 };
-                out.push(json!({ "type": "function_call_output", "call_id": tool_use_id, "output": output }));
+                out.push(json!({ "type": "function_call_output", "call_id": ids.result(tool_use_id), "output": output }));
             }
             (Block::Opaque { format: WireFormat::OpenaiResponses, value }, _) => {
                 // Under `store: false`, replaying a reasoning item without `encrypted_content`

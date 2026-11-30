@@ -75,7 +75,8 @@ impl LlmError {
 
     /// Sorts an error reported inside an otherwise successful stream.
     pub fn from_stream(error_type: &str, detail: &str) -> Self {
-        let kind = if is_context_overflow(400, detail) {
+        let rate_limited = matches!(error_type.to_ascii_lowercase().as_str(), "rate_limit_error" | "rate_limit_exceeded" | "resource_exhausted");
+        let kind = if is_context_overflow(if rate_limited { 429 } else { 400 }, detail) {
             ErrorKind::ContextOverflow
         } else if is_quota_exhausted(Some(error_type), detail) {
             ErrorKind::Invalid
@@ -121,11 +122,17 @@ fn is_quota_exhausted(code: Option<&str>, detail: &str) -> bool {
     .any(|needle| detail.contains(needle))
 }
 
+/// Whether the provider refused the request as too long for the model, which compaction fixes.
+/// A rate limit is never one, whatever it says: "too many tokens per minute" is retried with
+/// backoff, not answered by summarising the chat away.
 fn is_context_overflow(status: u16, detail: &str) -> bool {
     if status == 413 {
         return true;
     }
     let detail = detail.to_ascii_lowercase();
+    if status == 429 || is_rate_limit_wording(&detail) {
+        return false;
+    }
     [
         "prompt is too long",
         "context length",
@@ -142,6 +149,35 @@ fn is_context_overflow(status: u16, detail: &str) -> bool {
         "request entity too large",
         "payload too large",
         "request_too_large",
+        // llama.cpp, and servers that name their own context size.
+        "available context size",
+        "configured context size",
+        // OpenRouter, xAI, z.ai, Kimi, DashScope.
+        "maximum allowed input length",
+        "maximum prompt length",
+        "prompt exceeds max length",
+        "model token limit",
+        "context_window_exceeded",
+        "range of input length",
+        "token limit exceeded",
+    ]
+    .iter()
+    .any(|needle| detail.contains(needle))
+}
+
+/// Words a rate limit or a busy server uses, which an overflow never does. `detail` is lowercase.
+fn is_rate_limit_wording(detail: &str) -> bool {
+    [
+        "rate limit",
+        "rate_limit",
+        "ratelimit",
+        "too many requests",
+        "per minute",
+        "tokens per min",
+        "(tpm)",
+        "throttl",
+        "try again in",
+        "overloaded",
     ]
     .iter()
     .any(|needle| detail.contains(needle))
@@ -173,6 +209,27 @@ mod tests {
         assert_eq!(too_large.kind, ErrorKind::ContextOverflow);
         assert!(too_large.message.contains("HTTP 413"));
         assert!(!too_large.message.contains("<html>"));
+    }
+
+    #[test]
+    fn a_rate_limit_is_never_an_overflow_and_more_servers_overflows_are_known() {
+        let overflow = |status, detail| LlmError::from_status(status, detail, None).kind == ErrorKind::ContextOverflow;
+        // Rate limits that talk about tokens are retried, not compacted.
+        assert_eq!(LlmError::from_status(429, "Tokens per minute limit exceeded - too many tokens processed.", None).kind, ErrorKind::RateLimited);
+        assert!(!overflow(400, "Rate limit reached: too many tokens per minute. Please try again in 20s."));
+        assert_eq!(LlmError::from_stream("rate_limit_error", "too many tokens").kind, ErrorKind::RateLimited);
+        assert_eq!(LlmError::from_stream("error", "prompt is too long: 9 > 8").kind, ErrorKind::ContextOverflow);
+        for detail in [
+            "the request exceeds the available context size, try increasing it",
+            "This endpoint's maximum allowed input length of 131072 tokens was exceeded",
+            "This model's maximum prompt length is 131072 but the request contains 140000 tokens.",
+            "Prompt exceeds max length",
+            "exceeded model token limit: 262144",
+            "model_context_window_exceeded",
+            "Range of input length should be [1, 98304]",
+        ] {
+            assert!(overflow(400, detail), "{detail}");
+        }
     }
 
     #[test]

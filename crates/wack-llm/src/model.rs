@@ -233,6 +233,35 @@ pub(crate) fn format_tool_error(content: &str) -> String {
     }
 }
 
+/// Which of a streamed reply's tool calls a Chat Completions `tool_calls` delta continues. Its
+/// `index` when it has one; servers that leave it out are matched by the call's id, a new id
+/// starts the next call, and a piece with neither continues the latest one.
+pub(crate) fn call_slot<T>(calls: &std::collections::BTreeMap<u64, T>, delta: &Value, id_of: impl Fn(&T) -> &str) -> u64 {
+    if let Some(index) = delta["index"].as_u64() {
+        return index;
+    }
+    let latest = calls.keys().next_back().copied();
+    match delta["id"].as_str().filter(|id| !id.is_empty()) {
+        Some(id) => calls
+            .iter()
+            .find(|(_, call)| id_of(call) == id)
+            .map(|(index, _)| *index)
+            .unwrap_or_else(|| latest.map_or(0, |last| last + 1)),
+        None => latest.unwrap_or(0),
+    }
+}
+
+/// Adds a streamed piece of a tool call's name. Servers disagree: most send the name once, some
+/// send it again with every piece, a few send it growing, and a rare one in fragments. A repeat
+/// or a growing copy replaces what came before; anything else is a fragment and is appended.
+pub(crate) fn merge_name(name: &mut String, piece: &str) {
+    if piece.starts_with(name.as_str()) {
+        *name = piece.to_string();
+    } else {
+        name.push_str(piece);
+    }
+}
+
 /// Generates a unique fallback tool-call id when a provider (notably native Gemini) omits one on a
 /// streamed function call. Combines a monotonic counter with a randomized per-call prefix so ids
 /// never collide across turns, parallel sub-agents, or app restarts.

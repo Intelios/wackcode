@@ -279,7 +279,8 @@ impl Decoder {
             }
         }
         for call in delta["tool_calls"].as_array().into_iter().flatten() {
-            let entry = self.calls.entry(call["index"].as_u64().unwrap_or(0)).or_default();
+            let slot = crate::model::call_slot(&self.calls, call, |entry| entry.id.as_str());
+            let entry = self.calls.entry(slot).or_default();
             if let Some(id) = call["id"].as_str().filter(|id| !id.is_empty()) {
                 entry.id = id.to_string();
             }
@@ -287,7 +288,7 @@ impl Decoder {
                 entry.extra_content = Some(extra.clone());
             }
             if let Some(name) = call["function"]["name"].as_str().filter(|name| !name.is_empty()) {
-                entry.name.push_str(name);
+                crate::model::merge_name(&mut entry.name, name);
             }
             if !entry.announced && !entry.id.is_empty() && !entry.name.is_empty() {
                 entry.announced = true;
@@ -592,5 +593,45 @@ data: [DONE]
         let calls: Vec<_> = response.message.tool_uses().collect();
         assert_eq!(calls, vec![("call_a", "read", &json!({"path": "a.rs"})), ("call_b", "ls", &json!({}))]);
         assert_eq!(collected.text(), "On it.");
+    }
+
+    /// Two parallel calls from a server that leaves out `index` and sends the name with every
+    /// piece of a call.
+    const UNINDEXED: &str = r#"data: {"choices":[{"delta":{"tool_calls":[{"id":"call_a","function":{"name":"read","arguments":"{\"path\":"}}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"id":"call_a","function":{"name":"read","arguments":"\"a.rs\"}"}}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"id":"call_b","function":{"name":"ls","arguments":"{"}}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"}"}}]}}]}
+
+data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}
+
+"#;
+
+    #[test]
+    fn calls_without_an_index_or_with_a_repeated_name_stay_apart_and_whole() {
+        let mut decoder = Decoder::default();
+        for event in testing::events(UNINDEXED) {
+            decoder.event(&event, &|_| {}).unwrap();
+        }
+        let response = decoder.finish().unwrap();
+        let calls: Vec<_> = response.message.tool_uses().collect();
+        assert_eq!(calls, vec![("call_a", "read", &json!({"path": "a.rs"})), ("call_b", "ls", &json!({}))]);
+    }
+
+    #[test]
+    fn a_name_is_merged_however_the_server_streams_it() {
+        let merged = |pieces: &[&str]| {
+            let mut name = String::new();
+            for piece in pieces {
+                crate::model::merge_name(&mut name, piece);
+            }
+            name
+        };
+        assert_eq!(merged(&["read"]), "read");
+        assert_eq!(merged(&["read", "read", "read"]), "read");
+        assert_eq!(merged(&["r", "re", "read"]), "read");
+        assert_eq!(merged(&["web_", "fetch"]), "web_fetch");
     }
 }

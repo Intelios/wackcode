@@ -853,17 +853,21 @@ impl Agent {
                     Planned::Settled(result) => result.clone().map(ToolOutput::from),
                     Planned::Run { .. } if control.stopped() => Err(STOPPED.to_string()),
                     // Judged now, not when the reply arrived: an earlier call in this reply may
-                    // have changed what is allowed.
-                    Planned::Run { tool, spec } => match denied(features, spec, input) {
-                        Some(reason) => Err(reason),
-                        None => {
-                            tokio::select! {
-                                biased;
-                                () = control.cancel.cancelled() => Err(STOPPED.to_string()),
-                                result = tool.run(input.clone(), context) => result,
+                    // have changed what is allowed. The input is first brought into the shape the
+                    // tool declares (`coerce.rs`), so a value of the wrong JSON type costs no turn.
+                    Planned::Run { tool, spec } => {
+                        let input = crate::coerce::coerced(input, &spec.input_schema);
+                        match denied(features, spec, &input) {
+                            Some(reason) => Err(reason),
+                            None => {
+                                tokio::select! {
+                                    biased;
+                                    () = control.cancel.cancelled() => Err(STOPPED.to_string()),
+                                    result = tool.run(input, context) => result,
+                                }
                             }
                         }
-                    },
+                    }
                 };
                 let (content, images, is_error) = match result {
                     Ok(output) => {
@@ -1337,6 +1341,33 @@ mod tests {
             })
             .collect();
         assert_eq!(order, ["a", "b", "c"]);
+    }
+
+    /// Answers with the JSON it was given.
+    struct Mirror;
+
+    #[async_trait]
+    impl Tool for Mirror {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                input_schema: json!({ "type": "object", "properties": { "count": { "type": "integer" }, "loud": { "type": "boolean" } } }),
+                ..spec("mirror", Loading::Always, true)
+            }
+        }
+
+        async fn run(&self, input: Value, _: &ToolContext<'_>) -> Result<ToolOutput, String> {
+            Ok(input.to_string().into())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tool_runs_with_its_input_in_the_declared_types_and_the_call_is_saved_as_sent() {
+        let sent = json!({ "count": "3", "loud": null });
+        let mut rig = rig(vec![call(&[("a", "mirror", sent.clone())]), say("Done.")], vec![Arc::new(Mirror)]);
+        assert_eq!(rig.run("go", &Control::new()).await, Ok(Outcome::Done));
+        assert_eq!(rig.results(), [("{\"count\":3}".to_string(), false)]);
+        let saved = rig.agent.session().messages().iter().flat_map(|message| message.tool_uses()).map(|(_, _, input)| input.clone()).next();
+        assert_eq!(saved, Some(sent));
     }
 
     #[tokio::test]

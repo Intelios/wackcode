@@ -102,7 +102,9 @@ pub fn body(request: &Request, compat: &Compat) -> Value {
     }
     body.insert("max_tokens".into(), json!(max_tokens));
 
-    let mut messages: Vec<Value> = request.messages.iter().filter_map(message).collect();
+    // Calls made by another provider may carry ids this one refuses (`ids.rs`).
+    let mut ids = crate::ids::CallIds::default();
+    let mut messages: Vec<Value> = request.messages.iter().filter_map(|item| message(item, &mut ids)).collect();
     // Marks the end of the conversation so far, which the next request will share.
     if !first_party
         && let Some(block) = messages.last_mut().and_then(|message| message["content"].as_array_mut()).and_then(|content| content.last_mut())
@@ -123,8 +125,8 @@ fn budget_for(effort: Effort) -> u32 {
     }
 }
 
-fn message(message: &Message) -> Option<Value> {
-    let content: Vec<Value> = message.content.iter().filter_map(block).collect();
+fn message(message: &Message, ids: &mut crate::ids::CallIds) -> Option<Value> {
+    let content: Vec<Value> = message.content.iter().filter_map(|item| block(item, ids)).collect();
     if content.is_empty() {
         return None;
     }
@@ -135,7 +137,7 @@ fn message(message: &Message) -> Option<Value> {
     Some(json!({ "role": role, "content": content }))
 }
 
-fn block(block: &Block) -> Option<Value> {
+fn block(block: &Block, ids: &mut crate::ids::CallIds) -> Option<Value> {
     Some(match block {
         Block::Text { text } if text.is_empty() => return None,
         Block::Text { text } => json!({ "type": "text", "text": text }),
@@ -145,10 +147,10 @@ fn block(block: &Block) -> Option<Value> {
         Block::Thinking { signature: None, .. } => return None,
         Block::ToolUse { id, name, input } => {
             let input = if input.is_object() { input.clone() } else { json!({}) };
-            json!({ "type": "tool_use", "id": id, "name": name, "input": input })
+            json!({ "type": "tool_use", "id": ids.call(id), "name": name, "input": input })
         }
         Block::ToolResult { tool_use_id, content, is_error, images } if images.is_empty() => {
-            json!({ "type": "tool_result", "tool_use_id": tool_use_id, "content": content, "is_error": is_error })
+            json!({ "type": "tool_result", "tool_use_id": ids.result(tool_use_id), "content": content, "is_error": is_error })
         }
         // Pictures go inside the result, after its text, so the model reads them as the tool's.
         Block::ToolResult { tool_use_id, content, is_error, images } => {
@@ -157,7 +159,7 @@ fn block(block: &Block) -> Option<Value> {
                 parts.push(json!({ "type": "text", "text": content }));
             }
             parts.extend(images.iter().map(|image| image_block(&image.media_type, &image.data)));
-            json!({ "type": "tool_result", "tool_use_id": tool_use_id, "content": parts, "is_error": is_error })
+            json!({ "type": "tool_result", "tool_use_id": ids.result(tool_use_id), "content": parts, "is_error": is_error })
         }
         Block::Image { media_type, data, .. } => image_block(media_type, data),
         Block::Opaque { format: WireFormat::AnthropicMessages, value } => value.clone(),
@@ -311,14 +313,69 @@ impl Decoder {
 
 /// Parses a tool's streamed input. With eager streaming the provider no longer checks it, so a
 /// reply cut short leaves broken JSON: that comes back as the raw string for the caller to refuse.
+///
+/// What models commonly get wrong is mended first, without ever completing what is missing:
+/// raw control characters and invalid escapes inside strings ([`repair_json`], a regex's `\d`
+/// written unescaped), and an object sent as a JSON string of itself.
 pub(crate) fn tool_input(json: &str) -> Value {
     if json.trim().is_empty() {
         return json!({});
     }
-    match serde_json::from_str::<Value>(json) {
-        Ok(value) if value.is_object() => value,
-        _ => Value::String(json.to_string()),
+    let parse = |text: &str| match serde_json::from_str::<Value>(text) {
+        Ok(Value::String(inner)) => serde_json::from_str::<Value>(&inner).ok().filter(Value::is_object),
+        Ok(value) => Some(value).filter(Value::is_object),
+        Err(_) => None,
+    };
+    parse(json).or_else(|| parse(&repair_json(json))).unwrap_or_else(|| Value::String(json.to_string()))
+}
+
+/// Mends JSON whose strings hold what JSON forbids: a raw control character (a newline typed
+/// into a string) is escaped, and a backslash before a character that cannot be escaped is
+/// doubled. Nothing outside strings changes, and nothing is added at the end, so JSON cut short
+/// stays broken.
+pub(crate) fn repair_json(json: &str) -> String {
+    let mut out = String::with_capacity(json.len() + 16);
+    let mut in_string = false;
+    let mut chars = json.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if !in_string {
+            out.push(ch);
+            in_string = ch == '"';
+            continue;
+        }
+        match ch {
+            '"' => {
+                out.push(ch);
+                in_string = false;
+            }
+            '\\' => match chars.peek().copied() {
+                Some(next @ ('"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't')) => {
+                    out.push('\\');
+                    out.push(next);
+                    chars.next();
+                }
+                Some('u') => {
+                    let digits: String = chars.clone().skip(1).take(4).collect();
+                    if digits.len() == 4 && digits.chars().all(|digit| digit.is_ascii_hexdigit()) {
+                        out.push_str("\\u");
+                        out.push_str(&digits);
+                        for _ in 0..5 {
+                            chars.next();
+                        }
+                    } else {
+                        out.push_str("\\\\");
+                    }
+                }
+                _ => out.push_str("\\\\"),
+            },
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            control if (control as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", control as u32)),
+            other => out.push(other),
+        }
     }
+    out
 }
 
 fn text(value: &Value) -> String {
@@ -511,6 +568,46 @@ data: {"type":"message_stop"}
         assert_eq!(content[0], Block::Thinking { text: "Look first.".into(), signature: Some("sig".into()) });
         assert_eq!(content[2], Block::ToolUse { id: "toolu_1".into(), name: "read".into(), input: json!({"path": "a.rs"}) });
         assert!(matches!(&content[3], Block::Opaque { format: WireFormat::AnthropicMessages, .. }));
+    }
+
+    #[test]
+    fn calls_another_provider_made_go_out_with_ids_this_one_takes() {
+        // Two turns from Kimi, which names every first call `functions.read:0`.
+        let turn = |text: &str| {
+            [
+                Message { role: Role::Assistant, content: vec![Block::ToolUse { id: "functions.read:0".into(), name: "read".into(), input: json!({}) }] },
+                Message {
+                    role: Role::User,
+                    content: vec![Block::ToolResult { tool_use_id: "functions.read:0".into(), content: text.into(), is_error: false, images: vec![] }],
+                },
+            ]
+        };
+        let messages = [vec![Message::user("go")], turn("one").to_vec(), turn("two").to_vec(), vec![
+            Message { role: Role::Assistant, content: vec![Block::ToolUse { id: "toolu_01A".into(), name: "read".into(), input: json!({}) }] },
+        ]]
+        .concat();
+        let body = body(&Request { messages, ..request() }, &first_party("claude-opus-5-5"));
+        let ids: Vec<&str> = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|message| message["content"].as_array().unwrap())
+            .filter_map(|block| block["id"].as_str().or(block["tool_use_id"].as_str()))
+            .collect();
+        assert_eq!(ids, ["functions_read_0", "functions_read_0", "functions_read_0_2", "functions_read_0_2", "toolu_01A"]);
+    }
+
+    #[test]
+    fn tool_input_mends_what_models_get_wrong_and_nothing_else() {
+        // A raw newline and an unescaped regex escape inside strings.
+        assert_eq!(tool_input("{\"pattern\": \"\\d+\\s\", \"text\": \"a\nb\"}"), json!({ "pattern": "\\d+\\s", "text": "a\nb" }));
+        // Valid escapes and \u sequences are kept as they are.
+        assert_eq!(tool_input("{\"a\": \"q\\\"\\u00e9\\n\", \"b\": \"\\uZZ\"}"), json!({ "a": "q\"é\n", "b": "\\uZZ" }));
+        // An object sent as a string of itself.
+        assert_eq!(tool_input("\"{\\\"path\\\": \\\"a.rs\\\"}\""), json!({ "path": "a.rs" }));
+        // Cut short stays broken, even after mending.
+        assert!(tool_input("{\"text\": \"a\nb").is_string());
+        assert_eq!(repair_json("{\"k\": [1, 2]}"), "{\"k\": [1, 2]}");
     }
 
     #[test]

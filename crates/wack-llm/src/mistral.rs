@@ -274,12 +274,13 @@ impl Decoder {
             }
         }
         for call in delta["tool_calls"].as_array().into_iter().flatten() {
-            let entry = self.calls.entry(call["index"].as_u64().unwrap_or(0)).or_default();
+            let slot = crate::model::call_slot(&self.calls, call, |entry| entry.id.as_str());
+            let entry = self.calls.entry(slot).or_default();
             if let Some(id) = call["id"].as_str().filter(|id| !id.is_empty()) {
                 entry.id = id.to_string();
             }
             if let Some(name) = call["function"]["name"].as_str().filter(|name| !name.is_empty()) {
-                entry.name.push_str(name);
+                crate::model::merge_name(&mut entry.name, name);
             }
             if !entry.announced && !entry.id.is_empty() && !entry.name.is_empty() {
                 entry.announced = true;

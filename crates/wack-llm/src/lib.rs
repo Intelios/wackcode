@@ -12,6 +12,7 @@ mod compat;
 mod error;
 mod google;
 mod http;
+mod ids;
 mod mistral;
 mod model;
 mod responses;

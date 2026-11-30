@@ -11,6 +11,7 @@ pub mod agent;
 pub mod agents;
 pub mod ask;
 pub mod chat_kit;
+pub mod coerce;
 pub mod commands;
 pub mod compaction;
 pub mod context;

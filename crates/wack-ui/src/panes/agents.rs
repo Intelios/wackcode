@@ -6,7 +6,9 @@
 //!   whose report reaches the chat quietly).
 //! - An agent's work is its own session file, read back through the same pure pipeline as the
 //!   chat (`conversation.rs`, then `work.rs`), so it reads exactly like a chat. The file is read
-//!   again only when it has grown, so a pane left open costs nothing while nothing happens.
+//!   again only when it has grown (or the agent stopped working), and off the main thread: the
+//!   pane shows what it last read until the new reading lands, so a long session never stalls a
+//!   frame, and a pane left open costs nothing while nothing happens.
 //! - Every agent's work shows live as it saves each step: the pane redraws when the registry
 //!   says one changed (`ChatPanes::refresh_agents`).
 //! - An agent started from a copy of the conversation shows from its directive on, not the
@@ -76,8 +78,10 @@ pub struct AgentsPane {
     pub on_team: bool,
     team_scroll: ScrollHandle,
     pub focus: FocusHandle,
-    /// Each agent's work as last read, with the size of its file then.
-    read: HashMap<String, (u64, Conversation)>,
+    /// Each agent's work as last read, with what its file and status were then.
+    read: HashMap<String, (Reading, Conversation)>,
+    /// Readings under way, so one is never started twice.
+    reading: HashMap<String, Reading>,
     replies: HashMap<String, ReplyCache>,
     /// Rows the user opened, and work logs they folded.
     open: HashSet<String>,
@@ -110,6 +114,7 @@ impl AgentsPane {
             team_scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             read: HashMap::new(),
+            reading: HashMap::new(),
             replies: HashMap::new(),
             open: HashSet::new(),
             folded: HashSet::new(),
@@ -183,25 +188,34 @@ impl AgentsPane {
         .detach();
     }
 
-    /// The agent's work as transcript items, reading its file again only when it has grown.
-    fn items(&mut self, info: &AgentInfo) -> Vec<Item> {
-        let size = std::fs::metadata(&info.session).map(|meta| meta.len()).unwrap_or(0);
-        let stale = self.read.get(&info.id).is_none_or(|(read, _)| *read != size);
-        if stale {
-            // Near the bottom (or nothing to scroll yet): keep up with what it does next.
-            let (offset, max) = (self.scroll.offset().y, self.scroll.max_offset().y);
-            if max - (-offset) < px(48.) {
-                self.scroll.scroll_to_bottom();
-            }
-            let history = wack_core::history(&info.session).unwrap_or_default();
-            let mut conversation = Conversation::from_history(&own_work(history));
-            // A turn still being written shows as working, as the chat's own does.
-            if info.status.active()
-                && let Some(crate::conversation::Entry::Turn(turn)) = conversation.entries.last_mut()
-            {
-                turn.live = true;
-            }
-            self.read.insert(info.id.clone(), (size, conversation));
+    /// The agent's work as transcript items: what was last read of its file, with a new reading
+    /// started when the file has grown or the agent stopped working since.
+    fn items(&mut self, info: &AgentInfo, cx: &mut Context<Self>) -> Vec<Item> {
+        let now = Reading {
+            size: std::fs::metadata(&info.session).map(|meta| meta.len()).unwrap_or(0),
+            active: info.status.active(),
+        };
+        let stale = self.read.get(&info.id).is_none_or(|(read, _)| *read != now);
+        if stale && self.reading.get(&info.id) != Some(&now) {
+            self.reading.insert(info.id.clone(), now);
+            let (id, path) = (info.id.clone(), info.session.clone());
+            let read = cx.background_spawn(async move { read_work(&path, now.active) });
+            cx.spawn(async move |pane, cx| {
+                let conversation = read.await;
+                let _ = pane.update(cx, |pane, cx| {
+                    if pane.reading.get(&id) == Some(&now) {
+                        pane.reading.remove(&id);
+                    }
+                    // Near the bottom (or nothing to scroll yet): keep up with what it does next.
+                    let (offset, max) = (pane.scroll.offset().y, pane.scroll.max_offset().y);
+                    if max - (-offset) < px(48.) {
+                        pane.scroll.scroll_to_bottom();
+                    }
+                    pane.read.insert(id, (now, conversation));
+                    cx.notify();
+                });
+            })
+            .detach();
         }
         let Some((_, conversation)) = self.read.get(&info.id) else { return Vec::new() };
         let cache = self.replies.entry(info.id.clone()).or_default();
@@ -228,6 +242,24 @@ impl AgentsPane {
         }
         cx.notify();
     }
+}
+
+/// What an agent's work was read at: its session file's size, and whether it was working.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Reading {
+    size: u64,
+    active: bool,
+}
+
+/// An agent's session file as a conversation; a turn still being written shows as working, as
+/// the chat's own does. Run off the main thread.
+fn read_work(session: &std::path::Path, active: bool) -> Conversation {
+    let history = wack_core::history(session).unwrap_or_default();
+    let mut conversation = Conversation::from_history(&own_work(history));
+    if active && let Some(crate::conversation::Entry::Turn(turn)) = conversation.entries.last_mut() {
+        turn.live = true;
+    }
+    conversation
 }
 
 /// A copy's history from its directive on, the directive standing as its first message; anyone
@@ -437,7 +469,7 @@ impl Render for AgentsPane {
                 if selected.round > 1 { format!(" · round {}", selected.round) } else { String::new() }
             )));
 
-        let items = self.items(&selected);
+        let items = self.items(&selected, cx);
         let pane = cx.entity();
         let handlers = Handlers {
             toggle: std::rc::Rc::new(move |key, _, cx| pane.update(cx, |pane, cx| pane.toggle(key, cx))),

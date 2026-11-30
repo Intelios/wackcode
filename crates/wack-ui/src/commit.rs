@@ -532,15 +532,15 @@ pub fn view(commit: &CommitRow, theme: &Theme, handlers: &Handlers) -> gpui::Any
     };
 
     let hash = hash.map(|hash| {
-        div().flex_none().typography(Type::Mono).text_color(theme.accent_text).child(hash).tag("commit-hash")
+        div().flex_none().typography(Type::StepMono).text_color(theme.accent_text).child(hash).tag("commit-hash")
     });
 
     let subject = (!commit.subject.is_empty()).then(|| {
         let label = div().min_w_0().truncate();
         if commit.subject_is_command {
-            label.typography(Type::Mono).text_color(theme.text_soft).child(commit.subject.clone())
+            label.typography(Type::StepMono).text_color(theme.text_soft).child(commit.subject.clone())
         } else {
-            label.typography(Type::Ui).text_color(theme.text_body).child(commit.subject.clone())
+            label.typography(Type::Step).text_color(theme.text_body).child(commit.subject.clone())
         }
     });
 
@@ -554,7 +554,7 @@ pub fn view(commit: &CommitRow, theme: &Theme, handlers: &Handlers) -> gpui::Any
             .flex()
             .items_center()
             .gap(px(5.))
-            .typography(Type::Small)
+            .typography(Type::Meta)
             .when_some(commit.files, |row, files| {
                 row.child(div().text_color(theme.text_faint).child(plural(files as usize, "file", "files")))
             })
@@ -567,7 +567,7 @@ pub fn view(commit: &CommitRow, theme: &Theme, handlers: &Handlers) -> gpui::Any
     });
 
     let status = match &commit.state {
-        CommitState::Background(how) => Some(div().flex_none().typography(Type::Small).text_color(theme.text_faint).child(how.clone()).into_any_element()),
+        CommitState::Background(how) => Some(div().flex_none().typography(Type::Meta).text_color(theme.text_faint).child(how.clone()).into_any_element()),
         CommitState::Landed { failed: true, .. } => Some(
             div()
                 .flex_none()
@@ -575,7 +575,7 @@ pub fn view(commit: &CommitRow, theme: &Theme, handlers: &Handlers) -> gpui::Any
                 .items_center()
                 .gap(px(4.))
                 .child(Icon::Close.view(px(11.), theme.danger))
-                .child(div().typography(Type::Small).text_color(theme.danger).child("failed"))
+                .child(div().typography(Type::Meta).text_color(theme.danger).child("failed"))
                 .into_any_element(),
         ),
         _ => None,
@@ -598,7 +598,7 @@ pub fn view(commit: &CommitRow, theme: &Theme, handlers: &Handlers) -> gpui::Any
         .hover(move |line| line.bg(hover))
         .on_click(move |_, window, cx| toggle(key.clone(), window, cx))
         .child(mark)
-        .child(div().flex_none().typography(Type::Ui).text_color(verb_colour).child(verb))
+        .child(div().flex_none().typography(Type::Step).text_color(verb_colour).child(verb))
         .children(hash)
         .children(subject)
         .children(stats)

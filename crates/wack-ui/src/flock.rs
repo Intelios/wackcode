@@ -31,9 +31,10 @@ const SHAPES: usize = 6;
 pub const CYCLE: f32 = SHAPES as f32 * (HOLD + MORPH);
 /// One turn per cycle: every shape moves in whole multiples of it, so the loop closes.
 const TURN: f32 = TAU / CYCLE;
-/// The mark's square, in points, and its dots' largest radius.
-pub const MARK: f32 = 15.;
-const DOT: f32 = 1.45;
+/// The mark's square, in points, and its dots' largest radius: sized to the work log's steps
+/// (`Type::Step`), which it leads.
+pub const MARK: f32 = 17.;
+const DOT: f32 = 1.75;
 
 /// A dot: where it is in the unit disc, how big against the largest, and how lit.
 #[derive(Clone, Copy, Debug, PartialEq)]

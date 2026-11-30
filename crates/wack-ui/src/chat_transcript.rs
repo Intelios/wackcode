@@ -665,7 +665,7 @@ pub fn item(item: &Item, theme: &Theme, handlers: &Handlers, still: bool) -> Opt
         Item::ChatDivider(at) => div()
             .flex()
             .justify_center()
-            .child(div().typography(Type::Small).text_color(theme.text_faint).child(divider_label(*at, crate::chat::now_millis())))
+            .child(div().typography(Type::Meta).text_color(theme.text_faint).child(divider_label(*at, crate::chat::now_millis())))
             .into_any_element(),
         Item::ChatSpeaker { live } => speaker(*live, still, theme).into_any_element(),
         Item::ChatBubble { key, blocks, images, copy } => div()
@@ -705,7 +705,7 @@ pub fn item(item: &Item, theme: &Theme, handlers: &Handlers, still: bool) -> Opt
                         .cursor_pointer()
                         .on_click(move |_, window, cx| toggle(click_key.clone(), window, cx))
                         .child(Icon::Bulb.view(px(12.), theme.text_faint))
-                        .child(div().typography(Type::Small).text_color(theme.text_dim).child("Thought it over"))
+                        .child(div().typography(Type::Meta).text_color(theme.text_dim).child("Thought it over"))
                         .child(if *open { Icon::ChevronDown } else { Icon::ChevronRight }.view(px(10.), theme.text_faint))
                         .tag("chat-thought"),
                 )
@@ -716,7 +716,7 @@ pub fn item(item: &Item, theme: &Theme, handlers: &Handlers, still: bool) -> Opt
                             .pl(px(12.))
                             .border_l_1()
                             .border_color(theme.border_strong)
-                            .typography(Type::Small)
+                            .typography(Type::Meta)
                             .text_color(theme.text_dim)
                             .child(text.clone()),
                     )
@@ -738,7 +738,7 @@ pub fn item(item: &Item, theme: &Theme, handlers: &Handlers, still: bool) -> Opt
                                 .hover(|chip| chip.bg(theme.border))
                                 .on_click(move |_, window, cx| toggle(click_key.clone(), window, cx))
                                 .child(Icon::Check.view(px(11.), theme.text_faint))
-                                .child(div().typography(Type::Small).text_color(theme.text_soft).child(label.clone()))
+                                .child(div().typography(Type::Meta).text_color(theme.text_soft).child(label.clone()))
                                 .child(if *open { Icon::ChevronDown } else { Icon::ChevronRight }.view(px(10.), theme.text_faint))
                                 .tag("chat-fold"),
                         );
@@ -770,8 +770,8 @@ pub fn item(item: &Item, theme: &Theme, handlers: &Handlers, still: bool) -> Opt
                             window.dispatch_action(Box::new(crate::actions::RevealScratchpadFile { path: path.clone() }), cx)
                         })
                         .child(Icon::File.view(px(11.), theme.accent_text))
-                        .child(div().typography(Type::Small).text_color(theme.text_soft).child(file.name.clone()))
-                        .when_some(folder, |chip, folder| chip.child(div().typography(Type::Small).text_color(theme.text_faint).child(folder)))
+                        .child(div().typography(Type::Meta).text_color(theme.text_soft).child(file.name.clone()))
+                        .when_some(folder, |chip, folder| chip.child(div().typography(Type::Meta).text_color(theme.text_faint).child(folder)))
                         .tag("scratch-file"),
                 );
             }
@@ -801,7 +801,7 @@ fn speaker(live: bool, still: bool, theme: &Theme) -> impl IntoElement {
         .items_center()
         .gap(px(8.))
         .child(duck)
-        .child(div().typography(Type::UiStrong).text_color(theme.text).child(AGENT_NAME))
+        .child(div().typography(Type::StepStrong).text_color(theme.text).child(AGENT_NAME))
         .tag("chat-speaker")
 }
 
@@ -818,7 +818,7 @@ fn activity_chip(activity: &Activity, still: bool, theme: &Theme) -> AnyElement 
     let icon = if activity.status == Status::Failed { Icon::Alert } else { activity.icon };
     let chip = chip_frame(theme)
         .child(icon.view(px(11.), icon_colour))
-        .child(div().max_w(px(320.)).truncate().typography(Type::Small).text_color(words).child(activity.label.clone()));
+        .child(div().max_w(px(320.)).truncate().typography(Type::Meta).text_color(words).child(activity.label.clone()));
     if activity.status == Status::Live && !still {
         chip.with_animation(
             ElementId::Name(format!("chip-live-{}", activity.label).into()),
@@ -864,7 +864,7 @@ fn typing(mood: Mood, still: bool, theme: &Theme) -> impl IntoElement {
         .items_center()
         .gap(px(10.))
         .child(dots)
-        .when_some(mood.caption(), |bubble, caption| bubble.child(div().typography(Type::Small).text_color(theme.text_dim).child(caption)))
+        .when_some(mood.caption(), |bubble, caption| bubble.child(div().typography(Type::Meta).text_color(theme.text_dim).child(caption)))
         .tag("chat-typing")
 }
 

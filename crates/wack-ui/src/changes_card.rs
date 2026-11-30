@@ -416,7 +416,7 @@ fn stats_view(added: usize, removed: usize, theme: &Theme) -> Option<gpui::Div> 
             .flex()
             .items_center()
             .gap(px(5.))
-            .typography(Type::Small)
+            .typography(Type::Meta)
             .when(added > 0, |row| row.child(div().text_color(theme.diff_added).child(format!("+{added}"))))
             .when(removed > 0, |row| row.child(div().text_color(theme.diff_removed).child(format!("−{removed}")))),
     )
@@ -434,7 +434,7 @@ pub fn view(card: &ChangesCard, theme: &Theme, handlers: &Handlers) -> impl Into
         .flex()
         .items_center()
         .gap(px(8.))
-        .child(div().flex_none().min_w_0().truncate().typography(Type::UiStrong).text_color(theme.text).child(card.heading.clone()))
+        .child(div().flex_none().min_w_0().truncate().typography(Type::StepStrong).text_color(theme.text).child(card.heading.clone()))
         .children(stats_view(card.added, card.removed, theme).map(|stats| stats.tag("turn-changes-totals")))
         .child(div().flex_1())
         .child(
@@ -449,7 +449,7 @@ pub fn view(card: &ChangesCard, theme: &Theme, handlers: &Handlers) -> impl Into
                 .flex()
                 .items_center()
                 .gap(px(4.))
-                .typography(Type::Small)
+                .typography(Type::Meta)
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.accent_text)
                 .tooltip(tip("Open Changes pane (⌘⇧G)"))
@@ -481,7 +481,7 @@ pub fn view(card: &ChangesCard, theme: &Theme, handlers: &Handlers) -> impl Into
             .items_center()
             .gap(px(5.))
             .cursor_pointer()
-            .typography(Type::Small)
+            .typography(Type::Meta)
             .text_color(theme.text_dim)
             .hover(|row| row.bg(theme.hover).text_color(theme.text_soft))
             .on_click(move |_, window, cx| toggle(more_key.clone(), window, cx))
@@ -538,9 +538,9 @@ fn file_row(file: &ChangedFile, theme: &Theme, handlers: &Handlers) -> impl Into
                 .items_center()
                 .gap(px(6.))
                 .overflow_hidden()
-                .child(div().flex_none().typography(Type::Ui).text_color(theme.text_body).child(file.name.clone()))
+                .child(div().flex_none().typography(Type::Step).text_color(theme.text_body).child(file.name.clone()))
                 .when(!file.dir.is_empty(), |path| {
-                    path.child(div().min_w_0().truncate().typography(Type::Ui).text_color(theme.text_dim).child(file.dir.clone().trim_end_matches('/').to_string()))
+                    path.child(div().min_w_0().truncate().typography(Type::Step).text_color(theme.text_dim).child(file.dir.clone().trim_end_matches('/').to_string()))
                 }),
         )
         .children(stats_view(file.added, file.removed, theme))
@@ -570,7 +570,7 @@ fn file_row(file: &ChangedFile, theme: &Theme, handlers: &Handlers) -> impl Into
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .typography(Type::Small)
+                    .typography(Type::Meta)
                     .font_family(MONO_FONT)
                     .text_color(theme.text_dim)
                     .child(meta),
@@ -587,7 +587,7 @@ fn file_row(file: &ChangedFile, theme: &Theme, handlers: &Handlers) -> impl Into
                     .rounded_full()
                     .flex()
                     .items_center()
-                    .typography(Type::Small)
+                    .typography(Type::Meta)
                     .text_color(theme.accent_text)
                     .cursor_pointer()
                     .hover(|btn| btn.bg(theme.accent_wash))
@@ -600,7 +600,7 @@ fn file_row(file: &ChangedFile, theme: &Theme, handlers: &Handlers) -> impl Into
             );
 
         let content = if file.lines.is_empty() {
-            div().px(px(14.)).py(px(10.)).typography(Type::Small).text_color(theme.text_faint).child("Empty file.").into_any_element()
+            div().px(px(14.)).py(px(10.)).typography(Type::Meta).text_color(theme.text_faint).child("Empty file.").into_any_element()
         } else {
             div()
                 .id(ElementId::Name(format!("{}-diff", file.key).into()))

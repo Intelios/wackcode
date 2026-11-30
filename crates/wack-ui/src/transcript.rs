@@ -493,7 +493,7 @@ fn command_bubble(bubble: gpui::Div, command: &CommandShown, theme: &Theme, hand
         div()
             .id(ElementId::Name(format!("{}-name", command.key).into()))
             .flex_none()
-            .typography(Type::Body)
+            .typography(Type::Prompt)
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(theme.accent_text)
             .hover(|name| name.underline())
@@ -531,7 +531,7 @@ fn prompt_text(text: &SharedString, theme: &Theme) -> AnyElement {
         }
         runs.push(TextRun {
             len: shown.len() - start,
-            font: font(if segment.mention { MONO_FONT } else { UI_FONT }),
+            font: font(if segment.mention { MONO_FONT } else { Type::Prompt.style().family }),
             color: if segment.mention { theme.accent_text } else { theme.text },
             background_color: None,
             underline: None,
@@ -540,7 +540,7 @@ fn prompt_text(text: &SharedString, theme: &Theme) -> AnyElement {
     }
     let styled = StyledText::new(shown).with_runs(runs);
     let layout = styled.layout().clone();
-    crate::grounds::grounded(styled, layout, grounds, Type::Body.style().size)
+    crate::grounds::grounded(styled, layout, grounds, Type::Prompt.style().size)
 }
 
 /// An `@` mention's ground: the accent, faint, edged a little stronger. Shared with the composer.
@@ -574,7 +574,7 @@ fn sent_prompt(key: &SharedString, text: &SharedString, theme: &Theme) -> impl I
                 .id(ElementId::Name(format!("{key}-text").into()))
                 .max_h(px(SENT_PROMPT_MAX))
                 .overflow_y_scroll()
-                .typography(Type::Mono)
+                .typography(Type::StepMono)
                 .text_color(theme.text_soft)
                 .child(text.clone()),
         )
@@ -639,7 +639,7 @@ pub fn item(item: &Item, previous: Option<&Item>, theme: &Theme, handlers: &Hand
                 .bg(theme.hover)
                 .border_1()
                 .border_color(theme.border)
-                .typography(Type::Body)
+                .typography(Type::Prompt)
                 .text_color(theme.text);
             let bubble = match (editing, command) {
                 (Some(field), _) => crate::rewind::editor(field, BUBBLE_SHARE, theme),
@@ -660,7 +660,7 @@ pub fn item(item: &Item, previous: Option<&Item>, theme: &Theme, handlers: &Hand
                     })
                 })
                 .when(*steered, |prompt| {
-                    prompt.child(div().pr(px(6.)).typography(Type::Small).text_color(theme.text_faint).child("Sent while working"))
+                    prompt.child(div().pr(px(6.)).typography(Type::Meta).text_color(theme.text_faint).child("Sent while working"))
                 })
                 .when(!pictures.is_empty(), |prompt| {
                     prompt.child(crate::pictures::Strip { pictures: pictures.clone(), key: format!("prompt-{}", pictures[0].key).into(), align_end: true })
@@ -684,7 +684,7 @@ pub fn item(item: &Item, previous: Option<&Item>, theme: &Theme, handlers: &Hand
                             .flex()
                             .items_center()
                             .gap(px(5.))
-                            .typography(Type::Small)
+                            .typography(Type::Meta)
                             .text_color(theme.text_dim)
                             .child(Icon::Bulb.view(px(11.), theme.accent_text))
                             .child(caption.clone()),
@@ -722,9 +722,9 @@ pub fn item(item: &Item, previous: Option<&Item>, theme: &Theme, handlers: &Hand
         Item::Changes(card) => crate::changes_card::view(card, theme, handlers).into_any_element(),
         Item::Suggestions(tray) => crate::suggestion::tray(tray, theme, handlers).into_any_element(),
         Item::Canvas(card) => crate::canvas_card::view(card, theme).into_any_element(),
-        Item::Footer(text) => div().typography(Type::Small).text_color(theme.text_faint).child(text.clone()).into_any_element(),
+        Item::Footer(text) => div().typography(Type::Meta).text_color(theme.text_faint).child(text.clone()).into_any_element(),
         Item::Notice { text, failed } => div()
-            .typography(Type::Ui)
+            .typography(Type::Step)
             .text_color(if *failed { theme.danger } else { theme.text_dim })
             .child(text.clone())
             .into_any_element(),
@@ -949,7 +949,7 @@ fn fold_line_with(
                 .gap(px(5.))
                 .rounded(px(7.))
                 .cursor_pointer()
-                .typography(Type::Ui)
+                .typography(Type::Step)
                 .text_color(theme.text_dim)
                 .hover(move |line| line.bg(hover).text_color(bright))
                 .on_click(move |_, window, cx| toggle(key.clone(), window, cx))
@@ -990,7 +990,7 @@ fn live_line(work: &Work, theme: &Theme, handlers: &Handlers) -> AnyElement {
                 .hover(move |line| line.bg(hover).text_color(bright))
                 .on_click(move |_, window, cx| toggle(shut.clone(), window, cx))
                 .child(live_dot(&work.key, theme, handlers))
-                .child(div().typography(Type::Ui).child(crate::motion::shining_text(id, words, theme.text_dim, theme.accent_text, handlers.still)))
+                .child(div().typography(Type::Step).child(crate::motion::shining_text(id, words, theme.text_dim, theme.accent_text, handlers.still)))
                 .child(div().ml(px(-3.)).child(chevron(&work.key, work.open, theme.text_faint, handlers)))
                 .tag("work-line"),
         )
@@ -1011,7 +1011,7 @@ fn starting(work: &Work, theme: &Theme, handlers: &Handlers) -> AnyElement {
         .items_center()
         .gap(px(7.))
         .child(crate::motion::paddling(div().flex_none().child(Icon::Duck.view(px(13.), theme.text_soft))))
-        .child(div().typography(Type::Ui).child(crate::motion::shining_text(id, "Working".into(), theme.text_dim, theme.accent_text, handlers.still)))
+        .child(div().typography(Type::Step).child(crate::motion::shining_text(id, "Working".into(), theme.text_dim, theme.accent_text, handlers.still)))
         .into_any_element()
 }
 
@@ -1029,7 +1029,7 @@ fn earlier_steps(work: &Work, theme: &Theme, handlers: &Handlers) -> impl IntoEl
             .items_center()
             .gap(px(5.))
             .cursor_pointer()
-            .typography(Type::Small)
+            .typography(Type::Meta)
             .text_color(theme.text_faint)
             .hover(move |line| line.text_color(hover))
             .on_click(move |_, window, cx| toggle(key.clone(), window, cx))
@@ -1080,8 +1080,8 @@ fn path_words(path: &SharedString, theme: &Theme) -> AnyElement {
         .items_center()
         .gap(px(6.))
         .overflow_hidden()
-        .child(div().flex_none().typography(Type::UiStrong).text_color(theme.text_soft).child(name))
-        .children(folder.map(|folder| div().min_w_0().truncate().typography(Type::Ui).text_color(theme.text_faint).child(folder)))
+        .child(div().flex_none().typography(Type::StepStrong).text_color(theme.text_soft).child(name))
+        .children(folder.map(|folder| div().min_w_0().truncate().typography(Type::Step).text_color(theme.text_faint).child(folder)))
         .into_any_element()
 }
 
@@ -1109,14 +1109,14 @@ fn log_row(row: &WorkRow, live: bool, theme: &Theme, handlers: &Handlers) -> Any
     let target = match &row.target {
         Target::Words(text) if described && running => {
             let id = SharedString::from(format!("{}-doing", row.key));
-            div().min_w_0().truncate().typography(Type::Ui).child(crate::motion::shining_text(id, text.clone(), theme.text_soft, theme.accent_text, handlers.still)).into_any_element()
+            div().min_w_0().truncate().typography(Type::Step).child(crate::motion::shining_text(id, text.clone(), theme.text_soft, theme.accent_text, handlers.still)).into_any_element()
         }
         Target::Code(text) if names_a_path(&row.verb) => path_words(text, theme),
-        Target::Code(text) => div().min_w_0().truncate().typography(Type::Mono).text_color(theme.text_soft).child(text.clone()).into_any_element(),
-        Target::Words(text) => div().min_w_0().truncate().typography(Type::Ui).text_color(theme.text_soft).child(text.clone()).into_any_element(),
+        Target::Code(text) => div().min_w_0().truncate().typography(Type::StepMono).text_color(theme.text_soft).child(text.clone()).into_any_element(),
+        Target::Words(text) => div().min_w_0().truncate().typography(Type::Step).text_color(theme.text_soft).child(text.clone()).into_any_element(),
         Target::Note(..) | Target::Thought(_) | Target::Stream(_) => div().into_any_element(),
     };
-    let small = |text: SharedString, colour: Hsla| div().flex_none().typography(Type::Small).text_color(colour).child(text);
+    let small = |text: SharedString, colour: Hsla| div().flex_none().typography(Type::Meta).text_color(colour).child(text);
     let marked = |icon: Icon, text: SharedString, colour: Hsla| {
         div().flex_none().flex().items_center().gap(px(4.)).child(icon.view(px(11.), colour)).child(small(text, colour))
     };
@@ -1134,7 +1134,7 @@ fn log_row(row: &WorkRow, live: bool, theme: &Theme, handlers: &Handlers) -> Any
                 .flex_none()
                 .flex()
                 .gap(px(5.))
-                .typography(Type::Small)
+                .typography(Type::Meta)
                 .when(*added > 0, |lines| lines.child(div().text_color(theme.diff_added).child(format!("+{added}"))))
                 .when(*removed > 0, |lines| lines.child(div().text_color(theme.diff_removed).child(format!("−{removed}"))))
                 .into_any_element(),
@@ -1174,7 +1174,7 @@ fn log_row(row: &WorkRow, live: bool, theme: &Theme, handlers: &Handlers) -> Any
                 .flex()
                 .items_center()
                 .gap(px(if matches!(row.target, Target::Words(_)) { WORD_SPACE } else { GLYPH_GAP }))
-                .when(!row.verb.is_empty() && !described, |phrase| phrase.child(div().flex_none().typography(Type::Ui).text_color(theme.text_dim).child(verb)))
+                .when(!row.verb.is_empty() && !described, |phrase| phrase.child(div().flex_none().typography(Type::Step).text_color(theme.text_dim).child(verb)))
                 .child(target),
         )
         .children(meta)
@@ -1236,7 +1236,7 @@ fn thought_line(row: &WorkRow, live: bool, theme: &Theme, handlers: &Handlers) -
         .items_center()
         .gap(px(6.))
         .rounded(px(7.))
-        .typography(Type::Ui)
+        .typography(Type::Step)
         .text_color(theme.text_dim)
         .when(openable, |line| {
             line.cursor_pointer().on_click(move |_, window, cx| toggle(key.clone(), window, cx))
@@ -1248,7 +1248,7 @@ fn thought_line(row: &WorkRow, live: bool, theme: &Theme, handlers: &Handlers) -
         .child(div().flex_none().child(label))
         .when_some(clock, |line, time| {
             // Wide enough for "88.8s", so what follows holds still as it counts.
-            line.child(div().flex_none().min_w(px(CLOCK_WIDTH)).typography(Type::Small).text_color(theme.text_faint).child(time))
+            line.child(div().flex_none().min_w(px(CLOCK_WIDTH)).typography(Type::Meta).text_color(theme.text_faint).child(time))
         })
         .when_some(words, |line, words| line.child(thought_stream(&row.key, words, theme, handlers.still)))
         .when(openable, |line| line.child(chevron(&row.key, row.open, theme.text_faint, handlers)))
@@ -1275,7 +1275,7 @@ const STREAM_SOFT: f32 = 0.7;
 fn thought_stream(key: &SharedString, text: SharedString, theme: &Theme, still: bool) -> AnyElement {
     let (dim, soft) = (theme.text_dim, theme.text_soft);
     let head = theme.text.blend(Hsla { a: 0.6, ..theme.accent_text });
-    let style = Type::Ui.style();
+    let style = Type::Step.style();
     let stream = gpui::canvas(
         |_, _, _| (),
         move |bounds, (), window, cx| {
@@ -1368,17 +1368,17 @@ pub fn agent_row(key: &SharedString, agent: &AgentLine, theme: &Theme) -> AnyEle
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .child(div().flex_none().typography(Type::UiStrong).text_color(theme.text_soft).child(agent.role.clone()))
+                        .child(div().flex_none().typography(Type::StepStrong).text_color(theme.text_soft).child(agent.role.clone()))
                         .children(agent.tier.map(|tier| tier_chip(tier, theme)))
-                        .child(div().flex_1().min_w_0().truncate().typography(Type::Ui).text_color(theme.text_dim).child(agent.task.clone()))
+                        .child(div().flex_1().min_w_0().truncate().typography(Type::Step).text_color(theme.text_dim).child(agent.task.clone()))
                         .when(!agent.id.is_empty(), |line| {
-                            line.child(div().flex_none().typography(Type::Small).font_family(MONO_FONT).text_color(theme.text_faint).child(agent.id.clone()))
+                            line.child(div().flex_none().typography(Type::Meta).font_family(MONO_FONT).text_color(theme.text_faint).child(agent.id.clone()))
                         })
-                        .child(div().flex_none().typography(Type::Small).text_color(colour).child(word))
+                        .child(div().flex_none().typography(Type::Meta).text_color(colour).child(word))
                         .when(!agent.id.is_empty(), |line| line.child(Icon::ChevronRight.view(px(11.), theme.text_faint))),
                 )
                 .when(!agent.words.is_empty(), |text| {
-                    text.child(div().truncate().typography(Type::Small).text_color(theme.text_faint).child(agent.words.clone()))
+                    text.child(div().truncate().typography(Type::Meta).text_color(theme.text_faint).child(agent.words.clone()))
                 })
                 .when(!agent.files.is_empty(), |text| {
                     text.child(
@@ -1387,7 +1387,7 @@ pub fn agent_row(key: &SharedString, agent: &AgentLine, theme: &Theme) -> AnyEle
                             .items_center()
                             .gap(px(5.))
                             .child(Icon::File.view(px(10.), theme.text_faint))
-                            .child(div().flex_1().min_w_0().truncate().typography(Type::Small).font_family(MONO_FONT).text_color(theme.text_dim).child(agent.files.clone()))
+                            .child(div().flex_1().min_w_0().truncate().typography(Type::Meta).font_family(MONO_FONT).text_color(theme.text_dim).child(agent.files.clone()))
                             .tag("agent-files"),
                     )
                 }),
@@ -1413,7 +1413,7 @@ pub fn tier_chip(tier: wack_core::agents::Tier, theme: &Theme) -> impl IntoEleme
         .border_color(edge)
         .flex()
         .items_center()
-        .typography(Type::Small)
+        .typography(Type::Meta)
         .text_color(text)
         .child(word)
         .tag(match tier {
@@ -1484,7 +1484,7 @@ fn detail_view(detail: &Detail, key: &SharedString, theme: &Theme, handlers: &Ha
             .into_any_element(),
         Detail::Text(text) => div()
             .pl(px(GLYPH + GLYPH_GAP))
-            .typography(Type::Ui)
+            .typography(Type::Step)
             .text_color(theme.text_dim)
             .child(text.clone())
             .into_any_element(),
@@ -1574,7 +1574,7 @@ pub fn diff_line(line: &DiffLine, theme: &Theme) -> AnyElement {
             .pl(px(54.))
             .flex()
             .items_center()
-            .typography(Type::Small)
+            .typography(Type::Meta)
             .text_color(theme.text_faint)
             .child(if line.text.is_empty() { SharedString::from("⋯") } else { line.text.clone() })
             .into_any_element();
@@ -1672,12 +1672,12 @@ pub(crate) struct Prose {
 
 impl Prose {
     pub fn reply(theme: &Theme) -> Self {
-        Prose { kind: Type::Body, ink: theme.text_body, strong: theme.text, gap: 12., depth: 0 }
+        Prose { kind: Type::Reply, ink: theme.text_body, strong: theme.text, gap: 12., depth: 0 }
     }
 
     /// The work log's words, in the UI face: `ink` for the text, `strong` for what stands out.
     pub fn quiet(ink: Hsla, strong: Hsla) -> Self {
-        Prose { kind: Type::Ui, ink, strong, gap: 8., depth: 0 }
+        Prose { kind: Type::Step, ink, strong, gap: 8., depth: 0 }
     }
 
     fn nested(self) -> Self {
@@ -1787,13 +1787,11 @@ fn block_view(
                 row.into_any_element()
             }
         }
-        Block::Heading(level, spans) => {
-            let kind = match (prose.kind, *level) {
-                (Type::Body, 1 | 2) => Type::Heading,
-                _ => Type::UiStrong,
-            };
+        Block::Heading(_, spans) => {
+            // Every level of a reply's heading stands above its words; the work log's stay quiet.
+            let kind = if prose.kind == Type::Reply { Type::ReplyHeading } else { Type::StepStrong };
             div()
-                .pt(px(if prose.kind == Type::Body { 6. } else { 2. }))
+                .pt(px(if prose.kind == Type::Reply { 6. } else { 2. }))
                 .typography(kind)
                 .text_color(prose.strong)
                 .child(rich(spans, key, fresh, kind, prose, theme, handlers))
@@ -1801,13 +1799,13 @@ fn block_view(
         }
         Block::List { start, items } => {
             let inner = prose.nested();
-            let item_gap = if prose.kind == Type::Body { 6. } else { 3. };
+            let item_gap = if prose.kind == Type::Reply { 6. } else { 3. };
             let mut list = div().flex().flex_col().gap(px(item_gap));
             // Numbers line up on their dot whatever their width, never wrapping off it (a wide
             // digit and its dot outgrow a tight column); bullets sit a little in.
             let marker_width = match start {
                 Some(first) => 14. + 10. * (first + items.len() as u64).to_string().len() as f32,
-                None => if prose.kind == Type::Body { 22. } else { 18. },
+                None => if prose.kind == Type::Reply { 22. } else { 18. },
             };
             for (index, item) in items.iter().enumerate() {
                 let marker: AnyElement = match (item.task, start) {
@@ -1850,9 +1848,9 @@ fn block_view(
                             .min_w_0()
                             .px(px(8.))
                             .py(px(5.))
-                            .typography(if strong { Type::UiStrong } else { Type::Ui })
+                            .typography(if strong { Type::StepStrong } else { Type::Step })
                             .text_color(if strong { theme.text } else { theme.text_body })
-                            .child(rich(cell, &format!("{row_key}-{index}"), 0., if strong { Type::UiStrong } else { Type::Ui }, Prose::reply(theme), theme, handlers)),
+                            .child(rich(cell, &format!("{row_key}-{index}"), 0., if strong { Type::StepStrong } else { Type::Step }, Prose::reply(theme), theme, handlers)),
                     );
                 }
                 line
@@ -1887,7 +1885,7 @@ fn rich(spans: &[Span], key: &str, fresh: f32, kind: Type, prose: Prose, theme: 
         } else {
             text.push_str(&span.text);
         }
-        let mut face = font(if span.code { MONO_FONT } else { UI_FONT });
+        let mut face = font(if span.code { MONO_FONT } else { kind.style().family });
         face.weight = if span.bold { FontWeight(FontWeight::SEMIBOLD.0.max(base.0)) } else { base };
         if span.italic {
             face.style = FontStyle::Italic;
@@ -1960,7 +1958,7 @@ fn code_block(language: &str, text: &str, key: &str, theme: &Theme) -> impl Into
                 .child(
                     div()
                         .flex_1()
-                        .typography(Type::Small)
+                        .typography(Type::Meta)
                         .font_family(crate::typography::MONO_FONT)
                         .text_color(theme.text_faint)
                         .child(if language.is_empty() { "code".to_string() } else { language.to_string() }),
@@ -2035,8 +2033,8 @@ fn file_chip(file: &AttachedFileShown, theme: &Theme, handlers: &Handlers) -> im
         .hover(|head| head.bg(theme.hover))
         .on_click(move |_, window, cx| toggle(key.clone(), window, cx))
         .child(Icon::File.view(px(13.), theme.text_dim))
-        .child(div().min_w_0().truncate().typography(Type::Mono).text_color(theme.text_soft).child(file.name.clone()))
-        .child(div().flex_none().typography(Type::Small).text_color(theme.text_faint).child(line_words))
+        .child(div().min_w_0().truncate().typography(Type::StepMono).text_color(theme.text_soft).child(file.name.clone()))
+        .child(div().flex_none().typography(Type::Meta).text_color(theme.text_faint).child(line_words))
         .child(if file.open { Icon::ChevronDown } else { Icon::ChevronRight }.view(px(10.), theme.text_faint))
         .tag("attached-file-chip");
     let header = div()
@@ -2069,7 +2067,7 @@ fn file_chip(file: &AttachedFileShown, theme: &Theme, handlers: &Handlers) -> im
                     .bg(theme.surface)
                     .px(px(12.))
                     .py(px(10.))
-                    .typography(Type::Mono)
+                    .typography(Type::StepMono)
                     .text_color(theme.text_soft)
                     .child(file.text.clone())
                     .tag("attached-file-content"),

@@ -556,7 +556,7 @@ impl RenderOnce for Composer {
         let room = Some(*card_width.read(cx) - 2. * TAB_INSET).filter(|room| *room > 0.);
         let measure = {
             let text_system = window.text_system().clone();
-            let style = Type::Small.style();
+            let style = Type::Meta.style();
             move |text: &str| {
                 let run = gpui::TextRun { len: text.len(), font: gpui::font(style.family), color: theme.text, background_color: None, underline: None, strikethrough: None };
                 f32::from(text_system.shape_line(SharedString::from(text.to_string()), px(style.size), &[run], None).width())
@@ -756,7 +756,7 @@ fn tab(data: &ComposerData, running: usize, asking: bool, viewport: gpui::Size<P
     };
     let fit = Fit::fitting(room, width);
     let segment = |id: &'static str| div().id(id).flex_none().h_full().px(px(8.)).rounded(px(8.)).flex().items_center().gap(px(TAB_GAP));
-    let words = |text: SharedString, colour: Hsla| div().flex_none().typography(Type::Small).text_color(colour).child(text);
+    let words = |text: SharedString, colour: Hsla| div().flex_none().typography(Type::Meta).text_color(colour).child(text);
     // Closed it points up, where the list rises; open, down, where it goes back.
     let chevron = |open: bool| {
         let down = Icon::ChevronDown.view(px(10.), theme.text_faint);
@@ -813,7 +813,7 @@ fn tab(data: &ComposerData, running: usize, asking: bool, viewport: gpui::Size<P
             .child(mark)
             .child(words(format!("{}/{}", view.done, view.total).into(), theme.text_soft))
             .when(fit.todo_words > 0., |segment| {
-                segment.children(todo_task.clone().map(|task| div().flex_none().max_w(px(fit.todo_words)).truncate().typography(Type::Small).text_color(theme.text_dim).child(task)))
+                segment.children(todo_task.clone().map(|task| div().flex_none().max_w(px(fit.todo_words)).truncate().typography(Type::Meta).text_color(theme.text_dim).child(task)))
             })
             .when(opens, |segment| segment.child(chevron(open)))
             .tag("todos-pill");
@@ -1533,7 +1533,7 @@ fn waiting_bubble(index: usize, queued: Option<usize>, waiting: Waiting, working
         div()
             .id((id, index))
             .flex_none()
-            .typography(Type::Small)
+            .typography(Type::Meta)
             .text_color(theme.text_dim)
             .cursor_pointer()
             .hover(|button| button.text_color(theme.text))
@@ -1575,7 +1575,7 @@ fn waiting_bubble(index: usize, queued: Option<usize>, waiting: Waiting, working
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .typography(Type::Small)
+                            .typography(Type::Meta)
                             .text_color(if waiting.steering { theme.accent_text } else { theme.text_faint })
                             .child(words),
                     )
@@ -1594,11 +1594,11 @@ fn waiting_bubble(index: usize, queued: Option<usize>, waiting: Waiting, working
                         .items_center()
                         .gap(px(5.))
                         .child(Icon::File.view(px(11.), theme.text_dim))
-                        .child(div().max_w(px(180.)).truncate().typography(Type::Small).text_color(theme.text_soft).child(name))
+                        .child(div().max_w(px(180.)).truncate().typography(Type::Meta).text_color(theme.text_soft).child(name))
                 })))
             })
             .when(!waiting.text.is_empty(), |bubble| {
-                bubble.child(div().typography(Type::Ui).text_color(theme.text_dim).line_clamp(3).child(waiting.text))
+                bubble.child(div().typography(Type::Step).text_color(theme.text_dim).line_clamp(3).child(waiting.text))
             })
             .tag("waiting-bubble"),
     )

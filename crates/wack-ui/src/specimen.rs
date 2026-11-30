@@ -56,25 +56,33 @@ fn type_column(theme: &Theme) -> impl IntoElement {
         )
         .child(sample(Type::Display, "Display · New York 44 medium", "wackcode", theme.text))
         .child(sample(Type::Title, "Title · New York 24 medium", "Settings › Providers", theme.text))
+        .child(sample(Type::Label, "Label · New York 13.5 italic", "Pinned", theme.text_dim))
+        .child(sample(Type::Heading, "Heading · SF Pro 17 semibold", "Proposed plan", theme.text))
+        .child(sample(Type::ChatTitle, "ChatTitle · SF Pro 15 semibold", "Honour Retry-After", theme.text))
+        .child(sample(Type::Body, "Body · SF Pro 15 / 24", "Show the step summaries a small model writes instead of the app's own.", theme.text_body))
+        .child(sample(Type::Ui, "Ui · SF Pro 13", "Port the theme derivation", theme.text_soft))
+        .child(sample(Type::Small, "Small · SF Pro 11.5", "19s · GLM-5.3 Flash · 12.4k tokens", theme.text_dim))
+        .child(sample(Type::Mono, "Mono · SF Mono 12", "cargo test -p wack-llm sse", theme.text_soft))
+        .child(div().pt(px(12.)).typography(Type::Label).text_color(theme.text_dim).child("In the transcript"))
         .child(sample(
             Type::Prompt,
-            "Prompt · SF Pro 16 medium",
+            "Prompt · SF Pro 16 / 26",
             "The SSE decoder drops the last event when a stream ends without a blank line.",
             theme.text,
         ))
-        .child(sample(Type::Label, "Label · New York 13.5 italic", "Pinned", theme.text_dim))
-        .child(sample(Type::Heading, "Heading · SF Pro 17 semibold", "What changed", theme.text))
-        .child(sample(Type::ChatTitle, "ChatTitle · SF Pro 15 semibold", "Honour Retry-After", theme.text))
+        .child(sample(Type::ReplyHeading, "ReplyHeading · SF Pro Rounded 18 semibold", "What changed", theme.text))
         .child(sample(
-            Type::Body,
-            "Body · SF Pro 14 / 22",
+            Type::Reply,
+            "Reply · SF Pro Rounded 16 / 26",
             "Fixed. The decoder now flushes what it has buffered when the stream ends, so a final \
              event without its blank line is delivered instead of dropped.",
             theme.text_body,
         ))
-        .child(sample(Type::Ui, "Ui · SF Pro 13", "Port the theme derivation", theme.text_soft))
-        .child(sample(Type::Small, "Small · SF Pro 11.5", "19s · GLM-5.3 Flash · 12.4k tokens", theme.text_dim))
-        .child(sample(Type::Mono, "Mono · SF Mono 12", "cargo test -p wack-llm sse", theme.text_soft))
+        .child(sample(Type::Step, "Step · SF Pro 14", "Read sse.rs crates/wack-llm/src 142 lines", theme.text_soft))
+        .child(sample(Type::StepStrong, "StepStrong · SF Pro 14 medium", "Edited 1 file", theme.text))
+        .child(sample(Type::StepMono, "StepMono · SF Mono 13", "cargo test -p wack-llm sse", theme.text_soft))
+        .child(sample(Type::Meta, "Meta · SF Pro 12.5", "Thinking 34.0s · Working for 8s", theme.text_dim))
+        .child(sample(Type::Code, "Code · SF Mono 13.5 / 21", "if buffer.is_empty() { return None; }", theme.text_soft))
 }
 
 fn colour_column(theme: &Theme, _cx: &App) -> impl IntoElement {

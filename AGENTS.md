@@ -1,82 +1,63 @@
 # AGENTS.md
 
-WackCode is a native macOS coding agent: a Rust app drawn with GPUI, with its own agent core. Version 2 (Tauri, React and the Pi coding agent) lives on `2.5-Legacy` and is reference material only.
+WackCode is a native macOS coding agent built in Rust and drawn with GPUI, with its own agent core.
 
-**Keep this file short:** it is sent with every agent request. It holds only rules that any change could break, plus the design direction. Area detail goes in `docs/`, and a feature's invariants go in comments next to its code, so read a file's header comment before changing it.
+**Keep this file short:** it is sent with every agent request. Area detail lives in `docs/`, and file-level invariants live in module header comments: read a file's header comment before changing it.
 
-## Roles
-- The Agent working in this repo is allowed to commit freely, if you finish your work and it indeed works correctly then you may commit without asking the user for permission. A title and description of your changes inside the commit is encouraged.
+## Role
 
-## Ground rules
-
-- macOS 26+ on Apple Silicon only. Unix-only APIs are deliberate; don't "fix" them for other platforms.
-- Cargo only. No Node, no pnpm, no web UI.
-- No data compatibility with version 2: never read or write its files. The one shared contract is the usage ledger ([docs/wackcode-usage-v1.md](docs/wackcode-usage-v1.md)).
-- Out of scope; don't propose these as fixes: embedded editors, permission prompts (tool-call approval gates), automatic merging, notarization, auto-updates. Computer use's per-app access card is not one: it grants an app once per chat, never per action.
-- Cut on purpose; don't bring these back: arcade games, forking chats, per-chat worktrees, the menu bar duck, the goal loop, Pi packages, subscription sign-ins, composer styles, dynamic backdrops, renaming the agent. Rewinding (with checkpoints), editing and retrying a message are back.
-- To port something from version 2, read it from the legacy checkout (`../wackcode-legacy`, or `git show 2.5-Legacy:<path>`). Port the idea and the tested logic; don't port Tauri, Pi or web-view workarounds.
+- You may commit freely once your work is verified and working, without asking permission first. Include a clear title and description of your changes in the commit message; never push unless asked.
 - `todo.md` (gitignored) is the owner's idea list: ask before starting anything from it.
 
 ## Map
 
-- **`apps/wackcode/`**: the app binary. Opens the window and hands it to `wack-ui`.
-- **`apps/gallery/`**: renders UI scenes to PNG files (`cargo snap`).
-- **`apps/xtask/`**, **`apps/wackcode-helper/`**: assemble the `.app` bundles the browser engine (CEF) needs, and its helper processes.
-- **`crates/wack-ui/`**: every view, the pane tree and layout solver, the theme. The only crate that may use GPUI.
-- **`crates/wack-core/`**: the engine: projects, chats, settings, secrets, Git, PTYs, events.
-- **`crates/wack-agent/`**: the turn loop, features (plan, questions, todos, sub-agents, team, suggestions, memory, skills), sessions and compaction.
-- **`crates/wack-llm/`**: the provider wire formats, streaming events, usage, retries.
-- **`crates/wack-tools/`**: the core file and shell tools.
-- **`crates/wack-web/`**, **`wack-browser/`**, **`wack-canvas/`**, **`wack-computer/`**, **`wack-mcp/`**: the web tools and their public-internet guard; the browser engine and the agent's browser tools; canvases; computer use; the MCP client.
-- **`crates/wack-catalog/`**: the model catalogue from models.dev, bundled and refreshable.
-- **`crates/wack-cli/`**: `wack`, the agent without the app.
+- **`apps/wackcode/`**: the app binary; opens the window and hands it to `wack-ui`.
+- **`apps/gallery/`**: renders headless UI scenes to PNGs (`cargo snap`).
+- **`apps/xtask/`**, **`apps/wackcode-helper/`**: assemble the `.app` bundles CEF requires (`cargo dev`, `cargo xtask bundle`) and its helper processes.
+- **`crates/wack-ui/`**: views, pane tree and layout solver, theme, typography. The only crate below `apps/` that may depend on GPUI.
+- **`crates/wack-core/`**: engine: projects, chats, settings, secrets, checkpoints, Git, PTYs, events.
+- **`crates/wack-agent/`**: turn loop, features (plan, questions, todos, sub-agents, team, suggestions, memory, skills), sessions, compaction.
+- **`crates/wack-llm/`**: provider wire formats, streaming events, usage, retries.
+- **`crates/wack-tools/`**: core file and shell tools.
+- **`crates/wack-web/`**, **`wack-browser/`**, **`wack-canvas/`**, **`wack-computer/`**, **`wack-mcp/`**: web fetch/search and public-address guard; CEF browser and browser tools; offline HTML canvases; macOS Accessibility computer use; MCP client.
+- **`crates/wack-catalog/`**: bundled and refreshable model metadata from models.dev (`cargo catalog`).
+- **`crates/wack-cli/`**: `wack`, the headless CLI (`cargo wack`).
 
-## Read before changing
-
-| If you touch… | Read |
+| Touching… | Read first |
 |---|---|
-| Crate boundaries, the engine/UI split, where data lives | [docs/architecture.md](docs/architecture.md) |
-| The GPUI version, its patches, bumping it | [docs/gpui.md](docs/gpui.md) |
-| Network, credentials, the automation socket | [docs/security.md](docs/security.md) |
-| Checking your work: tests, the gallery, the dev app, real LLMs | [docs/testing.md](docs/testing.md) |
-| The usage ledger TokenTrail reads (a published contract) | [docs/wackcode-usage-v1.md](docs/wackcode-usage-v1.md) |
+| Crate boundaries, engine/UI split, `v3/` data layout | [docs/architecture.md](docs/architecture.md) |
+| GPUI pin, GPU costs, bumping | [docs/gpui.md](docs/gpui.md) |
+| Network origins, credentials, isolation, automation socket | [docs/security.md](docs/security.md) |
+| Gallery scenes, dev app automation, `cargo wack`, real LLMs | [docs/testing.md](docs/testing.md) |
+| Usage ledger contract read by TokenTrail | [docs/wackcode-usage-v1.md](docs/wackcode-usage-v1.md) |
 
-## Rules that break things silently
+## Hard boundaries
 
-- **Security is not a trade-off.** Never add a network origin, let a credential travel anywhere but `secrets.json` and the request that needs it, or let the automation socket into a release build. If a change seems to need one, stop and say so. Full list: [docs/security.md](docs/security.md).
-- **GPUI stays in `wack-ui` and `apps/`.** Nothing in `wack-core` or below may depend on it: the UI is a viewport onto the engine.
-- **One GPUI revision.** Every GPUI crate shares the rev pinned in the root `Cargo.toml`. Bumping it is its own task, never part of feature work ([docs/gpui.md](docs/gpui.md)).
-- **Theme tokens only.** Views read colours from `Theme` (`crates/wack-ui/src/theme.rs`) and never write a raw colour; a test there guards it. Text styles likewise come from `Type` (`typography.rs`), never a raw size.
+- **Platform & toolchain:** macOS 26+ on Apple Silicon, Cargo only (`rust-toolchain.toml` is pinned on purpose). Unix/macOS-only APIs are deliberate; don't "fix" them for other platforms.
+- **Security is not a trade-off:** never add a network origin, let a credential leave `secrets.json` except into the request that needs it, read or write the installed app's `~/Library/Application Support/com.wackcode.desktop/`, or ship the automation socket outside debug builds. Stop and say so if a change seems to need any of these ([docs/security.md](docs/security.md)).
+- **GPUI boundary & pin:** nothing in `wack-core` or below may depend on GPUI. All GPUI crates in `Cargo.toml` must share one `rev`; bumping GPUI or CEF is always its own task ([docs/gpui.md](docs/gpui.md)).
+- **Tokens only in UI:** read every colour from `Theme` (`crates/wack-ui/src/theme.rs`, enforced by test) and every text style from `Type` (`typography.rs`), never raw colours or font sizes.
+- **Data isolation:** app state lives under `v3/` in the data folder; never read or write legacy root files outside the shared usage ledger ([docs/wackcode-usage-v1.md](docs/wackcode-usage-v1.md)).
+- **Non-goals:** do not propose or add embedded code editors, per-action tool-call approval prompts (Computer use's once-per-chat app card is the sole access prompt), automatic branch merging, notarization, or auto-updates.
 
-## Design
+## Design & conventions
 
-WackCode should feel like a distinctive macOS app with its own character, never a generic web app or generic AI-generated design. Make deliberate choices in layout, typography, detail and interaction that reinforce that character.
-
-- **Focused, not configurable.** One layout and one look, chosen on purpose. The user personalises by choosing, never by making: a theme from a fixed set (WackCode 2's ten; never hand-picked colours), light or dark, an image backdrop. Never structure.
-- **A frame and a stage.** The window is a frame around glass panes (the sidebar, and the stage holding the screen); over an image backdrop the picture shows in the frame and through the glass.
-- **Typographic, with round controls.** Strong type hierarchy; controls are pills and circles. The serif is for the rare place it lifts the page (a screen's one display line), never every label. The chat column and the new-chat and welcome screens are centred, on the owner's call.
-- **Motion is identity.** Expressive, considered transitions make the app feel alive. Every animation respects the system's reduced-motion setting, with a still end state for anything that loops.
-- **Design for every theme.** Each view must look right in light and dark, with every theme, and over an image backdrop. The accent recolours interaction, never meaning: danger, warning, diff and success stay fixed.
-- **Native, not web.** Own title strip that drags the window, macOS key glyphs (⌘⇧⌥⌃), and settings named as `Settings › Section`.
-- **Panes are planned, not bolted on.** Each chat owns a pane tree beside its transcript; the transcript never drops below its minimum width. Anything new that needs screen space is a pane.
-- **The duck stays.**
-
-## Conventions
-
-- **Rust:** fallible functions return `Result<T, String>` whose error is a user-facing sentence; no `anyhow`/`thiserror` in our crates (convert GPUI's own results at the boundary). Git goes through the system `git` CLI (no `git2`).
-- **State:** lives in models, not views, so closing or switching a view never loses it.
-- **Tests:** pure logic in inline `#[cfg(test)]` modules, with `tempfile` for anything on disk. UI is checked with gallery scenes: add a scene for each component state worth looking at.
+- **Native macOS character:** window frame around frosted-glass sidebar and stage panes over optional image backdrops; pills and circles; serif (`Type::Display` / `Title`) reserved for display hierarchy; centred chat, new-chat, and welcome columns; custom draggable title strip, `⌘⇧⌥⌃` glyphs, and `Settings › Section` naming.
+- **Themes & motion:** ten fixed themes in light and dark (no custom colour pickers). Check UI changes across light, dark, vivid/sweeping themes, Mono, and a backdrop. Accent recolours interaction only; danger, warning, diff, success, and Ultra's prism stay fixed. Every animation must honour Reduce Motion with a still end state. Anything needing screen space beside the chat is a pane, keeping the transcript above its minimum width.
+- **Rust & state:** fallible functions return `Result<T, String>` with user-facing sentences; no `anyhow` or `thiserror` in workspace crates. Git runs via the `git` CLI (no `git2`). Keep state in models rather than views so closing or switching panes loses nothing.
+- **Tests:** unit tests live in inline `#[cfg(test)]` modules using `tempfile` for disk I/O. UI changes require adding or updating gallery scenes and inspecting the rendered PNGs.
 
 ## Commands
 
-| Command | When |
+| Command | Purpose |
 |---|---|
-| `cargo check --workspace` | Fast compile check. |
-| `cargo test --workspace` | All tests. |
-| `cargo clippy --workspace` | Lints. |
-| `cargo snap --list`, `cargo snap <scene> --theme dark` | Render a UI scene to a PNG and look at it. |
-| `cargo dev` | Run the dev app (from `target/debug/WackCode Dev.app`), with the automation socket compiled in. |
-| `cargo wack run "…"` | Run the agent without the app ([docs/testing.md](docs/testing.md)). |
-| `cargo deny check licenses` | After adding or bumping a dependency. |
+| `cargo check --workspace` | Fast compile check |
+| `cargo test --workspace` | Run workspace test suite |
+| `cargo clippy --workspace` | Lint workspace |
+| `cargo snap --list`, `cargo snap <scene> --theme dark` | Render headless UI scenes to PNG |
+| `cargo dev` (`--smooth` for 60/120 Hz) | Build and run `WackCode Dev.app` with `target/automation.sock` |
+| `cargo xtask bundle` | Build and ad-hoc sign `target/release/WackCode.app` |
+| `cargo wack run "…"` | Run the agent from the shell ([docs/testing.md](docs/testing.md)) |
+| `cargo deny check licenses` | Verify dependency licences after adding or bumping crates |
 
-**Real LLMs:** use only the connection named **Testing (AI Agents may use this too)**, through the app or `cargo wack`, and never read its key from `secrets.json`. Any other connection may cost the owner money. The dev app has its own data folder: the Testing connection must be added *inside the dev app*, never copied from another folder.
+**Real LLMs:** use only the connection named **Testing (AI Agents may use this too)** via the dev app or `cargo wack`. Never read keys from `secrets.json`, copy connections from the installed app's folder, or use another connection.

@@ -14,14 +14,50 @@ pub struct Edit;
 
 #[derive(Deserialize)]
 struct Input {
+    #[serde(alias = "file_path")]
     path: String,
     edits: Vec<Change>,
 }
 
 #[derive(Deserialize)]
 struct Change {
+    #[serde(alias = "oldText", alias = "old_string")]
     old_text: String,
+    #[serde(alias = "newText", alias = "new_string")]
     new_text: String,
+}
+
+/// The spellings of one replacement's fields that models send at the top level of the call.
+const OLD_TEXT: [&str; 3] = ["old_text", "oldText", "old_string"];
+const NEW_TEXT: [&str; 3] = ["new_text", "newText", "new_string"];
+
+/// Puts the shapes models send into the one `edit` takes: `edits` as a JSON string of the list
+/// or as one replacement rather than a list, and a single replacement's fields at the top level
+/// of the call (beside or instead of `edits`). Anything else is left for [`parse`] to refuse.
+fn prepare(mut input: Value) -> Value {
+    let Some(call) = input.as_object_mut() else {
+        return input;
+    };
+    if let Some(Value::String(text)) = call.get("edits")
+        && let Ok(parsed) = serde_json::from_str::<Value>(text)
+    {
+        call.insert("edits".into(), parsed);
+    }
+    if let Some(one @ Value::Object(_)) = call.get("edits") {
+        call.insert("edits".into(), Value::Array(vec![one.clone()]));
+    }
+    let old = OLD_TEXT.iter().find_map(|key| call.get(*key).filter(|value| value.is_string()).cloned());
+    let new = NEW_TEXT.iter().find_map(|key| call.get(*key).filter(|value| value.is_string()).cloned());
+    if let (Some(old), Some(new)) = (old, new) {
+        for key in OLD_TEXT.iter().chain(&NEW_TEXT) {
+            call.remove(*key);
+        }
+        let edits = call.entry("edits").or_insert_with(|| Value::Array(Vec::new()));
+        if let Value::Array(edits) = edits {
+            edits.push(json!({ "old_text": old, "new_text": new }));
+        }
+    }
+    input
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -73,22 +109,33 @@ impl Tool for Edit {
     }
 
     async fn run(&self, input: Value, context: &ToolContext<'_>) -> Result<ToolOutput, String> {
-        let input: Input = parse(input)?;
+        let input: Input = parse(prepare(input))?;
         let path = resolve(context, "edit", &input.path)?;
-        let bytes = tokio::fs::read(&path).await.map_err(|error| format!("Could not read {}: {error}.", input.path))?;
-        let original = String::from_utf8(bytes).map_err(|_| format!("{} is not a text file.", input.path))?;
-        let applied = apply(&original, &input.edits)?;
-        tokio::fs::write(&path, applied.content).await.map_err(|error| format!("Could not write {}: {error}.", input.path))?;
-        let noun = if input.edits.len() == 1 { "change" } else { "changes" };
+        // Read, changed and written under the file's lock (`lock.rs`), by the blocking task that
+        // holds it, so a sub-agent changing the same file can never write over this change.
+        let guard = crate::lock::hold(&path).await;
+        let shown = input.path.clone();
+        let edits = input.edits;
+        let count = edits.len();
+        let applied = tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let bytes = std::fs::read(&path).map_err(|error| format!("Could not read {shown}: {error}."))?;
+            let original = String::from_utf8(bytes).map_err(|_| format!("{shown} is not a text file."))?;
+            let applied = apply(&original, &edits)?;
+            std::fs::write(&path, &applied.content).map_err(|error| format!("Could not write {shown}: {error}."))?;
+            Ok::<_, String>(applied)
+        })
+        .await
+        .map_err(|error| format!("The edit failed: {error}."))??;
+        let noun = if count == 1 { "change" } else { "changes" };
         let matched = match applied.match_kind {
             MatchKind::Exact => "",
             MatchKind::TrailingWhitespace => "; matched with normalized whitespace",
             MatchKind::Fuzzy => "; matched with normalized whitespace/punctuation",
         };
         let header = format!(
-            "Edited {} ({} {noun}, +{} −{}{matched}).",
+            "Edited {} ({count} {noun}, +{} −{}{matched}).",
             input.path,
-            input.edits.len(),
             applied.diff.added,
             applied.diff.removed
         );
@@ -440,6 +487,49 @@ mod tests {
         assert!(err.contains("line numbers from read"), "{err}");
         let plain_err = apply(original, &[change("missing()", "other()")]).unwrap_err();
         assert!(!plain_err.contains("line numbers from read"), "{plain_err}");
+    }
+
+    #[tokio::test]
+    async fn takes_the_shapes_models_send() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("a.rs");
+        std::fs::write(&path, "one\ntwo\nthree\nfour\nfive\n").unwrap();
+        let context = ToolContext::detached(folder.path().to_path_buf());
+        let shapes = [
+            json!({ "path": "a.rs", "edits": "[{\"old_text\": \"one\", \"new_text\": \"1\"}]" }),
+            json!({ "file_path": "a.rs", "edits": { "oldText": "two", "newText": "2" } }),
+            json!({ "path": "a.rs", "old_string": "three", "new_string": "3" }),
+            json!({ "path": "a.rs", "edits": [{ "old_text": "four", "new_text": "4" }], "old_text": "five", "new_text": "5" }),
+        ];
+        for shape in shapes {
+            Edit.run(shape, &context).await.unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "1\n2\n3\n4\n5\n");
+        assert!(Edit.run(json!({ "path": "a.rs", "edits": "not json" }), &context).await.unwrap_err().contains("input is wrong"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn edits_to_one_file_from_many_agents_at_once_all_land() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("shared.rs");
+        let lines: String = (0..32).map(|line| format!("line {line};\n")).collect();
+        std::fs::write(&path, lines).unwrap();
+        let root = folder.path().to_path_buf();
+        let edits: Vec<_> = (0..32).map(|line| {
+            let root = root.clone();
+            tokio::spawn(async move {
+                let context = ToolContext::detached(root);
+                let input = json!({ "path": "shared.rs", "edits": [{ "old_text": format!("line {line};"), "new_text": format!("LINE {line};") }] });
+                Edit.run(input, &context).await.map(|_| ())
+            })
+        })
+        .collect();
+        // Spawned, they all run at once; awaiting them in turn only collects the results.
+        for edit in edits {
+            edit.await.unwrap().unwrap();
+        }
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(after.matches("LINE").count(), 32, "no edit was written over:\n{after}");
     }
 
     #[tokio::test]

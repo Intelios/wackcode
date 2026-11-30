@@ -11,6 +11,7 @@ mod diff;
 mod edit;
 mod find;
 mod grep;
+mod lock;
 mod ls;
 mod read;
 mod text;

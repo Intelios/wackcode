@@ -9,6 +9,7 @@ pub struct Write;
 
 #[derive(Deserialize)]
 struct Input {
+    #[serde(alias = "file_path")]
     path: String,
     content: String,
 }
@@ -39,14 +40,23 @@ impl Tool for Write {
     async fn run(&self, input: Value, context: &ToolContext<'_>) -> Result<ToolOutput, String> {
         let input: Input = parse(input)?;
         let path = resolve(context, "write", &input.path)?;
-        if let Some(folder) = path.parent() {
-            tokio::fs::create_dir_all(folder).await.map_err(|error| format!("Could not create the folder for {}: {error}.", input.path))?;
-        }
-        let existed = path.exists();
-        // What it replaces, so the result can say what changed: the transcript and the turn's
-        // Changes card read these counts, and a whole file counted as added disagreed with Git.
-        let old = if existed { tokio::fs::read_to_string(&path).await.ok() } else { None };
-        tokio::fs::write(&path, &input.content).await.map_err(|error| format!("Could not write {}: {error}.", input.path))?;
+        // Written under the file's lock (`lock.rs`), by the blocking task that holds it.
+        let guard = crate::lock::hold(&path).await;
+        let (shown, content) = (input.path.clone(), input.content.clone());
+        let (existed, old) = tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            if let Some(folder) = path.parent() {
+                std::fs::create_dir_all(folder).map_err(|error| format!("Could not create the folder for {shown}: {error}."))?;
+            }
+            let existed = path.exists();
+            // What it replaces, so the result can say what changed: the transcript and the turn's
+            // Changes card read these counts, and a whole file counted as added disagreed with Git.
+            let old = if existed { std::fs::read_to_string(&path).ok() } else { None };
+            std::fs::write(&path, &content).map_err(|error| format!("Could not write {shown}: {error}."))?;
+            Ok::<_, String>((existed, old))
+        })
+        .await
+        .map_err(|error| format!("The write failed: {error}."))??;
         let lines = input.content.lines().count();
         let noun = if lines == 1 { "line" } else { "lines" };
         Ok(match (existed, old) {

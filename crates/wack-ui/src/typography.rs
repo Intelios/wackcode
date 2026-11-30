@@ -31,6 +31,8 @@ pub enum Type {
     Label,
     /// Headings inside a reply.
     Heading,
+    /// A chat's title in its header: version 2's 15 points, so the header stays a slim bar.
+    ChatTitle,
     /// Running text in the transcript.
     Body,
     /// Rows, buttons, fields.
@@ -75,6 +77,7 @@ impl Type {
             // The transcript's running text: a size up from version 2's 14 points, which was Inter,
             // whose large x-height read bigger than SF Pro at the same size.
             Type::Heading => style(UI_FONT, 17., 24., FontWeight::SEMIBOLD),
+            Type::ChatTitle => style(UI_FONT, 15., 20., FontWeight::SEMIBOLD),
             Type::Body => style(UI_FONT, 15., 24., FontWeight::NORMAL),
             Type::Ui => style(UI_FONT, 13., 18., FontWeight::NORMAL),
             Type::UiStrong => style(UI_FONT, 13., 18., FontWeight::MEDIUM),

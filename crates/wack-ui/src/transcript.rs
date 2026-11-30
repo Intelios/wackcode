@@ -88,7 +88,9 @@ pub enum Item {
     /// are what the reply's pictures resolved to (`crate::pictures::ReplyImage`), which its
     /// `Pictures` blocks draw inline, where the model wrote them. `key` makes the figures' element
     /// ids the reply's own: block keys repeat from one reply to the next.
-    Reply { key: SharedString, blocks: Rc<Vec<markdown::Block>>, images: Vec<crate::pictures::ReplyImage>, live: bool },
+    /// `source` is the reply's text while it streams, which the transcript reveals a little at
+    /// a time ([`Reveals`]); `None` once settled.
+    Reply { key: SharedString, blocks: Rc<Vec<markdown::Block>>, images: Vec<crate::pictures::ReplyImage>, live: bool, source: Option<SharedString> },
     /// Facts about a finished turn: time, tokens.
     Footer(SharedString),
     Notice { text: SharedString, failed: bool },
@@ -348,6 +350,8 @@ pub struct Handlers {
     pub folds: Rc<HashMap<String, Fold>>,
     /// Where each opened thought is scrolled, and whether it follows its newest words.
     pub follows: Follows,
+    /// How much of each streaming reply has been shown (`Reveals`).
+    pub reveals: Reveals,
 }
 
 impl Handlers {
@@ -361,6 +365,7 @@ impl Handlers {
             clock: false,
             folds: Default::default(),
             follows: Default::default(),
+            reveals: Default::default(),
         }
     }
 
@@ -386,6 +391,84 @@ impl Follows {
     /// The scroll for `key`'s body, and whether it follows; a new one follows.
     pub(crate) fn of(&self, key: &SharedString) -> Follow {
         self.0.borrow_mut().entry(key.clone()).or_insert_with(|| (gpui::ScrollHandle::new(), Rc::new(std::cell::Cell::new(true)))).clone()
+    }
+}
+
+/// How much of each streaming reply the transcript has shown, by its key, kept by the chat so it
+/// outlives a redraw. Text arrives from the model in bursts; shown as it arrives it jumps a line
+/// at a time. Instead the reply is revealed a few characters a frame, faster the further behind
+/// it is (version 2's `useSmoothText`: a sixth of what is waiting each frame, at least 2, at most
+/// 64), so it flows in at the pace the model writes. Its newest words arrive as fresh ink
+/// (`freshen`), which settles into plain ink soon after the reveal stops, so a pause never
+/// leaves the latest words faint.
+#[derive(Clone, Default)]
+pub struct Reveals(Rc<std::cell::RefCell<HashMap<SharedString, Reveal>>>);
+
+struct Reveal {
+    /// Bytes of the source shown, on a character boundary.
+    shown: usize,
+    /// When the reveal last stepped, and when it last showed more.
+    stepped: Instant,
+    grew: Instant,
+    /// The shown text parsed.
+    blocks: Rc<Vec<markdown::Block>>,
+}
+
+/// How long the newest words take to settle into plain ink once no more come.
+const FRESH_SETTLE: Duration = Duration::from_millis(450);
+/// One frame of the reveal's pace.
+const REVEAL_FRAME: f32 = 1. / 60.;
+
+/// How far `shown` (bytes) of `source` reveals after `frames` frames: `backlog / 6` characters a
+/// frame, between 2 and 64. Always lands on a character boundary.
+pub(crate) fn reveal_step(source: &str, shown: usize, frames: u32) -> usize {
+    let mut at = shown.min(source.len());
+    while !source.is_char_boundary(at) {
+        at -= 1;
+    }
+    for _ in 0..frames {
+        let waiting = source[at..].chars().count();
+        if waiting == 0 {
+            break;
+        }
+        let step = waiting.div_ceil(6).clamp(2, 64).min(waiting);
+        at += source[at..].char_indices().nth(step).map_or(source.len() - at, |(offset, _)| offset);
+    }
+    at
+}
+
+impl Reveals {
+    /// The blocks of `source` to draw now for the reply `key`, how fresh its newest words are
+    /// (1 just arrived, 0 settled), and whether it is still moving (more frames are wanted). A
+    /// reply first seen mid-stream shows what has come at once.
+    fn step(&self, key: &SharedString, source: &SharedString) -> (Rc<Vec<markdown::Block>>, f32, bool) {
+        let now = Instant::now();
+        let mut map = self.0.borrow_mut();
+        let reveal = map.entry(key.clone()).or_insert_with(|| Reveal { shown: source.len(), stepped: now, grew: now - FRESH_SETTLE, blocks: Rc::new(markdown::parse(source)) });
+        if reveal.shown > source.len() || !source.is_char_boundary(reveal.shown) {
+            // The text was replaced, not added to: start over at the same place, or its end.
+            reveal.shown = reveal.shown.min(source.len());
+        }
+        let frames = (now.duration_since(reveal.stepped).as_secs_f32() / REVEAL_FRAME).round().clamp(0., 8.) as u32;
+        let before = reveal.shown;
+        if frames > 0 {
+            reveal.shown = reveal_step(source, reveal.shown, frames);
+            reveal.stepped = now;
+        }
+        if reveal.shown != before {
+            reveal.grew = now;
+            reveal.blocks = Rc::new(markdown::parse(&source[..reveal.shown]));
+        }
+        let fresh = 1. - (now.duration_since(reveal.grew).as_secs_f32() / FRESH_SETTLE.as_secs_f32()).clamp(0., 1.);
+        let moving = reveal.shown < source.len() || fresh > 0.;
+        (reveal.blocks.clone(), fresh, moving)
+    }
+
+    /// A reply that settled: what it showed is no longer needed.
+    fn forget(&self, key: &SharedString) {
+        if let Ok(mut map) = self.0.try_borrow_mut() {
+            map.remove(key);
+        }
     }
 }
 
@@ -623,7 +706,18 @@ pub fn item(item: &Item, previous: Option<&Item>, theme: &Theme, handlers: &Hand
         Item::Work(work) => work_log(work, theme, handlers),
         Item::Earlier { key, label, open } => fold_line(key, label, *open, theme, handlers),
         Item::Commit(commit) => crate::commit::view(commit, theme, handlers),
-        Item::Reply { key, blocks, images, live } => reply_inked(key, blocks, images, *live && !handlers.still, theme, handlers).into_any_element(),
+        Item::Reply { key, blocks, images, live, source } => match source.as_ref().filter(|_| *live && !handlers.still) {
+            Some(source) => {
+                let (shown, fresh, moving) = handlers.reveals.step(key, source);
+                let reply = reply_inked(key, &shown, images, fresh, theme, handlers).into_any_element();
+                // While it reveals or settles, a frame is wanted each refresh.
+                if moving { keep_drawing(format!("{key}-reveal"), reply) } else { reply }
+            }
+            None => {
+                handlers.reveals.forget(key);
+                reply_inked(key, blocks, images, 0., theme, handlers).into_any_element()
+            }
+        },
         Item::Plan(card) => crate::plan_card::plan_card(card, theme, handlers).into_any_element(),
         Item::Changes(card) => crate::changes_card::view(card, theme, handlers).into_any_element(),
         Item::Suggestions(tray) => crate::suggestion::tray(tray, theme, handlers).into_any_element(),
@@ -1005,7 +1099,7 @@ fn log_row(row: &WorkRow, live: bool, theme: &Theme, handlers: &Handlers) -> Any
     if let Target::Note(_, blocks) = &row.target {
         return div()
             .py(px(4.))
-            .child(prose_column(&row.key, blocks, &[], false, Prose::quiet(theme.text_soft, theme.text), theme, handlers))
+            .child(prose_column(&row.key, blocks, &[], 0., Prose::quiet(theme.text_soft, theme.text), theme, handlers))
             .into_any_element();
     }
     let running = row.meta.running();
@@ -1383,7 +1477,7 @@ fn detail_view(detail: &Detail, key: &SharedString, theme: &Theme, handlers: &Ha
                     .overflow_y_scroll()
                     .px(px(16.))
                     .py(px(12.))
-                    .child(prose_column(key, blocks, &[], false, Prose::quiet(theme.text_body, theme.text), theme, handlers)),
+                    .child(prose_column(key, blocks, &[], 0., Prose::quiet(theme.text_body, theme.text), theme, handlers)),
                 format!("{key}-words"),
                 handlers,
             ))
@@ -1407,7 +1501,7 @@ const THOUGHT_BODY: f32 = 320.;
 /// back; scrolling back down to the end follows again.
 fn thought_body(blocks: &Rc<Vec<markdown::Block>>, live: bool, key: &SharedString, theme: &Theme, handlers: &Handlers) -> AnyElement {
     let prose = if live { Prose::quiet(theme.text_soft, theme.text) } else { Prose::quiet(theme.text_dim, theme.text_soft) };
-    let paragraphs = prose_column(key, blocks, &[], false, prose, theme, handlers);
+    let paragraphs = prose_column(key, blocks, &[], 0., prose, theme, handlers);
     let (scroll, follow) = handlers.follows.of(key);
     if live && follow.get() {
         scroll.scroll_to_bottom();
@@ -1510,12 +1604,12 @@ pub fn diff_line(line: &DiffLine, theme: &Theme) -> AnyElement {
 }
 
 pub(crate) fn reply(blocks: &[markdown::Block], theme: &Theme, handlers: &Handlers) -> impl IntoElement {
-    reply_inked("reply", blocks, &[], false, theme, handlers)
+    reply_inked("reply", blocks, &[], 0., theme, handlers)
 }
 
 /// A reply with the pictures it shows resolved (the Chat area's bubbles).
 pub(crate) fn reply_inked_pub(key: &str, blocks: &[markdown::Block], images: &[crate::pictures::ReplyImage], fresh: bool, theme: &Theme, handlers: &Handlers) -> impl IntoElement {
-    reply_inked(key, blocks, images, fresh, theme, handlers)
+    reply_inked(key, blocks, images, if fresh { 1. } else { 0. }, theme, handlers)
 }
 
 /// What `reference` resolves to in `images`, with where it sits among the reply's distinct
@@ -1537,8 +1631,8 @@ fn lightbox_set(images: &[crate::pictures::ReplyImage]) -> Vec<crate::pictures::
     out
 }
 
-/// A reply; `fresh`, while it streams in, its newest words are fresh ink (`freshen`).
-fn reply_inked(key: &str, blocks: &[markdown::Block], images: &[crate::pictures::ReplyImage], fresh: bool, theme: &Theme, handlers: &Handlers) -> impl IntoElement {
+/// A reply; `fresh` (0 to 1), while it streams in, how fresh its newest words' ink is (`freshen`).
+fn reply_inked(key: &str, blocks: &[markdown::Block], images: &[crate::pictures::ReplyImage], fresh: f32, theme: &Theme, handlers: &Handlers) -> impl IntoElement {
     prose_column(key, blocks, images, fresh, Prose::reply(theme), theme, handlers)
 }
 
@@ -1547,7 +1641,7 @@ fn prose_column(
     key: &str,
     blocks: &[markdown::Block],
     images: &[crate::pictures::ReplyImage],
-    fresh: bool,
+    fresh: f32,
     prose: Prose,
     theme: &Theme,
     handlers: &Handlers,
@@ -1556,7 +1650,7 @@ fn prose_column(
     let mut column = div().flex().flex_col().gap(px(prose.gap));
     for (index, block) in blocks.iter().enumerate() {
         let last = index + 1 == blocks.len();
-        column = column.child(block_view(block, &format!("{key}-b{index}"), fresh && last, images, &set, prose, theme, handlers));
+        column = column.child(block_view(block, &format!("{key}-b{index}"), if last { fresh } else { 0. }, images, &set, prose, theme, handlers));
     }
     column
 }
@@ -1600,16 +1694,27 @@ fn bullet(depth: usize) -> &'static str {
     }
 }
 
+/// `element`, drawn again every frame while it is shown: for what moves on its own between the
+/// chat's rebuilds (a reply revealing, its ink settling).
+fn keep_drawing(id: String, element: AnyElement) -> AnyElement {
+    div()
+        .child(element)
+        .with_animation(SharedString::from(id), Animation::new(Duration::from_secs(1)).repeat(), |element, _| element)
+        .into_any_element()
+}
+
 /// How many of a streaming reply's newest characters are still fresh ink.
-const FRESH_INK: usize = 36;
-/// How far the newest character leans to the accent, and how faint it is.
-const FRESH_TINT: f32 = 0.55;
-const FRESH_FADE: f32 = 0.5;
+const FRESH_INK: usize = 24;
+/// How far the newest character leans to the accent, and how faint it is: a hint, never so faint
+/// that the newest words read as dimmed (over a backdrop, faint text reads as blurred).
+const FRESH_TINT: f32 = 0.35;
+const FRESH_FADE: f32 = 0.22;
 
 /// Splits the last [`FRESH_INK`] characters of `text` into runs of their own, each leaning to
-/// `accent` and fading the newer it is, so words arrive faintly in the accent and settle into ink
-/// as more come after them: version 2's fresh ink, by place rather than by time.
-fn freshen(text: &str, runs: Vec<TextRun>, accent: Hsla) -> Vec<TextRun> {
+/// `accent` and fading the newer it is, so words arrive lightly in the accent and settle into ink
+/// as more come after them: version 2's fresh ink, by place. `strength` (0 to 1) settles it all
+/// into plain ink once the words stop coming.
+fn freshen(text: &str, runs: Vec<TextRun>, accent: Hsla, strength: f32) -> Vec<TextRun> {
     let count = text.chars().count();
     let fresh = FRESH_INK.min(count);
     if fresh == 0 {
@@ -1632,7 +1737,7 @@ fn freshen(text: &str, runs: Vec<TextRun>, accent: Hsla) -> Vec<TextRun> {
         }
         for letter in text[at..end].chars() {
             from_end -= 1;
-            let newness = 1. - from_end as f32 / fresh as f32;
+            let newness = (1. - from_end as f32 / fresh as f32) * strength.clamp(0., 1.);
             let leaned = run.color.blend(Hsla { a: FRESH_TINT * newness, ..accent });
             out.push(TextRun { len: letter.len_utf8(), color: Hsla { a: leaned.a * (1. - FRESH_FADE * newness), ..leaned }, ..run.clone() });
         }
@@ -1647,7 +1752,7 @@ fn freshen(text: &str, runs: Vec<TextRun>, accent: Hsla) -> Vec<TextRun> {
 fn block_view(
     block: &markdown::Block,
     key: &str,
-    fresh: bool,
+    fresh: f32,
     images: &[crate::pictures::ReplyImage],
     set: &Arc<Vec<crate::pictures::Picture>>,
     prose: Prose,
@@ -1711,7 +1816,7 @@ fn block_view(
                 };
                 let mut body = div().flex_1().min_w_0().flex().flex_col().gap(px(item_gap));
                 for (place, block) in item.blocks.iter().enumerate() {
-                    let newest = fresh && index + 1 == items.len() && place + 1 == item.blocks.len();
+                    let newest = if index + 1 == items.len() && place + 1 == item.blocks.len() { fresh } else { 0. };
                     body = body.child(block_view(block, &format!("{key}-{index}-{place}"), newest, images, set, inner, theme, handlers));
                 }
                 list = list.child(
@@ -1729,7 +1834,7 @@ fn block_view(
             let quiet = Prose { ink: theme.text_soft, ..prose };
             let mut quote = div().pl(px(14.)).border_l_2().border_color(theme.border_strong).flex().flex_col().gap(px(8.));
             for (index, block) in blocks.iter().enumerate() {
-                quote = quote.child(block_view(block, &format!("{key}-q{index}"), fresh && index + 1 == blocks.len(), images, set, quiet, theme, handlers));
+                quote = quote.child(block_view(block, &format!("{key}-q{index}"), if index + 1 == blocks.len() { fresh } else { 0. }, images, set, quiet, theme, handlers));
             }
             quote.into_any_element()
         }
@@ -1746,7 +1851,7 @@ fn block_view(
                             .py(px(5.))
                             .typography(if strong { Type::UiStrong } else { Type::Ui })
                             .text_color(if strong { theme.text } else { theme.text_body })
-                            .child(rich(cell, &format!("{row_key}-{index}"), false, if strong { Type::UiStrong } else { Type::Ui }, Prose::reply(theme), theme, handlers)),
+                            .child(rich(cell, &format!("{row_key}-{index}"), 0., if strong { Type::UiStrong } else { Type::Ui }, Prose::reply(theme), theme, handlers)),
                     );
                 }
                 line
@@ -1764,7 +1869,7 @@ fn block_view(
 /// (the type of the block it is in) and `prose`'s inks. Inline code sits on a soft ground of its
 /// own (`grounds`). `fresh`: its tail is a streaming reply's newest words.
 #[allow(clippy::too_many_arguments)]
-fn rich(spans: &[Span], key: &str, fresh: bool, kind: Type, prose: Prose, theme: &Theme, handlers: &Handlers) -> AnyElement {
+fn rich(spans: &[Span], key: &str, fresh: f32, kind: Type, prose: Prose, theme: &Theme, handlers: &Handlers) -> AnyElement {
     let mut text = String::new();
     let mut runs = Vec::new();
     let mut links = Vec::new();
@@ -1811,7 +1916,7 @@ fn rich(spans: &[Span], key: &str, fresh: bool, kind: Type, prose: Prose, theme:
     if text.is_empty() {
         return div().into_any_element();
     }
-    let runs = if fresh { freshen(&text, runs, theme.accent_text) } else { runs };
+    let runs = if fresh > 0. { freshen(&text, runs, theme.accent_text, fresh) } else { runs };
     let styled = StyledText::new(text).with_runs(runs);
     let layout = styled.layout().clone();
     let size = kind.style().size;
@@ -1984,7 +2089,7 @@ mod tests {
         let ink = Hsla { h: 0., s: 0., l: 0.9, a: 1. };
         let accent = Hsla { h: 0.9, s: 0.8, l: 0.7, a: 1. };
         let text = "Settled words come first, then the newest ones arrive here at the end.";
-        let runs = freshen(text, vec![run(10, ink), run(text.len() - 10, ink)], accent);
+        let runs = freshen(text, vec![run(10, ink), run(text.len() - 10, ink)], accent, 1.);
         assert_eq!(runs.iter().map(|run| run.len).sum::<usize>(), text.len(), "every byte keeps a run");
         assert_eq!(runs.len(), 2 + FRESH_INK, "the settled part stays whole; each fresh letter is its own run");
         assert_eq!(runs[0].color, ink, "older words are ink");
@@ -1992,7 +2097,23 @@ mod tests {
         assert!(newest.a < older.a, "the newest letter is the faintest");
         assert!((newest.h - accent.h).abs() < (older.h - accent.h).abs() + 1e-3, "and leans furthest to the accent");
         // Shorter than the fresh tail: all of it is fresh, and nothing is lost.
-        let short = freshen("Hi.", vec![run(3, ink)], accent);
+        let short = freshen("Hi.", vec![run(3, ink)], accent, 1.);
         assert_eq!(short.len(), 3);
+        // Never faint enough to read as dimmed, and settled it is plain ink again.
+        assert!(newest.a >= 1. - FRESH_FADE - 1e-3);
+        let settled = freshen(text, vec![run(text.len(), ink)], accent, 0.);
+        assert!(settled.iter().all(|run| run.color == ink));
+    }
+
+    #[test]
+    fn a_reply_reveals_a_sixth_of_what_waits_each_frame_and_never_splits_a_letter() {
+        let source = "a".repeat(600);
+        assert_eq!(reveal_step(&source, 0, 1), 64, "at most 64 a frame");
+        assert_eq!(reveal_step(&source, 588, 1), 590, "at least 2");
+        assert_eq!(reveal_step(&source, 540, 1), 550, "a sixth of the 60 waiting");
+        assert_eq!(reveal_step(&source, 598, 5), 600, "never past the end");
+        let accents = "é".repeat(10);
+        let at = reveal_step(&accents, 0, 1);
+        assert!(accents.is_char_boundary(at) && at == 4, "two letters, four bytes");
     }
 }

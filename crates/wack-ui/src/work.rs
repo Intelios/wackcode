@@ -187,7 +187,7 @@ pub fn entry_items(
                 if !reply.trim().is_empty() {
                     let blocks = cache.get(index, &reply);
                     let images: Vec<_> = crate::pictures::referenced(&blocks).iter().map(|reference| crate::pictures::ReplyImage::resolved(reference, &conversation.pictures)).collect();
-                    items.push(Item::Reply { key: format!("reply-{index}").into(), blocks, images, live: turn.live });
+                    items.push(Item::Reply { key: format!("reply-{index}").into(), blocks, images, live: turn.live, source: turn.live.then(|| reply.trim_end().to_string().into()) });
                 }
                 if let Some(proposal) = &turn.proposal {
                     let current = conversation.awaiting == Some(index);
@@ -322,7 +322,7 @@ fn turn_work_items(
             Chunk::Prose(step_index, text) => {
                 let blocks = cache.piece(index, step_index, text.trim());
                 let images: Vec<_> = crate::pictures::referenced(&blocks).iter().map(|reference| crate::pictures::ReplyImage::resolved(reference, &conversation.pictures)).collect();
-                items.push(Item::Reply { key: format!("reply-{index}-{step_index}").into(), blocks, images, live: false });
+                items.push(Item::Reply { key: format!("reply-{index}-{step_index}").into(), blocks, images, live: false, source: None });
             }
             Chunk::Work(steps) => {
                 // First work group keeps `turn-{index}`; later ones use `turn-{index}.{n}` (no

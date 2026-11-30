@@ -131,6 +131,8 @@ pub struct ChatSession {
     follows: crate::transcript::Follows,
     /// What the transcript's rail remembers between frames (`rail::Memory`).
     rail: std::rc::Rc<crate::rail::Memory>,
+    /// How much of the streaming reply has been shown (`transcript::Reveals`).
+    reveals: crate::transcript::Reveals,
     cache: ReplyCache,
     items: Vec<Item>,
     spans: Vec<usize>,
@@ -358,6 +360,7 @@ impl ChatSession {
             toggles: 0,
             follows: Default::default(),
             rail: Default::default(),
+            reveals: Default::default(),
             cache: ReplyCache::default(),
             items: Vec::new(),
             spans: Vec::new(),
@@ -1370,6 +1373,10 @@ impl ChatSession {
 
     pub fn rail(&self) -> std::rc::Rc<crate::rail::Memory> {
         self.rail.clone()
+    }
+
+    pub fn reveals(&self) -> crate::transcript::Reveals {
+        self.reveals.clone()
     }
 
     /// The entry whose items show the work log or row with this key.

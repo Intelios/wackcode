@@ -114,8 +114,8 @@ pub fn split_button(
     let main_part = div()
         .id(main_id)
         .h_full()
-        .pl(px(if compact { 9. } else { 11. }))
-        .pr(px(if compact { 7. } else { 9. }))
+        .pl(px(if compact { 8. } else { 10. }))
+        .pr(px(if compact { 6. } else { 8. }))
         .rounded_l_full()
         .flex()
         .items_center()
@@ -136,16 +136,16 @@ pub fn split_button(
         })
         .when(stopping, |button| button.opacity(0.6))
         .tooltip(tip(main_tip))
-        .gap(px(6.))
-        .child(icon.view(px(13.), main_ink))
-        .when(!compact, |button| button.child(div().typography(Type::UiStrong).font_weight(gpui::FontWeight::SEMIBOLD).text_color(main_ink).child(label)))
+        .gap(px(5.))
+        .child(icon.view(px(11.), main_ink))
+        .when(!compact, |button| button.child(div().typography(Type::Small).font_weight(gpui::FontWeight::SEMIBOLD).text_color(main_ink).child(label)))
         .tag(main_tag);
 
     let config_part = div()
         .id(config_id)
         .h_full()
-        .pl(px(5.))
-        .pr(px(9.))
+        .pl(px(4.))
+        .pr(px(8.))
         .rounded_r_full()
         .cursor_pointer()
         .flex()
@@ -157,13 +157,13 @@ pub fn split_button(
         .on_click(move |_, window, cx| {
             window.dispatch_action(Box::new(OpenCommandEditor { kind }), cx);
         })
-        .child(Icon::ChevronDown.view(px(11.), if active { theme.danger } else { theme.accent_text }))
+        .child(Icon::ChevronDown.view(px(10.), if active { theme.danger } else { theme.accent_text }))
         .tag(config_tag);
 
     let pill = div()
         .occlude()
         .flex_none()
-        .h(px(32.))
+        .h(px(crate::shell::HEADER_CONTROL))
         .rounded_full()
         .border_1()
         .border_color(shell_border)
@@ -171,7 +171,7 @@ pub fn split_button(
         .flex()
         .items_center()
         .child(main_part)
-        .child(div().flex_none().w(px(1.)).h(px(14.)).bg(shell_border))
+        .child(div().flex_none().w(px(1.)).h(px(12.)).bg(shell_border))
         .child(config_part);
 
     let open_editor = editor.filter(|editor| editor.kind == kind);

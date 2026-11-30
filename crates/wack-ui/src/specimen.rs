@@ -63,7 +63,8 @@ fn type_column(theme: &Theme) -> impl IntoElement {
             theme.text,
         ))
         .child(sample(Type::Label, "Label · New York 13.5 italic", "Pinned", theme.text_dim))
-        .child(sample(Type::Heading, "Heading · SF Pro 15 semibold", "What changed", theme.text))
+        .child(sample(Type::Heading, "Heading · SF Pro 17 semibold", "What changed", theme.text))
+        .child(sample(Type::ChatTitle, "ChatTitle · SF Pro 15 semibold", "Honour Retry-After", theme.text))
         .child(sample(
             Type::Body,
             "Body · SF Pro 14 / 22",

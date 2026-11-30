@@ -133,6 +133,9 @@ const WELCOME_WIDTH: f32 = 560.;
 const FRESH_ROW_MS: u64 = 2_500;
 /// How far the transcript's text fades as it scrolls out under the title strip.
 const TOP_FADE: Pixels = px(24.);
+/// The height of the controls in a chat's header (Build, Run, the pane toggles, the panel
+/// button): version 2's slim bar, not a toolbar.
+pub const HEADER_CONTROL: f32 = 26.;
 /// How far the rail stands in from the chat's right edge and below its header.
 const RAIL_INSET: f32 = 10.;
 
@@ -4124,17 +4127,17 @@ fn chat_header(
             .flex_shrink_1()
             .min_w(px(40.))
             .max_w(px(340.))
-            .h(px(20.))
-            .pl(px(7.))
-            .pr(px(8.))
+            .h(px(18.))
+            .pl(px(6.))
+            .pr(px(7.))
             .rounded_full()
             .flex()
             .items_center()
-            .gap(px(5.))
+            .gap(px(4.))
             .bg(Hsla { a: 0.05, ..theme.text })
             .hover(|pill| pill.bg(Hsla { a: 0.1, ..theme.text }))
             .tooltip(crate::tooltip::tip(tip))
-            .child(div().flex_none().child(icon.view(px(12.), theme.accent_text)))
+            .child(div().flex_none().child(icon.view(px(11.), theme.accent_text)))
             .child(div().min_w_0().truncate().typography(Type::Small).text_color(theme.text_soft).child(text))
     };
     // The folder as its last two parts, as version 2 showed it.
@@ -4152,7 +4155,7 @@ fn chat_header(
         .id("toggle-side-panel")
         .occlude()
         .flex_none()
-        .size(px(30.))
+        .size(px(HEADER_CONTROL))
         .rounded_full()
         .flex()
         .items_center()
@@ -4164,19 +4167,19 @@ fn chat_header(
         .cursor_pointer()
         .tooltip(crate::tooltip::tip(if panel_on { "Hide panel  ⌥⌘B" } else { "Show panel  ⌥⌘B" }))
         .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleSidePanel), cx))
-        .child(Icon::PanelRight.view(px(14.), if panel_on { theme.text } else { theme.text_soft }))
+        .child(Icon::PanelRight.view(px(13.), if panel_on { theme.text } else { theme.text_soft }))
         .tag("toggle-side-panel");
     div()
         .flex_none()
         .w_full()
-        .min_h(px(58.))
+        .min_h(px(48.))
         .flex()
         .items_center()
         .gap(px(12.))
         .pl(px(20.))
-        .pr(px(14.))
-        .pt(px(10.))
-        .pb(px(9.))
+        .pr(px(12.))
+        .pt(px(7.))
+        .pb(px(7.))
         .border_b_1()
         .border_color(theme.border)
         .child(
@@ -4185,14 +4188,14 @@ fn chat_header(
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .gap(px(4.))
+                .gap(px(3.))
                 .child(match renaming {
                     // Renamed in place, at the title's own size.
                     Some(field) => div()
                         .key_context(crate::actions::RENAME_CONTEXT)
                         .min_w(px(220.))
                         .max_w(px(560.))
-                        .h(px(30.))
+                        .h(px(26.))
                         .ml(px(-8.))
                         .px(px(8.))
                         .rounded(px(8.))
@@ -4211,7 +4214,7 @@ fn chat_header(
                         .id("chat-title")
                         .min_w_0()
                         .truncate()
-                        .typography(Type::Heading)
+                        .typography(Type::ChatTitle)
                         .text_color(theme.text)
                         .tooltip(crate::tooltip::tip("Double-click to rename"))
                         .on_click(|event, window, cx| {
@@ -4247,7 +4250,7 @@ fn chat_header(
                     )
                 }),
         )
-        .child(div().flex_none().flex().items_center().gap(px(8.)).children(commands).child(pane_toggles(words, theme)).child(panel_button))
+        .child(div().flex_none().flex().items_center().gap(px(6.)).children(commands).child(pane_toggles(words, theme)).child(panel_button))
         .tag("chat-header")
 }
 
@@ -4259,20 +4262,20 @@ fn pane_toggles(words: &PaneWords, theme: &Theme) -> impl IntoElement {
             .id(id)
             .occlude()
             .flex_none()
-            .h(px(28.))
-            .min_w(px(32.))
-            .px(px(9.))
+            .h(px(HEADER_CONTROL - 4.))
+            .min_w(px(28.))
+            .px(px(8.))
             .rounded_full()
             .flex()
             .items_center()
             .justify_center()
-            .gap(px(5.))
+            .gap(px(4.))
             .when(on, |toggle| toggle.bg(theme.accent_wash).border_1().border_color(theme.accent_line))
             .when(!on, |toggle| toggle.hover(|toggle| toggle.bg(Hsla { a: 0.6, ..theme.hover })))
             .cursor_pointer()
             .tooltip(crate::tooltip::tip(label))
             .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
-            .child(icon.view(px(14.), if on { theme.accent_text } else { theme.text_dim }))
+            .child(icon.view(px(13.), if on { theme.accent_text } else { theme.text_dim }))
             .when_some(count, |toggle, count| {
                 toggle.child(div().typography(Type::Small).text_color(if on { theme.accent_text } else { theme.text_faint }).child(count.to_string()))
             })
@@ -4280,7 +4283,7 @@ fn pane_toggles(words: &PaneWords, theme: &Theme) -> impl IntoElement {
     };
     div()
         .flex_none()
-        .h(px(32.))
+        .h(px(HEADER_CONTROL))
         .p(px(2.))
         .rounded_full()
         .flex()
@@ -4373,6 +4376,7 @@ fn chat(
                 clock: true,
                 folds: Default::default(),
                 follows: Default::default(),
+                reveals: Default::default(),
             };
             list(list_state, move |index, _, cx| {
                 let theme = Theme::get(cx);
@@ -4384,7 +4388,7 @@ fn chat(
                 let previous = index.checked_sub(1).and_then(|index| items.get(index));
                 let handlers = match current {
                     transcript::Item::Prompt { .. } => Handlers { prompts: chat.prompt_view(), ..handlers.clone() },
-                    _ => Handlers { folds: chat.folds(), follows: chat.follows(), ..handlers.clone() },
+                    _ => Handlers { folds: chat.folds(), follows: chat.follows(), reveals: chat.reveals(), ..handlers.clone() },
                 };
                 column(transcript::item(current, previous, theme, &handlers), narrow).into_any_element()
             })

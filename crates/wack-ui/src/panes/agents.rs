@@ -484,6 +484,7 @@ impl Render for AgentsPane {
             clock: true,
             folds: Default::default(),
             follows: self.follows.clone(),
+            reveals: Default::default(),
         };
         let mut work = div().px(px(16.)).py(px(14.)).flex().flex_col();
         if items.is_empty() {

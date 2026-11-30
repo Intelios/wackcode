@@ -2859,7 +2859,7 @@ impl AppState {
             return;
         };
         let field = cx.new(|cx| {
-            let mut field = TextField::new(if place == RenamePlace::Header { Type::Heading } else { Type::Ui }, "Chat name", cx);
+            let mut field = TextField::new(if place == RenamePlace::Header { Type::ChatTitle } else { Type::Ui }, "Chat name", cx);
             field.set_text(&title, cx);
             field.select_all_text(cx);
             field

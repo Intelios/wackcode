@@ -50,6 +50,10 @@ pub struct Compat {
     /// Fallback field name when replaying a legacy `Block::Thinking` without an opaque field tag.
     pub default_reasoning_field: Option<&'static str>,
     pub replay_tool_call_extra_content: bool,
+    /// Marks the system prompt, the last tool and the latest message with Anthropic's
+    /// `cache_control`, for Claude behind an OpenAI-shaped router that passes it through
+    /// (OpenRouter). Without it every turn pays for the whole prompt again.
+    pub chat_anthropic_cache_control: bool,
 
     // OpenAI Responses
     pub responses_send_store_false: bool,
@@ -116,6 +120,10 @@ impl Compat {
         let replay_tool_call_extra_content =
             !openai_first_party && (vertex_openai || gemini_openai || is_gemini_model);
 
+        let chat_anthropic_cache_control = format == WireFormat::OpenaiChat
+            && host == "openrouter.ai"
+            && model.trim().trim_start_matches('~').to_ascii_lowercase().starts_with("anthropic/");
+
         let gemini_thinking = detect_gemini_thinking(model);
         let gemini_inject_skip_signature_for_foreign_calls = gemini_thinking == GeminiThinking::Level;
 
@@ -133,6 +141,7 @@ impl Compat {
             replay_reasoning_content,
             default_reasoning_field,
             replay_tool_call_extra_content,
+            chat_anthropic_cache_control,
             responses_send_store_false: responses_stateless_capable,
             responses_include_encrypted_reasoning: responses_stateless_capable,
             gemini_thinking,

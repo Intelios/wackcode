@@ -71,7 +71,52 @@ pub fn body(request: &Request, compat: &Compat) -> Value {
     if !tools.is_empty() {
         body.insert("tools".into(), Value::Array(tools));
     }
+    if compat.chat_anthropic_cache_control {
+        mark_cache_breakpoints(&mut body);
+    }
     Value::Object(body)
+}
+
+/// Anthropic's three prompt-cache breakpoints, as OpenRouter passes them through to Claude: the
+/// system prompt, the last tool, and the last text of the latest message. Each turn then reads
+/// everything before its newest message from the cache instead of paying for it again.
+fn mark_cache_breakpoints(body: &mut Map<String, Value>) {
+    let ephemeral = json!({ "type": "ephemeral" });
+    if let Some(Value::Array(messages)) = body.get_mut("messages") {
+        if let Some(system) = messages.iter_mut().find(|message| message["role"] == "system") {
+            mark_last_text(system, &ephemeral);
+        }
+        for message in messages.iter_mut().rev() {
+            if matches!(message["role"].as_str(), Some("user" | "assistant" | "tool")) && mark_last_text(message, &ephemeral) {
+                break;
+            }
+        }
+    }
+    if let Some(Value::Array(tools)) = body.get_mut("tools")
+        && let Some(Value::Object(last)) = tools.last_mut()
+    {
+        last.insert("cache_control".into(), ephemeral);
+    }
+}
+
+/// Puts `cache_control` on `message`'s last text, turning plain string content into one text
+/// part to carry it. False when the message has no text to mark (an assistant's bare tool calls).
+fn mark_last_text(message: &mut Value, cache_control: &Value) -> bool {
+    match &mut message["content"] {
+        Value::String(text) if !text.is_empty() => {
+            let text = std::mem::take(text);
+            message["content"] = json!([{ "type": "text", "text": text, "cache_control": cache_control }]);
+            true
+        }
+        Value::Array(parts) => match parts.iter_mut().rev().find(|part| part["type"] == "text") {
+            Some(part) => {
+                part["cache_control"] = cache_control.clone();
+                true
+            }
+            None => false,
+        },
+        _ => false,
+    }
 }
 
 fn push_message(message: &Message, compat: &Compat, out: &mut Vec<Value>) {
@@ -247,15 +292,20 @@ impl Decoder {
         }
         if let Some(usage) = data.get("usage").filter(|usage| usage.is_object()) {
             let prompt = usage["prompt_tokens"].as_u64().unwrap_or(0);
+            // Reads: OpenAI and OpenRouter `prompt_tokens_details.cached_tokens`, DeepSeek
+            // `prompt_cache_hit_tokens`, Kimi a top-level `cached_tokens`. Writes: OpenRouter's
+            // `cache_write_tokens` (Claude). Both are part of `prompt_tokens`.
             let cached = usage["prompt_tokens_details"]["cached_tokens"]
                 .as_u64()
                 .or_else(|| usage["prompt_cache_hit_tokens"].as_u64())
+                .or_else(|| usage["cached_tokens"].as_u64())
                 .unwrap_or(0);
+            let written = usage["prompt_tokens_details"]["cache_write_tokens"].as_u64().unwrap_or(0);
             self.usage = Some(Usage {
-                input: prompt.saturating_sub(cached),
+                input: prompt.saturating_sub(cached).saturating_sub(written),
                 output: usage["completion_tokens"].as_u64().unwrap_or(0),
                 cache_read: cached,
-                cache_write: 0,
+                cache_write: written,
             });
         }
         let choice = &data["choices"][0];
@@ -352,6 +402,47 @@ mod tests {
 
     fn compat(url: &str, model: &str) -> Compat {
         Compat::resolve(WireFormat::OpenaiChat, url, model)
+    }
+
+    #[test]
+    fn claude_through_openrouter_marks_three_cache_breakpoints_and_nothing_else_does() {
+        let request = Request {
+            model: "anthropic/claude-sonnet-5.5".into(),
+            system: vec![SystemPart { text: "Be brief.".into() }],
+            messages: vec![
+                Message::user("look"),
+                Message {
+                    role: Role::Assistant,
+                    content: vec![Block::ToolUse { id: "c1".into(), name: "ls".into(), input: json!({}) }],
+                },
+                Message {
+                    role: Role::User,
+                    content: vec![Block::ToolResult { tool_use_id: "c1".into(), content: "a.rs".into(), is_error: false, images: vec![] }],
+                },
+            ],
+            tools: vec![
+                ToolDef { name: "ls".into(), description: "Lists".into(), input_schema: json!({}), deferred: false },
+                ToolDef { name: "read".into(), description: "Reads".into(), input_schema: json!({}), deferred: false },
+            ],
+            max_output_tokens: None,
+            output_limit: None,
+            effort: None,
+            session_id: None,
+        };
+        let marked = body(&request, &compat("https://openrouter.ai/api/v1", &request.model));
+        let ephemeral = json!({ "type": "ephemeral" });
+        let messages = marked["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["content"], json!([{ "type": "text", "text": "Be brief.", "cache_control": ephemeral }]));
+        assert_eq!(messages[1]["content"], "look");
+        assert_eq!(messages[3]["role"], "tool");
+        assert_eq!(messages[3]["content"], json!([{ "type": "text", "text": "a.rs", "cache_control": ephemeral }]));
+        assert!(marked["tools"][0].get("cache_control").is_none());
+        assert_eq!(marked["tools"][1]["cache_control"], ephemeral);
+        assert_eq!(marked.to_string().matches("cache_control").count(), 3);
+
+        for (url, model) in [("https://openrouter.ai/api/v1", "openai/gpt-5"), ("https://proxy.example/v1", "anthropic/claude-sonnet-5.5")] {
+            assert!(!body(&request, &compat(url, model)).to_string().contains("cache_control"), "{url} {model}");
+        }
     }
 
     #[test]
@@ -593,6 +684,23 @@ data: [DONE]
         let calls: Vec<_> = response.message.tool_uses().collect();
         assert_eq!(calls, vec![("call_a", "read", &json!({"path": "a.rs"})), ("call_b", "ls", &json!({}))]);
         assert_eq!(collected.text(), "On it.");
+    }
+
+    #[test]
+    fn usage_counts_cache_writes_and_every_cached_spelling() {
+        let usage = |raw: Value| {
+            let mut decoder = Decoder::default();
+            decoder.event(&json!({ "choices": [{ "delta": { "content": "x" }, "finish_reason": "stop" }] }), &|_| {}).unwrap();
+            decoder.event(&json!({ "choices": [], "usage": raw }), &|_| {}).unwrap();
+            decoder.finish().unwrap().usage.unwrap()
+        };
+        let openrouter = usage(json!({
+            "prompt_tokens": 1000, "completion_tokens": 5,
+            "prompt_tokens_details": { "cached_tokens": 600, "cache_write_tokens": 300 }
+        }));
+        assert_eq!(openrouter, Usage { input: 100, output: 5, cache_read: 600, cache_write: 300 });
+        let kimi = usage(json!({ "prompt_tokens": 100, "completion_tokens": 5, "cached_tokens": 80 }));
+        assert_eq!(kimi, Usage { input: 20, output: 5, cache_read: 80, cache_write: 0 });
     }
 
     /// Two parallel calls from a server that leaves out `index` and sends the name with every

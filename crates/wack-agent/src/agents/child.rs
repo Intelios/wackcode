@@ -139,6 +139,7 @@ async fn run(child: &Arc<Child>, launch: Launch, control: &Control) -> Result<(S
     let settings = Settings {
         ultra: false,
         ultra_prompt: None,
+        model_name: None,
         commit_attribution: false,
         session_id: Some(ledger_id.clone()),
         ..model.settings.clone()

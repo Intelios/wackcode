@@ -29,7 +29,8 @@
 //!   live too, following the newest words until the reader scrolls up.
 //! - A turn the user has since answered folds all its work behind "Worked for 1m 12s ›" over
 //!   its answer (`Item::Earlier`); the latest turn stays open.
-//! - A call still being written says what is coming ("Writing the plan · 6.4k characters").
+//! - A call still being written says what is coming ("Writing the plan", "Editing a file"), never
+//!   how many characters have come: a count reads as work the model is doing.
 //! - Diffs, output and code are sheets: rounded, a hairline round the code's own ground. A
 //!   reply's code adds a head naming its language, with a copy button.
 //! - The reply is running text in the UI face, with code in mono.
@@ -633,6 +634,8 @@ const BUBBLE_RADIUS: f32 = 20.;
 /// A step's icon, and the space after it.
 const GLYPH: f32 = 14.;
 const GLYPH_GAP: f32 = 8.;
+/// A space in the UI face at its size: between a verb and the words that finish its phrase.
+const WORD_SPACE: f32 = 3.5;
 /// How far an opened group's rows sit in from its line.
 const INDENT: f32 = 20.;
 /// A line about the work, and a row under an opened one.
@@ -1040,8 +1043,17 @@ fn log_row(row: &WorkRow, live: bool, theme: &Theme, handlers: &Handlers) -> Any
             line.cursor_pointer().hover(move |line| line.bg(hover)).on_click(move |_, window, cx| toggle(key.clone(), window, cx))
         })
         .children(row_icon(&row.verb).map(|icon| icon.view(px(GLYPH), if running { theme.accent_text } else { theme.text_faint })))
-        .when(!row.verb.is_empty() && !described, |line| line.child(div().flex_none().typography(Type::Ui).text_color(theme.text_dim).child(verb)))
-        .child(target)
+        // The verb and its words read as one phrase ("Editing a file"): a space between them, not
+        // the wider gap that sets a path or a command apart from its verb.
+        .child(
+            div()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(if matches!(row.target, Target::Words(_)) { WORD_SPACE } else { GLYPH_GAP }))
+                .when(!row.verb.is_empty() && !described, |phrase| phrase.child(div().flex_none().typography(Type::Ui).text_color(theme.text_dim).child(verb)))
+                .child(target),
+        )
         .children(meta)
         .when(inline_pictures, |line| {
             line.child(crate::pictures::Thumbs { pictures: row.pictures.clone(), key: format!("{}-thumbs", row.key).into() })

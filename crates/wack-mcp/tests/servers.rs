@@ -224,6 +224,7 @@ async fn run(hub: &Hub, specs: &[ServerSpec], folder: &Path, steps: Vec<wack_llm
         ultra: false,
         ultra_prompt: None,
         compaction_prompt: None,
+        model_name: None,
         commit_attribution: false,
         session_id: None,
     };

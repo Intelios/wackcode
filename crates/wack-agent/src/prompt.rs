@@ -115,6 +115,15 @@ pub fn co_author_label(model_id: &str) -> String {
     if cleaned.is_empty() { clean_co_author(model_id) } else { cleaned }
 }
 
+/// Who a commit's trailer credits: the model's display name when it has one ("Gemini 4 Carbon",
+/// as the composer shows it), cleaned for the trailer; else the short id.
+pub fn co_author_name(model_id: &str, name: Option<&str>) -> String {
+    match name.map(clean_co_author).filter(|name| !name.is_empty()) {
+        Some(name) => name,
+        None => co_author_label(model_id),
+    }
+}
+
 pub fn co_author_trailer(model: &str) -> String {
     format!("Co-authored-by: {model} (WackCode) <{WACKCODE_COAUTHOR_EMAIL}>")
 }
@@ -484,6 +493,14 @@ mod tests {
         assert!(!guide(folder.path(), "2026-11-14", &[], Some("   ")).contains("Commit attribution"));
         assert!(WACKCODE_COAUTHOR_EMAIL.ends_with("+wackcode-agent[bot]@users.noreply.github.com"));
         assert!(WACKCODE_COAUTHOR_EMAIL.split_once('+').is_some_and(|(id, _)| !id.is_empty() && id.chars().all(|c| c.is_ascii_digit())));
+    }
+
+    #[test]
+    fn co_author_name_prefers_the_display_name() {
+        assert_eq!(co_author_name("google/gemini-4-carbon", Some("Gemini 4 Carbon")), "Gemini 4 Carbon");
+        assert_eq!(co_author_name("google/gemini-4-carbon", Some("  ")), "gemini-4-carbon", "a blank name credits the id");
+        assert_eq!(co_author_name("google/gemini-4-carbon", None), "gemini-4-carbon");
+        assert_eq!(co_author_name("x", Some("Big <model>\n2")), "Big model 2", "cleaned for one trailer line");
     }
 
     #[test]

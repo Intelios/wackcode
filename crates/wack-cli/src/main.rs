@@ -408,6 +408,7 @@ async fn chat_run(store: &Store, connection: Connection, model: Model, effort: O
         ultra: effort.is_ultra(),
         ultra_prompt: prompts.ultra,
         compaction_prompt: prompts.compaction,
+        model_name: None,
         commit_attribution: false,
         session_id: (!stem.is_empty()).then_some(stem.clone()),
     };
@@ -644,6 +645,7 @@ async fn agent(args: &mut Args, folder: &Path) -> Result<ExitCode, String> {
         ultra: effort.is_ultra(),
         ultra_prompt: prompts.ultra.clone(),
         compaction_prompt: prompts.compaction.clone(),
+        model_name: Some(model.label().to_string()),
         commit_attribution: store.git_config().commit_attribution,
         session_id: stem,
     };

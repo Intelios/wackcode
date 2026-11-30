@@ -739,9 +739,10 @@ pub fn thought_time(millis: u64) -> String {
 
 /// "812", "12.4k", "1.2M".
 pub fn count(value: u64) -> String {
+    // Rounded to a tenth first, so 999,960 reads "1M", never "1000k".
     match value {
         0..1000 => value.to_string(),
-        1000..1_000_000 => format!("{:.1}k", value as f64 / 1000.).replace(".0k", "k"),
+        1000..999_950 => format!("{:.1}k", value as f64 / 1000.).replace(".0k", "k"),
         _ => format!("{:.1}M", value as f64 / 1_000_000.).replace(".0M", "M"),
     }
 }
@@ -1635,12 +1636,12 @@ pub fn tool_row(tool: &ToolStep, cwd: &Path, live: bool) -> WorkRow {
 }
 
 /// What a call the model is still writing will be, in words: "Writing the plan", "Writing
-/// retry.rs", "Preparing a command". How much has come follows a long one.
+/// retry.rs", "Preparing a command". Never how much has come: a count of characters reads as
+/// work the model is doing, not as words still arriving.
 fn call_writing_words(tool: &ToolStep, cwd: &Path) -> (&'static str, Target) {
     let writing = tool.writing.as_ref();
     let file = writing.and_then(|writing| writing.path()).map(|path| shown_path(&path, cwd));
-    let size = writing.filter(|writing| writing.chars >= 2_000).map(|writing| format!(" · {} characters", count(writing.chars as u64))).unwrap_or_default();
-    let words = |text: &str| Target::Words(format!("{text}{size}").into());
+    let words = |text: &str| Target::Words(text.to_string().into());
     match tool.name.as_str() {
         wack_core::plan::PLAN_MODE_COMPLETE => ("Writing", words("the plan")),
         "write" => match file {
@@ -2183,11 +2184,9 @@ fn doing(tool: &str, target: &str) -> String {
     }
 }
 
-pub fn tokens(count: u64) -> String {
-    match count {
-        0..1_000 => format!("{count} tokens"),
-        _ => format!("{}k tokens", (count + 500) / 1_000),
-    }
+/// "812 tokens", "31.4k tokens", "2.2M tokens".
+pub fn tokens(value: u64) -> String {
+    format!("{} tokens", count(value))
 }
 
 /// A sub-agent's report as a row of its own: who reported, and the report behind it.
@@ -2602,6 +2601,10 @@ mod tests {
         assert_eq!(count(12_400), "12.4k");
         assert_eq!(count(2_000), "2k");
         assert_eq!(count(1_250_000), "1.2M");
+        assert_eq!(count(999_960), "1M");
+        assert_eq!(tokens(640), "640 tokens");
+        assert_eq!(tokens(31_400), "31.4k tokens");
+        assert_eq!(tokens(2_215_000), "2.2M tokens", "never \"2215k tokens\"");
     }
 
     #[test]
@@ -2807,7 +2810,7 @@ mod tests {
         let live = items(&conversation, Path::new("/w"), &HashSet::new(), 9_000, &mut ReplyCache::default());
         let Some(Item::Work(work)) = live.get(1) else { panic!("{live:?}") };
         assert_eq!(work.rows[0].verb.as_ref(), "Writing");
-        assert!(matches!(&work.rows[0].target, Target::Words(words) if words.as_ref() == "the plan · 3k characters"));
+        assert!(matches!(&work.rows[0].target, Target::Words(words) if words.as_ref() == "the plan"), "no count of characters");
         assert!(matches!(&work.rows[0].meta, Meta::Clock(time) if time.as_ref() == "7s"));
         assert!(matches!(&work.rows[1].target, Target::Code(path) if path.as_ref() == "src/lib.rs"));
     }
@@ -2873,12 +2876,12 @@ mod tests {
         let row = agent_row(&call, Some(&info(Status::Running, false)), true, 49_000);
         let line = row.agent.clone().unwrap();
         assert_eq!((line.id.as_ref(), line.role.as_ref(), line.task.as_ref(), line.state), ("a2", "Explore", "Find the loop", AgentState::Working));
-        assert_eq!(line.words.as_ref(), "Reading theme.rs · 12 tools · 31k tokens · 48s");
+        assert_eq!(line.words.as_ref(), "Reading theme.rs · 12 tools · 31.4k tokens · 48s");
         assert!(matches!(row.meta, Meta::Running));
         assert_eq!(activity(&[row]).as_deref(), Some("Waiting on Explore · Find the loop"));
 
         let done = agent_row(&call, Some(&info(Status::Done, false)), false, 99_000);
-        assert_eq!(done.agent.as_ref().unwrap().words.as_ref(), "12 tools · 31k tokens · 1m 12s");
+        assert_eq!(done.agent.as_ref().unwrap().words.as_ref(), "12 tools · 31.4k tokens · 1m 12s");
         let background = agent_row(&call, Some(&info(Status::Running, true)), false, 2_000);
         assert_eq!(background.agent.unwrap().state, AgentState::Background);
         assert_eq!(tally(&[done]), "1 agent");

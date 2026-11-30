@@ -375,6 +375,7 @@ impl Store {
                 ultra: false,
                 ultra_prompt: None,
                 compaction_prompt: self.prompts().compaction.clone(),
+                model_name: None,
                 commit_attribution: false,
                 session_id: Some(session.to_string()),
             },

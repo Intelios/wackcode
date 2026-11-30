@@ -8,13 +8,18 @@
 //! in whole turns of the cycle, so the last swirl lands exactly where the first shape starts and
 //! the loop has no seam.
 //!
+//! Each mark flies its own tour: which shape it starts on and the order of the rest are shuffled
+//! per mark ([`Tour`]), seeded afresh each launch, so the agent never opens with the same figure
+//! every time. A mark keeps its tour while it lives (its key seeds it), so redrawing never jumps.
+//! Any order loops seamlessly, since every shape is a whole number of turns of the cycle.
+//!
 //! Positions are pure ([`dots`]), so the continuity is tested here; [`mark`] paints them. With
-//! Reduce Motion the flock holds still as the spark, the cycle's start.
+//! Reduce Motion the flock holds still as the spark.
 
 use std::f32::consts::{PI, TAU};
 use std::time::Duration;
 
-use gpui::{Animation, AnimationExt, AnyElement, Bounds, ElementId, Hsla, IntoElement, Styled, point, px, size};
+use gpui::{Animation, AnimationExt, AnyElement, Bounds, ElementId, Hsla, IntoElement, SharedString, Styled, point, px, size};
 
 /// How many dots fly.
 pub const DOTS: usize = 9;
@@ -94,20 +99,60 @@ fn shape(shape: usize, i: usize, time: f32) -> Dot {
     }
 }
 
-/// Where every dot is at `time` seconds (any time: the cycle repeats).
+/// The order a mark flies its shapes in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tour([usize; SHAPES]);
+
+impl Tour {
+    /// The spark first, then the rest as listed: the still mark's tour.
+    pub const PLAIN: Tour = Tour([0, 1, 2, 3, 4, 5]);
+
+    /// A shuffled tour from `seed` (a Fisher–Yates shuffle driven by SplitMix64).
+    pub fn shuffled(seed: u64) -> Tour {
+        let mut state = seed;
+        let mut next = || {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        let mut order = Tour::PLAIN.0;
+        for last in (1..SHAPES).rev() {
+            order.swap(last, (next() % (last as u64 + 1)) as usize);
+        }
+        Tour(order)
+    }
+
+    /// The tour for the mark called `key`: its own, for as long as the app runs.
+    fn for_key(key: &str) -> Tour {
+        use std::hash::{BuildHasher, Hasher};
+        static LAUNCH: std::sync::OnceLock<std::collections::hash_map::RandomState> = std::sync::OnceLock::new();
+        let mut hasher = LAUNCH.get_or_init(Default::default).build_hasher();
+        hasher.write(key.as_bytes());
+        Tour::shuffled(hasher.finish())
+    }
+}
+
+/// Where every dot is at `time` seconds (any time: the cycle repeats) on the plain tour.
 pub fn dots(time: f32) -> [Dot; DOTS] {
+    dots_on(Tour::PLAIN, time)
+}
+
+/// Where every dot is at `time` seconds, flying the shapes in `tour`'s order.
+pub fn dots_on(tour: Tour, time: f32) -> [Dot; DOTS] {
     let time = time.rem_euclid(CYCLE);
     let segment = HOLD + MORPH;
     let at = ((time / segment) as usize).min(SHAPES - 1);
     let into = time - at as f32 * segment;
     std::array::from_fn(|i| {
-        let here = shape(at, i, time);
+        let here = shape(tour.0[at], i, time);
         if into < HOLD {
             return here;
         }
         let t = ((into - HOLD) / MORPH).clamp(0., 1.);
         let eased = t * t * t * (t * (t * 6. - 15.) + 10.);
-        let next = shape((at + 1) % SHAPES, i, time);
+        let next = shape(tour.0[(at + 1) % SHAPES], i, time);
         let mix = |a: f32, b: f32| a + (b - a) * eased;
         let (x, y) = (mix(here.x, next.x), mix(here.y, next.y));
         // The gust: the flock turns about its middle as it changes, not at all at either end.
@@ -117,14 +162,14 @@ pub fn dots(time: f32) -> [Dot; DOTS] {
     })
 }
 
-/// The flock at `time`, painted in `colour` in a [`MARK`]-point square.
-fn painted(time: f32, colour: Hsla) -> gpui::Canvas<()> {
+/// The flock at `time` on `tour`, painted in `colour` in a [`MARK`]-point square.
+fn painted(tour: Tour, time: f32, colour: Hsla) -> gpui::Canvas<()> {
     gpui::canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {
             let middle = bounds.center();
             let reach = MARK / 2. - DOT;
-            for dot in dots(time) {
+            for dot in dots_on(tour, time) {
                 let radius = DOT * dot.size;
                 let at = point(middle.x + px(dot.x * reach - radius), middle.y + px(dot.y * reach - radius));
                 let circle = Bounds::new(at, size(px(radius * 2.), px(radius * 2.)));
@@ -136,13 +181,15 @@ fn painted(time: f32, colour: Hsla) -> gpui::Canvas<()> {
     .size(px(MARK))
 }
 
-/// The working mark, flocking; `still` (Reduce Motion) holds it as the spark.
-pub fn mark(id: impl Into<ElementId>, colour: Hsla, still: bool) -> AnyElement {
+/// The working mark, flocking on its own tour (seeded by `key`); `still` (Reduce Motion) holds
+/// it as the spark.
+pub fn mark(key: SharedString, colour: Hsla, still: bool) -> AnyElement {
     if still {
-        return painted(0., colour).into_any_element();
+        return painted(Tour::PLAIN, 0., colour).into_any_element();
     }
-    painted(0., colour)
-        .with_animation(id, Animation::new(Duration::from_secs_f32(CYCLE)).repeat(), move |_, t| painted(t * CYCLE, colour))
+    let tour = Tour::for_key(&key);
+    painted(tour, 0., colour)
+        .with_animation(ElementId::Name(key), Animation::new(Duration::from_secs_f32(CYCLE)).repeat(), move |_, t| painted(tour, t * CYCLE, colour))
         .into_any_element()
 }
 
@@ -178,6 +225,29 @@ mod tests {
                 assert!(dot.size > 0. && dot.size <= 1. && dot.light > 0. && dot.light <= 1., "{dot:?} at {time}s");
             }
             time += 0.01;
+        }
+    }
+
+    #[test]
+    fn every_tour_flies_each_shape_once_and_never_jumps() {
+        let tours: Vec<Tour> = (0..64).map(Tour::shuffled).collect();
+        for tour in &tours {
+            let mut seen = tour.0;
+            seen.sort_unstable();
+            assert_eq!(seen, Tour::PLAIN.0, "{tour:?}");
+        }
+        let firsts: std::collections::HashSet<usize> = tours.iter().map(|tour| tour.0[0]).collect();
+        assert!(firsts.len() >= 4, "tours open on different shapes: {firsts:?}");
+        for tour in tours.iter().take(8) {
+            let step = 0.004;
+            let mut before = dots_on(*tour, 0.);
+            let mut time = step;
+            while time <= CYCLE + step {
+                let now = dots_on(*tour, time);
+                assert!(apart(&before, &now) < 0.06, "{tour:?} jumps at {time}s");
+                before = now;
+                time += step;
+            }
         }
     }
 

@@ -172,6 +172,7 @@ impl Store {
                 ultra: resolved.effort.is_ultra(),
                 ultra_prompt: prompts.ultra.clone(),
                 compaction_prompt: prompts.compaction.clone(),
+                model_name: Some(resolved.model.label().to_string()),
                 commit_attribution: self.git_config().commit_attribution,
                 session_id: Some(chat.id.clone()),
             },
@@ -223,6 +224,7 @@ impl Store {
                 ultra: resolved.effort.is_ultra(),
                 ultra_prompt: prompts.ultra.clone(),
                 compaction_prompt: prompts.compaction.clone(),
+                model_name: None,
                 commit_attribution: false,
                 session_id: Some(chat.id.clone()),
             },
@@ -555,6 +557,7 @@ mod tests {
                 ultra: false,
                 ultra_prompt: None,
                 compaction_prompt: None,
+                model_name: None,
                 commit_attribution: false,
                 session_id: None,
             },
@@ -919,7 +922,7 @@ mod tests {
                     name: "Testing".into(),
                     format: wack_llm::WireFormat::OpenaiChat,
                     base_url: "https://example.invalid/v1".into(),
-                    models: vec![crate::Model::new("zai-org/GLM-5.3-Flash", None)],
+                    models: vec![crate::Model { name: Some("GLM 5.3 Flash".into()), ..crate::Model::new("zai-org/GLM-5.3-Flash", None) }],
                 },
                 "k",
             )
@@ -929,7 +932,9 @@ mod tests {
             .create_chat(&project.id, "Commit", crate::ModelChoice::default(), AgentMode::Build, None)
             .unwrap();
 
-        assert!(store.run_setup(&chat).unwrap().settings.commit_attribution);
+        let setup = store.run_setup(&chat).unwrap();
+        assert!(setup.settings.commit_attribution);
+        assert_eq!(setup.settings.model_name.as_deref(), Some("GLM 5.3 Flash"), "commits credit the model's display name");
         store.set_git_config(crate::GitConfig { commit_attribution: false }).unwrap();
         assert!(!store.run_setup(&chat).unwrap().settings.commit_attribution);
     }

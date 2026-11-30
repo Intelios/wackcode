@@ -92,6 +92,9 @@ impl Profile {
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub model: String,
+    /// What the app calls the model (Settings › Providers' display name, else the short id): the
+    /// name the commit trailer credits, as the user sees it. `None` credits the id.
+    pub model_name: Option<String>,
     pub effort: Option<Effort>,
     /// The most the model may write in one reply, when known (Settings › Providers' Max output).
     /// It caps whatever a request asks for and is never sent on its own.
@@ -373,7 +376,7 @@ impl Agent {
         let mut system = if profile.chat {
             prompt::chat_system(&profile.prompt, &prompt::today(), &specs)
         } else {
-            let co_author = settings.commit_attribution.then(|| prompt::co_author_label(&settings.model));
+            let co_author = settings.commit_attribution.then(|| prompt::co_author_name(&settings.model, settings.model_name.as_deref()));
             prompt::system(&profile.prompt, &cwd, &prompt::today(), &specs, co_author.as_deref())
         };
         if settings.ultra {
@@ -1102,6 +1105,7 @@ mod tests {
                 ultra,
                 ultra_prompt: None,
                 compaction_prompt: None,
+                model_name: None,
                 commit_attribution: false,
                 session_id: None,
             };
@@ -1233,6 +1237,7 @@ mod tests {
             ultra: false,
             ultra_prompt: None,
             compaction_prompt: None,
+            model_name: None,
             commit_attribution: false,
             session_id: None,
         };
@@ -1946,6 +1951,7 @@ mod tests {
             ultra: false,
             ultra_prompt: None,
             compaction_prompt: None,
+            model_name: None,
             commit_attribution: false,
             session_id: None,
         };
@@ -2246,6 +2252,7 @@ mod tests {
                 ultra: false,
                 ultra_prompt: None,
                 compaction_prompt: None,
+                model_name: None,
                 commit_attribution: false,
                 session_id: None,
             };
@@ -2466,6 +2473,7 @@ mod tests {
                 ultra: false,
                 ultra_prompt: None,
                 compaction_prompt: None,
+                model_name: None,
                 commit_attribution: attribution,
                 session_id: None,
             };

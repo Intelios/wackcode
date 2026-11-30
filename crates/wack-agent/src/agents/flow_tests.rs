@@ -59,6 +59,7 @@ fn settings(model: &str) -> Settings {
         ultra: false,
         ultra_prompt: None,
         compaction_prompt: None,
+        model_name: None,
         commit_attribution: false,
         session_id: None,
     }

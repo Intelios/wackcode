@@ -287,7 +287,7 @@ impl Tool for AgentTool {
                 messages: context.seen.messages.to_vec(),
                 loaded: context.seen.loaded.to_vec(),
                 registry: registry.clone(),
-                settings: model.settings.clone(),
+                settings: Box::new(model.settings.clone()),
                 call_id: context.call_id.clone(),
                 directive: if shared.setup.team() { format!("{}\n\n{brief}", team::COPY_LINE) } else { brief },
             }

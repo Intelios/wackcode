@@ -51,6 +51,7 @@ pub mod pictures;
 pub mod pixel_scroll;
 pub mod plan_card;
 pub mod prompts_page;
+pub mod rail;
 pub mod question;
 pub mod rewind;
 pub mod ring;

@@ -80,7 +80,7 @@ pub(crate) enum Start {
     /// A copy of the parent's conversation, sent with exactly the parent's instructions, tools
     /// and settings so the prompt cache holds. The copy ends with the parent's open calls
     /// answered and the directive.
-    Copy { system: Vec<SystemPart>, messages: Vec<Message>, loaded: Vec<String>, registry: Arc<Registry>, settings: Settings, call_id: String, directive: String },
+    Copy { system: Vec<SystemPart>, messages: Vec<Message>, loaded: Vec<String>, registry: Arc<Registry>, settings: Box<Settings>, call_id: String, directive: String },
 }
 
 /// What a child is started with.
@@ -176,7 +176,7 @@ async fn run(child: &Arc<Child>, launch: Launch, control: &Control) -> Result<(S
                 session.push(message, None)?;
             }
             session.push(answer_open_calls(opening.as_ref(), &call_id, &directive), None)?;
-            let agent = Agent::new(model.provider.clone(), registry, session, &Profile::code(), settings).with_system(system);
+            let agent = Agent::new(model.provider.clone(), registry, session, &Profile::code(), *settings).with_system(system);
             (agent, None)
         }
     };

@@ -133,6 +133,8 @@ const WELCOME_WIDTH: f32 = 560.;
 const FRESH_ROW_MS: u64 = 2_500;
 /// How far the transcript's text fades as it scrolls out under the title strip.
 const TOP_FADE: Pixels = px(24.);
+/// How far the rail stands in from the chat's right edge and below its header.
+const RAIL_INSET: f32 = 10.;
 
 #[derive(Clone, Debug)]
 pub struct ProjectInfo {
@@ -1382,7 +1384,23 @@ impl Render for Shell {
                         _ => None,
                     };
                     let veil = over_picture.then_some(theme.reading_veil);
-                    chat(body, composer, header, narrow, transcript_height, cx.reduce_motion(), jump, veil, launch).into_any_element()
+                    // The rail down the chat's right edge: where the reader is, the user's messages.
+                    let rail = match &body {
+                        Body::Live(session, list) => {
+                            let chat = session.read(cx);
+                            crate::rail::read(list, chat.items(), &chat.rail()).map(|reading| crate::rail::view(reading, Some(list.clone()), chat.items().len(), chat.rail(), &theme))
+                        }
+                        // A scene: drawn as at the end of the chat.
+                        Body::Items(items) | Body::Prompted(items, _) if items.len() > 3 => Some(crate::rail::view(
+                            crate::rail::reading_at(None, items.len().saturating_sub(2) as f32, &crate::rail::prompts(items)),
+                            None,
+                            items.len(),
+                            Default::default(),
+                            &theme,
+                        )),
+                        _ => None,
+                    };
+                    chat(body, composer, header, narrow, transcript_height, cx.reduce_motion(), jump, veil, launch, rail).into_any_element()
                 },
             ),
             Screen::Settings(data) => {
@@ -4317,6 +4335,7 @@ fn chat(
     jump: Option<(ListState, bool)>,
     veil: Option<Hsla>,
     launch: Option<Launch>,
+    rail: Option<gpui::AnyElement>,
 ) -> impl IntoElement {
     // An open question may take more of the chat: answering it is what the chat waits on.
     let kept = if composer.question.is_some() { TRANSCRIPT_KEPT / 3. } else { TRANSCRIPT_KEPT };
@@ -4399,6 +4418,8 @@ fn chat(
                 .top(px(24. * (1. - words_in)))
                 .opacity(words_in)
                 .child(faded(transcript, TOP_FADE, DOCK_FADE))
+                // Outside the column, at the chat's right edge, clear of the header and composer.
+                .children(rail.map(|rail| div().absolute().top(px(RAIL_INSET)).bottom(DOCK_FADE + px(6.)).right(px(RAIL_INSET)).w(px(crate::rail::WIDTH)).child(rail)))
                 .when_some(jump, |area, (list, coming)| area.child(jump_pill(list, coming))),
         )
         .child(

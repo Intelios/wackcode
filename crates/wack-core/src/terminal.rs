@@ -116,7 +116,7 @@ pub struct Snapshot {
     pub selection_end: Option<(usize, usize)>,
 }
 
-/// The modes that change what keys and pastes send.
+/// The modes that change what keys, pastes and the mouse send.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Modes {
     /// Arrow keys send `ESC O A` rather than `ESC [ A`.
@@ -124,6 +124,75 @@ pub struct Modes {
     pub bracketed_paste: bool,
     /// A full-screen program (an editor, a pager) is showing; there is no scrollback.
     pub alt_screen: bool,
+    /// What the program asked to be told about the mouse.
+    pub mouse: MouseReporting,
+    /// Mouse reports in SGR form (`ESC [ < b ; x ; y M`), which has no size limit.
+    pub mouse_sgr: bool,
+    /// Mouse reports with UTF-8 coordinates, for screens wider than 223 cells.
+    pub mouse_utf8: bool,
+    /// The wheel moves a full-screen program's cursor when it asks for no mouse reports.
+    pub alternate_scroll: bool,
+}
+
+/// What a program asked to be told about the mouse (xterm's modes 1000, 1002 and 1003).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MouseReporting {
+    #[default]
+    Off,
+    /// Presses, releases and the wheel.
+    Clicks,
+    /// Those, and moves while a button is held.
+    Drags,
+    /// Those, and every move.
+    Motion,
+}
+
+/// A link on screen: where it points and the cells it covers, one `(row, first column, end
+/// column)` span per screen row (a URL can wrap onto the next row).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Link {
+    pub url: String,
+    pub spans: Vec<(usize, usize, usize)>,
+}
+
+/// The char range of the web address in `text` that covers char `at`: `http://` or `https://`
+/// up to whitespace or a quote or bracket that cannot be part of one, less trailing punctuation
+/// and any closing bracket the address did not open.
+pub fn url_around(text: &[char], at: usize) -> Option<std::ops::Range<usize>> {
+    let ends_url = |c: char| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '\'' | '`' | '{' | '}' | '|' | '^');
+    let mut start = 0;
+    while start < text.len() {
+        let rest: String = text[start..text.len().min(start + 8)].iter().collect();
+        let scheme = if rest.starts_with("https://") {
+            8
+        } else if rest.starts_with("http://") {
+            7
+        } else {
+            start += 1;
+            continue;
+        };
+        let mut end = start + scheme;
+        while end < text.len() && !ends_url(text[end]) {
+            end += 1;
+        }
+        // Trailing punctuation belongs to the sentence, and a closing bracket only to an address
+        // that opened one.
+        while let Some(&last) = text.get(end.saturating_sub(1)).filter(|_| end > start + scheme) {
+            let unopened = |open: char, close: char| {
+                last == close && text[start..end].iter().filter(|&&c| c == open).count() < text[start..end].iter().filter(|&&c| c == close).count()
+            };
+            if matches!(last, '.' | ',' | ';' | ':' | '!' | '?') || unopened('(', ')') || unopened('[', ']') {
+                end -= 1;
+            } else {
+                break;
+            }
+        }
+        if end > start + scheme && (start..end).contains(&at) {
+            return Some(start..end);
+        }
+        start = end.max(start + 1);
+    }
+    None
 }
 
 /// How a selection grows from where it starts.
@@ -323,7 +392,82 @@ impl Screen {
             app_cursor: mode.contains(TermMode::APP_CURSOR),
             bracketed_paste: mode.contains(TermMode::BRACKETED_PASTE),
             alt_screen: mode.contains(TermMode::ALT_SCREEN),
+            mouse: if mode.contains(TermMode::MOUSE_MOTION) {
+                MouseReporting::Motion
+            } else if mode.contains(TermMode::MOUSE_DRAG) {
+                MouseReporting::Drags
+            } else if mode.contains(TermMode::MOUSE_REPORT_CLICK) {
+                MouseReporting::Clicks
+            } else {
+                MouseReporting::Off
+            },
+            mouse_sgr: mode.contains(TermMode::SGR_MOUSE),
+            mouse_utf8: mode.contains(TermMode::UTF8_MOUSE),
+            alternate_scroll: mode.contains(TermMode::ALTERNATE_SCROLL),
         }
+    }
+
+    /// The link at a cell on screen: a program's own hyperlink (OSC 8), or a web address written
+    /// out, followed across the rows it wraps over.
+    pub fn link_at(&self, row: usize, column: usize) -> Option<Link> {
+        let term = self.term.lock();
+        let point = screen_point(&term, row, column);
+        let offset = term.grid().display_offset() as i32;
+        let rows = term.screen_lines() as i32;
+        let on_screen = |line: Line| (0..rows).contains(&(line.0 + offset)).then(|| (line.0 + offset) as usize);
+        let last_column = term.grid().last_column();
+        let wraps = |line: Line| term.grid()[line][last_column].flags.contains(Flags::WRAPLINE);
+
+        if let Some(hyperlink) = term.grid()[point].hyperlink() {
+            // The cells around it that carry the same link, on the rows that show.
+            let same = |line: Line, column: usize| term.grid()[line][Column(column)].hyperlink().is_some_and(|other| other == hyperlink);
+            let columns = term.columns();
+            let (mut first, mut end) = (point.column.0, point.column.0 + 1);
+            while first > 0 && same(point.line, first - 1) {
+                first -= 1;
+            }
+            while end < columns && same(point.line, end) {
+                end += 1;
+            }
+            let spans = on_screen(point.line).map(|row| vec![(row, first, end)]).unwrap_or_default();
+            return Some(Link { url: hyperlink.uri().to_string(), spans });
+        }
+
+        // The whole logical line, as chars, with the cell each came from.
+        let (top, bottom) = (term.grid().topmost_line(), term.grid().bottommost_line());
+        let mut first = point.line;
+        while first > top && wraps(first - 1) {
+            first -= 1;
+        }
+        let mut chars = Vec::new();
+        let mut cells = Vec::new();
+        let mut line = first;
+        loop {
+            for column in 0..term.columns() {
+                let cell = &term.grid()[line][Column(column)];
+                if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                chars.push(cell.c);
+                cells.push((line, column));
+            }
+            if line >= bottom || !wraps(line) {
+                break;
+            }
+            line += 1;
+        }
+        let at = cells.iter().position(|&(line, column)| line == point.line && column >= point.column.0)?;
+        let range = url_around(&chars, at)?;
+        let url: String = chars[range.clone()].iter().collect();
+        let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+        for &(line, column) in &cells[range] {
+            let Some(row) = on_screen(line) else { continue };
+            match spans.last_mut() {
+                Some((last_row, _, end)) if *last_row == row => *end = column + 1,
+                _ => spans.push((row, column, column + 1)),
+            }
+        }
+        Some(Link { url, spans })
     }
 
     /// Starts a selection at a cell on screen; `right_half` is which half of the cell was hit.
@@ -473,6 +617,11 @@ impl Terminal {
 
     pub fn modes(&self) -> Modes {
         self.screen.modes()
+    }
+
+    /// The link at a cell on screen, if there is one ([`Screen::link_at`]).
+    pub fn link_at(&self, row: usize, column: usize) -> Option<Link> {
+        self.screen.link_at(row, column)
     }
 
     /// Starts a selection at a cell on screen; `right_half` is which half of the cell was hit.
@@ -738,6 +887,49 @@ mod tests {
         terminal.resize(20, 8, (8, 16));
         let resized = terminal.snapshot();
         assert_eq!((resized.columns, resized.rows), (20, 8));
+    }
+
+    #[test]
+    fn a_web_address_is_found_without_the_sentence_around_it() {
+        let find = |text: &str, at: usize| {
+            let chars: Vec<char> = text.chars().collect();
+            url_around(&chars, at).map(|range| chars[range].iter().collect::<String>())
+        };
+        assert_eq!(find("see https://example.com/a?b=1.", 8).as_deref(), Some("https://example.com/a?b=1"));
+        assert_eq!(find("(at http://x.dev/wiki/Rust_(language)).", 6).as_deref(), Some("http://x.dev/wiki/Rust_(language)"));
+        assert_eq!(find("<https://a.io/x>", 3).as_deref(), Some("https://a.io/x"));
+        assert_eq!(find("open \"https://a.io\" now", 10).as_deref(), Some("https://a.io"));
+        assert_eq!(find("see https://example.com", 2), None, "not on the address");
+        assert_eq!(find("https:// alone", 2), None, "a scheme with nothing after it");
+        assert_eq!(find("ftp://files.example", 3), None);
+        assert_eq!(find("a https://one.io b https://two.io", 22).as_deref(), Some("https://two.io"));
+    }
+
+    #[test]
+    fn links_are_found_across_wrapped_rows_and_from_programs_hyperlinks() {
+        let terminal = Terminal::replay(20, 4, b"go to https://example.com/some/long/path now");
+        let link = terminal.link_at(1, 3).expect("a wrapped address is one link");
+        assert_eq!(link.url, "https://example.com/some/long/path");
+        assert_eq!(link.spans, vec![(0, 6, 20), (1, 0, 20)]);
+        assert_eq!(terminal.link_at(2, 1), None, "the word after it");
+        assert_eq!(terminal.link_at(0, 2), None);
+
+        let hyperlinked = Terminal::replay(20, 2, b"a \x1b]8;;https://docs.rs/x\x1b\\the docs\x1b]8;;\x1b\\ b");
+        let link = hyperlinked.link_at(0, 4).expect("an OSC 8 hyperlink");
+        assert_eq!(link.url, "https://docs.rs/x");
+        assert_eq!(link.spans, vec![(0, 2, 10)]);
+        assert_eq!(hyperlinked.link_at(0, 11), None);
+    }
+
+    #[test]
+    fn mouse_modes_follow_what_the_program_asks_for() {
+        let modes = |bytes: &[u8]| Terminal::replay(10, 2, bytes).modes();
+        assert_eq!(modes(b"").mouse, MouseReporting::Off);
+        assert_eq!(modes(b"\x1b[?1000h").mouse, MouseReporting::Clicks);
+        assert_eq!(modes(b"\x1b[?1002h").mouse, MouseReporting::Drags);
+        let all = modes(b"\x1b[?1003h\x1b[?1006h");
+        assert_eq!((all.mouse, all.mouse_sgr), (MouseReporting::Motion, true));
+        assert_eq!(modes(b"\x1b[?1003h\x1b[?1003l").mouse, MouseReporting::Off);
     }
 
     #[test]

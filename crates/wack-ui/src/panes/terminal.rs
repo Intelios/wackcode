@@ -14,17 +14,24 @@
 //! - Selecting output raises a floating "Add to draft" pill above the selection's end row (never
 //!   while dragging, so it never steals mouse-up), and right-clicking opens a context menu with
 //!   Copy, Add selection to draft, Paste, Select all, Clear screen, and Restart shell.
-//! - Not yet: IME composition, mouse reporting to programs, and links.
+//! - Text comes from the input method (`EntityInputHandler`), so dead keys and input methods
+//!   compose: what is being composed shows at the cursor, and only what is committed reaches
+//!   the shell. `key_down` sends every other key itself, and never text, so nothing goes twice.
+//! - A program that asks for the mouse (vim, htop, tmux) gets its clicks, drags, moves and wheel
+//!   in the form it asked for; ⇧ keeps the mouse the user's, to select or for the menu.
+//! - ⌘ over a web address (or a program's OSC 8 hyperlink) underlines it, and ⌘-click opens it
+//!   in the browser. Only `http` and `https` links open.
 
-use std::{path::PathBuf, time::Duration};
+use std::{ops::Range, path::PathBuf, time::Duration};
 
 use futures::{StreamExt, channel::mpsc};
 use gpui::{
-    AnchoredPositionMode, App, Bounds, ClipboardItem, Context, Entity, FocusHandle, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollWheelEvent, SharedString, Task, Window, anchored, canvas,
-    deferred, div, point, prelude::*, px,
+    AnchoredPositionMode, App, Bounds, ClipboardItem, Context, ElementInputHandler, Entity, EntityInputHandler,
+    FocusHandle, KeyDownEvent, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, ScrollWheelEvent, SharedString, Task, UTF16Selection, Window, anchored, canvas,
+    deferred, div, point, prelude::*, px, size,
 };
-use wack_core::terminal::{SelectionKind, Terminal, TerminalEvent};
+use wack_core::terminal::{Link, MouseReporting, SelectionKind, Terminal, TerminalEvent};
 
 pub use crate::panes::grid::TERMINAL_CONTEXT;
 use crate::{
@@ -33,7 +40,7 @@ use crate::{
     motion,
     panes::{
         PaneId,
-        grid::{self, Grid, PADDING_X, PADDING_Y, Prepared},
+        grid::{self, Grid, Mouse, PADDING_X, PADDING_Y, Prepared},
     },
     tags::Tag,
     text_field,
@@ -73,6 +80,19 @@ pub struct TerminalPane {
     notice: Option<SharedString>,
     /// Selection to re-apply after a fixture terminal resizes on its first layout pass.
     fixture_selection: Option<((usize, usize), (usize, usize))>,
+    /// The link a fixture shows hovered, by the text it starts with.
+    fixture_link: Option<&'static str>,
+    /// What the input method is composing, not yet sent.
+    marked: Option<String>,
+    /// Where the cursor was last drawn, for the input method's candidate window.
+    cursor: Option<(usize, usize)>,
+    /// The link under the pointer while ⌘ is held.
+    link: Option<Link>,
+    /// Where the pointer last was over the pane.
+    pointer: Option<Point<Pixels>>,
+    /// The button a program was told went down, and the cell it was last told of.
+    reporting: Option<u8>,
+    reported_cell: Option<(usize, usize)>,
 }
 
 impl TerminalPane {
@@ -94,6 +114,13 @@ impl TerminalPane {
             menu: None,
             notice: None,
             fixture_selection: None,
+            fixture_link: None,
+            marked: None,
+            cursor: None,
+            link: None,
+            pointer: None,
+            reporting: None,
+            reported_cell: None,
         }
     }
 
@@ -120,6 +147,29 @@ impl TerminalPane {
     pub fn with_menu(mut self, position: Point<Pixels>) -> Self {
         self.menu = Some(position);
         self
+    }
+
+    /// Shows `text` as an input method's composition at the cursor, for gallery scenes.
+    pub fn with_marked(mut self, text: &str) -> Self {
+        self.marked = Some(text.into());
+        self
+    }
+
+    /// Shows the link that starts with `text` as if ⌘ were held over it, for gallery scenes.
+    pub fn with_link(mut self, text: &'static str) -> Self {
+        self.fixture_link = Some(text);
+        self.find_fixture_link();
+        self
+    }
+
+    fn find_fixture_link(&mut self) {
+        let (Some(text), Some(terminal)) = (self.fixture_link, &self.terminal) else { return };
+        let snapshot = terminal.snapshot();
+        self.link = snapshot.lines.iter().enumerate().find_map(|(row, line)| {
+            let chars: String = line.iter().map(|cell| cell.character).collect();
+            let at = chars.find(text)?;
+            terminal.link_at(row, chars[..at].chars().count())
+        });
     }
 
     /// Shows a refusal notice in the top-right corner, for gallery scenes.
@@ -150,6 +200,7 @@ impl TerminalPane {
                 terminal.select_from(start.0, start.1, false, SelectionKind::Characters);
                 terminal.select_to(end.0, end.1, true);
             }
+            self.find_fixture_link();
             return;
         }
         if self.fixture || self.exited.is_some() {
@@ -296,9 +347,50 @@ impl TerminalPane {
         let Some(app_cursor) = self.terminal.as_ref().map(|terminal| terminal.modes().app_cursor) else {
             return;
         };
-        if let Some(bytes) = grid::encode(keystroke, app_cursor) {
+        // Text is left to the input method, which hands it to `replace_text_in_range`.
+        if let Some(bytes) = grid::encode_key(keystroke, app_cursor) {
             self.write(bytes, cx);
             cx.stop_propagation();
+        }
+    }
+
+    /// Whether a click or move is the program's: it asked for the mouse, and neither ⇧ (to
+    /// select) nor ⌘ (to open a link) is held.
+    fn program_has_mouse(&self, modifiers: Modifiers) -> bool {
+        !modifiers.shift
+            && !modifiers.platform
+            && self.exited.is_none()
+            && self.terminal.as_ref().is_some_and(|terminal| terminal.modes().mouse != MouseReporting::Off)
+    }
+
+    /// Tells the program of a mouse event at `position`, if it asked to be told of that kind.
+    fn report(&mut self, event: Mouse, modifiers: Modifiers, position: Point<Pixels>) {
+        let (Some(terminal), Some(grid)) = (&self.terminal, self.grid) else { return };
+        let (row, column, _) = grid.cell_at(position);
+        self.reported_cell = Some((row, column));
+        if let Some(bytes) = grid::mouse_report(event, modifiers, (row, column), terminal.modes()) {
+            terminal.write(bytes);
+        }
+    }
+
+    /// Follows the pointer and ⌘ to the link under it, if any.
+    fn hover_link(&mut self, position: Point<Pixels>, modifiers: Modifiers, cx: &mut Context<Self>) {
+        let link = (modifiers.platform && self.bounds.is_some_and(|bounds| bounds.contains(&position)))
+            .then(|| {
+                let (terminal, grid) = (self.terminal.as_ref()?, self.grid?);
+                let (row, column, _) = grid.cell_at(position);
+                terminal.link_at(row, column).filter(|link| openable(&link.url))
+            })
+            .flatten();
+        if link != self.link {
+            self.link = link;
+            cx.notify();
+        }
+    }
+
+    fn modifiers_changed(&mut self, event: &ModifiersChangedEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pointer) = self.pointer {
+            self.hover_link(pointer, event.modifiers, cx);
         }
     }
 
@@ -306,6 +398,20 @@ impl TerminalPane {
         window.focus(&self.focus, cx);
         self.menu = None;
         self.notice = None;
+        if event.modifiers.platform {
+            self.hover_link(event.position, event.modifiers, cx);
+            if let Some(link) = self.link.take() {
+                cx.open_url(&link.url);
+                cx.notify();
+                return;
+            }
+        }
+        if self.program_has_mouse(event.modifiers) {
+            self.report(Mouse::Press(0), event.modifiers, event.position);
+            self.reporting = Some(0);
+            cx.notify();
+            return;
+        }
         let (Some(terminal), Some(grid)) = (&self.terminal, self.grid) else {
             cx.notify();
             return;
@@ -328,6 +434,12 @@ impl TerminalPane {
     fn right_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         // Keep the terminal's focus and current selection alive for Copy / Add selection to draft.
         window.focus(&self.focus, cx);
+        if self.program_has_mouse(event.modifiers) {
+            self.report(Mouse::Press(2), event.modifiers, event.position);
+            self.reporting = Some(2);
+            cx.stop_propagation();
+            return;
+        }
         self.selecting = false;
         self.notice = None;
         self.menu = Some(event.position);
@@ -335,7 +447,30 @@ impl TerminalPane {
         cx.notify();
     }
 
+    fn middle_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        if self.program_has_mouse(event.modifiers) {
+            self.report(Mouse::Press(1), event.modifiers, event.position);
+            self.reporting = Some(1);
+        }
+    }
+
     fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.pointer = Some(event.position);
+        self.hover_link(event.position, event.modifiers, cx);
+        let cell = self.grid.map(|grid| {
+            let (row, column, _) = grid.cell_at(event.position);
+            (row, column)
+        });
+        if let Some(button) = self.reporting {
+            if cell != self.reported_cell {
+                self.report(Mouse::Drag(button), event.modifiers, event.position);
+            }
+            return;
+        }
+        if event.pressed_button.is_none() && self.program_has_mouse(event.modifiers) && cell != self.reported_cell {
+            self.report(Mouse::Move, event.modifiers, event.position);
+        }
         if !self.selecting || event.pressed_button != Some(MouseButton::Left) {
             self.selecting = false;
             return;
@@ -347,7 +482,26 @@ impl TerminalPane {
         }
     }
 
-    fn mouse_up(&mut self, _: &gpui::MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+    /// A button let go, over the pane or not: the program that was told it went down is told it
+    /// came up.
+    fn button_up(&mut self, event: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        let button = match event.button {
+            MouseButton::Left => 0,
+            MouseButton::Middle => 1,
+            MouseButton::Right => 2,
+            _ => return,
+        };
+        if self.reporting == Some(button) {
+            self.reporting = None;
+            self.report(Mouse::Release(button), event.modifiers, event.position);
+        }
+    }
+
+    fn mouse_up(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reporting.is_some() {
+            self.button_up(event, window, cx);
+            return;
+        }
         if self.selecting {
             self.selecting = false;
             cx.notify();
@@ -363,7 +517,14 @@ impl TerminalPane {
             return;
         }
         let modes = terminal.modes();
-        if modes.alt_screen {
+        if self.program_has_mouse(event.modifiers) {
+            let wheel = if lines > 0 { Mouse::WheelUp } else { Mouse::WheelDown };
+            for _ in 0..lines.unsigned_abs() {
+                self.report(wheel, event.modifiers, event.position);
+            }
+            return;
+        }
+        if modes.alt_screen && modes.alternate_scroll {
             let arrow = match (lines > 0, modes.app_cursor) {
                 (true, true) => "\x1bOA",
                 (true, false) => "\x1b[A",
@@ -555,6 +716,8 @@ impl Render for TerminalPane {
         let theme = Theme::get(cx).clone();
         let focused = self.focus.is_focused(window);
         let pane = cx.entity();
+        // A fixture has no shell to type into.
+        let input = (!self.fixture).then(|| (self.focus.clone(), pane.clone()));
         let ended = self.exited.map(|code| match code {
             Some(0) | None => "The shell ended. Press ↩ for a new one.".to_string(),
             Some(code) => format!("The shell ended with code {code}. Press ↩ for a new one."),
@@ -580,13 +743,26 @@ impl Render for TerminalPane {
             .on_action(cx.listener(|pane, _: &text_field::Paste, _, cx| pane.paste(cx)))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::right_mouse_down))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::middle_mouse_down))
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::button_up))
+            .on_mouse_up(MouseButton::Middle, cx.listener(Self::button_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::button_up))
+            .on_mouse_up_out(MouseButton::Right, cx.listener(Self::button_up))
+            .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::button_up))
+            .on_modifiers_changed(cx.listener(Self::modifiers_changed))
             .on_scroll_wheel(cx.listener(Self::scroll_wheel))
+            .when(self.link.is_some(), |pane| pane.cursor_pointer())
             .child(
                 canvas(
                     move |bounds, window, cx| prepare(&pane, bounds, focused, window, cx),
-                    move |_, prepared, window, cx| grid::paint(prepared, window, cx),
+                    move |bounds, prepared, window, cx| {
+                        if let Some(input) = input {
+                            window.handle_input(&input.0, ElementInputHandler::new(bounds, input.1), cx);
+                        }
+                        grid::paint(prepared, window, cx)
+                    },
                 )
                 .size_full(),
             )
@@ -692,11 +868,14 @@ fn pill_position(grid: Grid, bounds: Bounds<Pixels>, row: usize, column: usize) 
 /// Measures the cell, fits the shell to the space, and takes a snapshot to paint.
 fn prepare(pane: &Entity<TerminalPane>, bounds: Bounds<Pixels>, focused: bool, window: &mut Window, cx: &mut App) -> Prepared {
     let (grid, font, font_size) = Grid::measure(bounds, window);
-    let snapshot = pane.update(cx, |pane, cx| {
+    let (snapshot, marked, link) = pane.update(cx, |pane, cx| {
         pane.fit(grid.columns, grid.rows, grid.cell_px(), cx);
         pane.grid = Some(grid);
         pane.bounds = Some(bounds);
-        pane.terminal.as_ref().map(Terminal::snapshot)
+        let snapshot = pane.terminal.as_ref().map(Terminal::snapshot);
+        pane.cursor = snapshot.as_ref().and_then(|snapshot| snapshot.cursor).map(|cursor| (cursor.row, cursor.column));
+        let link = pane.link.as_ref().map(|link| link.spans.clone()).unwrap_or_default();
+        (snapshot, pane.marked.clone(), link)
     });
     Prepared {
         snapshot,
@@ -706,6 +885,80 @@ fn prepare(pane: &Entity<TerminalPane>, bounds: Bounds<Pixels>, focused: bool, w
         theme: Theme::get(cx).clone(),
         focused,
         show_cursor: true,
+        marked,
+        link,
+    }
+}
+
+/// Links ⌘-click opens: web pages only, never a file or an app's own scheme.
+fn openable(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://")
+}
+
+fn utf16_len(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+/// The input method's side of the terminal. Its only text is what is being composed: what it
+/// commits goes straight to the shell, so there is nothing else to read back or select.
+impl EntityInputHandler for TerminalPane {
+    fn text_for_range(&mut self, range: Range<usize>, adjusted: &mut Option<Range<usize>>, _: &mut Window, _: &mut Context<Self>) -> Option<String> {
+        let marked = self.marked.as_deref().unwrap_or_default();
+        let units: Vec<u16> = marked.encode_utf16().collect();
+        let range = range.start.min(units.len())..range.end.min(units.len());
+        adjusted.replace(range.clone());
+        Some(String::from_utf16_lossy(&units[range]))
+    }
+
+    fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
+        let end = self.marked.as_deref().map_or(0, utf16_len);
+        Some(UTF16Selection { range: end..end, reversed: false })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        self.marked.as_deref().map(|marked| 0..utf16_len(marked))
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.marked.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(&mut self, _: Option<Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
+        self.marked = None;
+        if self.exited.is_some() || self.failed.is_some() || text.is_empty() {
+            cx.notify();
+            return;
+        }
+        self.write(text.as_bytes().to_vec(), cx);
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        _: Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked = (!text.is_empty()).then(|| text.to_string());
+        cx.notify();
+    }
+
+    fn bounds_for_range(&mut self, _: Range<usize>, _: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+        let (grid, (row, column)) = (self.grid?, self.cursor?);
+        let origin = grid.origin + point(px(column as f32 * grid.cell_width), px(row as f32 * grid.line_height));
+        Some(Bounds::new(origin, size(px(grid.cell_width), px(grid.line_height))))
+    }
+
+    fn character_index_for_point(&mut self, _: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        None
+    }
+
+    fn accepts_text_input(&self, _: &mut Window, _: &mut Context<Self>) -> bool {
+        self.terminal.is_some() && self.exited.is_none() && self.failed.is_none()
     }
 }
 

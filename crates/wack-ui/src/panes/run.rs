@@ -456,5 +456,7 @@ fn prepare(pane: &Entity<RunPane>, bounds: Bounds<Pixels>, focused: bool, window
         theme: Theme::get(cx).clone(),
         focused,
         show_cursor,
+        marked: None,
+        link: Vec::new(),
     }
 }

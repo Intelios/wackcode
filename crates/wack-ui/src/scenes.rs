@@ -781,6 +781,18 @@ pub fn all() -> Vec<Scene> {
             build: |_, cx| terminal_selection_scene(Some(gpui::point(px(1080.), px(220.))), None, None, cx),
         },
         Scene {
+            name: "terminal-link",
+            description: "⌘ over an address the docs server printed: the link underlined, ready for ⌘-click to open it.",
+            size: size(px(1480.), px(940.)),
+            build: |_, cx| terminal_scene(|pane| pane.with_link("http://localhost:8080"), cx),
+        },
+        Scene {
+            name: "terminal-composing",
+            description: "An input method composing Japanese at the prompt: the marked text at the cursor, not yet sent to the shell.",
+            size: size(px(1480.), px(940.)),
+            build: |_, cx| terminal_scene(|pane| pane.with_marked("にほんご"), cx),
+        },
+        Scene {
             name: "transcript-pictures",
             description: "Pictures in a chat: two the user sent, the agent's screenshots under their step, and the one its reply shows.",
             size: WINDOW,
@@ -3017,6 +3029,30 @@ fn terminal_selection_scene(
             Some(picture) => shell.with_backdrop(picture),
             None => shell,
         }
+    })
+    .into()
+}
+
+/// A chat with a terminal of addresses in the right dock, as `dress` leaves it.
+fn terminal_scene(dress: fn(TerminalPane) -> TerminalPane, cx: &mut App) -> AnyView {
+    cx.new(|cx| {
+        let mut layout = Layout::default();
+        let terminal = layout.open(PaneKind::Terminal);
+        layout.right_width = Some(560.);
+        let mut panes = ChatPanes::new(layout, "/".into());
+        let pane = cx.new(|cx| dress(TerminalPane::fixture(fixtures::TERMINAL_LINKS.as_bytes(), 140, 22, None, cx)));
+        panes.insert(terminal, PaneModel::Terminal(pane), cx);
+        Shell::showing_tabs(
+            fixtures::sidebar(Selected::Finished),
+            Screen::Chat {
+                title: fixtures::FINISHED_TITLE.into(),
+                project: fixtures::project(),
+                body: Body::Items(fixtures::finished_turn()),
+                composer: fixtures::composer_after_turn(Input::Drawn { text: None, placeholder: crate::chat::FOLLOW_UP_PLACEHOLDER.into() }),
+            },
+            fixtures::strip(Some(fixtures::FINISHED_TITLE)),
+        )
+        .with_panes(panes, false)
     })
     .into()
 }

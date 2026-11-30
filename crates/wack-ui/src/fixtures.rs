@@ -1180,6 +1180,18 @@ test result: \x1b[32mok\x1b[0m. 4 passed; 0 failed; 0 ignored; 0 measured; 61 fi
 \x1b[31m??\x1b[0m crates/wack-llm/tests/tail.rs\r\n\
 \x1b[1;32m➜\x1b[0m  \x1b[1;36mwackcode\x1b[0m \x1b[1;34mgit:(\x1b[31m3.0-Remake\x1b[34m) \x1b[33m✗\x1b[0m ";
 
+/// A terminal with addresses in it: a pull request `gh` opened, and docs served locally.
+pub const TERMINAL_LINKS: &str = "\x1b[1;32m➜\x1b[0m  \x1b[1;36mwackcode\x1b[0m \x1b[1;34mgit:(\x1b[31m3.0-Remake\x1b[34m)\x1b[0m gh pr create --fill\r\n\
+\r\n\
+Creating pull request for \x1b[36m3.0-Remake\x1b[0m into \x1b[36mmain\x1b[0m in example/wackcode\r\n\
+\r\n\
+https://github.com/example/wackcode/pull/482\r\n\
+\x1b[1;32m➜\x1b[0m  \x1b[1;36mwackcode\x1b[0m \x1b[1;34mgit:(\x1b[31m3.0-Remake\x1b[34m)\x1b[0m cargo doc --open\r\n\
+\x1b[1;32m    Finished\x1b[0m `dev` profile [unoptimized + debuginfo] target(s) in 4.12s\r\n\
+\x1b[1;32m   Generated\x1b[0m target/doc/wack_core/index.html\r\n\
+\x1b[1;32m     Serving\x1b[0m the docs at http://localhost:8080/wack_core/ (see https://doc.rust-lang.org/cargo/).\r\n\
+\x1b[1;32m➜\x1b[0m  \x1b[1;36mwackcode\x1b[0m \x1b[1;34mgit:(\x1b[31m3.0-Remake\x1b[34m)\x1b[0m git commit -m \"";
+
 /// The gallery's backdrop, imported once into `target/gallery/backdrop/` through the app's own
 /// import (so it has a softened copy too). A real photo saved as
 /// `target/gallery/fixture-photo.jpg` is used when there is one; otherwise a dusk landscape is

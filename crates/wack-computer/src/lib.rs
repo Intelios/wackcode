@@ -28,7 +28,7 @@
 //!   its own card and takes back by moving (`screen`).
 
 //!
-//! What works in the background (the Phase 0 spike, 2026-11-24, macOS 27, against TextEdit and
+//! What works in the background (measured 2026-11-24, macOS 27, against TextEdit and
 //! Calculator with another app in front; the front app never changed):
 //! - Window pictures through ScreenCaptureKit, covered or not: 75–175 ms; zooms at full density.
 //! - The AX walk with one message per element: about twice as fast as one per attribute.

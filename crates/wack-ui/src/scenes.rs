@@ -3629,7 +3629,7 @@ fn memory_scene(scene: MemoryScene, backdrop: Option<crate::backdrop::Picture>, 
             notes: vec![
                 note(Kind::User, "user_prefers-short-answers", "Prefers short answers", "Lead with the outcome; no recaps", &today),
                 note(Kind::Feedback, "feedback_run-the-gallery", "Check UI changes in the gallery", "Render the scene before calling a view done", "2026-11-12T09:30:00Z"),
-                note(Kind::Project, "project_memory-port", "Memory is being ported from version 2", "", "2026-11-03T16:05:00Z"),
+                note(Kind::Project, "project_release-branch", "Releases are cut from main", "", "2026-11-03T16:05:00Z"),
                 note(Kind::Reference, "reference_testing-connection", "The Testing connection", "The only connection agents may use", "2026-10-21T08:00:00Z"),
             ],
             enabled: true,

@@ -3,7 +3,7 @@
 //! Chromium requires the application object to report whether it is inside `sendEvent:`
 //! (`CrAppProtocol`, `CrAppControlProtocol`). GPUI owns the NSApplication subclass, so rather than
 //! fork GPUI this adds the methods to whatever class the shared application is, before CEF starts.
-//! Proven in the Phase 0 spike (apps/browser-spike/SPIKE.md on the `browser-spike` branch).
+//! First proven on the `browser-spike` branch (apps/browser-spike/SPIKE.md there).
 //!
 //! Its `sendEvent:` also sees every press first, which is where keyboard focus is handed back from
 //! a page to the app (`before_press`).

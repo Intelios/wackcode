@@ -1,10 +1,10 @@
 //! Settings: one section at a time on the stage, its navigation in the sidebar's pane.
 //!
-//! The navigation groups the sections (Look, Models, Agent, Reach) and lists those still to come,
-//! dimmed, so it is laid out for the dozen-odd sections planned. Each page is a head and cards of
-//! rows, built from `settings_kit.rs`.
+//! The navigation groups the sections (Look, Models, Agent, Reach); without the sidebar the same
+//! groups head the page as tracks of pills, wrapping onto more lines in a narrow window. Each page
+//! is a head and cards of rows, built from `settings_kit.rs`.
 //!
-//! Settings › Providers is here, after version 2: an overview of the connections to model APIs,
+//! Settings › Providers follows version 2: an overview of the connections to model APIs,
 //! each with an on / off switch (off keeps the key and models, out of the model menu), and a page
 //! per connection that edits its address, its key and its models. A new connection opens the same
 //! page, and a bar at the foot saves or discards what changed. A model is its id, its context
@@ -1013,22 +1013,20 @@ impl Section {
     }
 }
 
-/// The navigation's groups. `None` is a section still to come: listed, dimmed, not yet a place
-/// to go, so the shape of Settings is clear from the start and the list never reflows as they
-/// arrive.
-/// A section in the navigation: where it goes (none yet for one to come), and its name.
-type Entry = (Option<Section>, &'static str);
+/// A section in the navigation, and its name there.
+type Entry = (Section, &'static str);
 
+/// The navigation's groups, in the sidebar and heading a page shown without it.
 const GROUPS: [(&str, &[Entry]); 4] = [
-    ("Look", &[(Some(Section::Appearance), "Appearance")]),
-    ("Models", &[(Some(Section::Providers), "Providers"), (Some(Section::Prompts), "Prompts")]),
+    ("Look", &[(Section::Appearance, "Appearance")]),
+    ("Models", &[(Section::Providers, "Providers"), (Section::Prompts, "Prompts")]),
     (
         "Agent",
-        &[(Some(Section::Tools), "Tools"), (Some(Section::Memory), "Memory"), (Some(Section::Skills), "Skills"), (Some(Section::Commands), "Commands"), (Some(Section::Subagents), "Sub-agents"), (Some(Section::Git), "Git")],
+        &[(Section::Tools, "Tools"), (Section::Memory, "Memory"), (Section::Skills, "Skills"), (Section::Commands, "Commands"), (Section::Subagents, "Sub-agents"), (Section::Git, "Git")],
     ),
     (
         "Reach",
-        &[(Some(Section::Integrations), "Integrations"), (Some(Section::Mcp), "MCP servers"), (Some(Section::Web), "Web"), (Some(Section::Browser), "Browser"), (Some(Section::Computer), "Computer use")],
+        &[(Section::Integrations, "Integrations"), (Section::Mcp, "MCP servers"), (Section::Web, "Web"), (Section::Browser, "Browser"), (Section::Computer, "Computer use")],
     ),
 ];
 
@@ -1124,40 +1122,33 @@ pub fn nav(section: Section, connections: Vec<NavConnection>, prompt_count: usiz
         list = list.child(div().px(px(10.)).pt(px(16.)).pb(px(4.)).typography(Type::Label).text_color(theme.text_dim).child(group));
         for (target, name) in entries.iter().copied() {
             let row = div().h(px(30.)).px(px(10.)).rounded_full().flex().items_center().gap(px(8.));
-            list = list.child(match target {
-                Some(target) => {
-                    let lit = target == section;
-                    row.id(SharedString::from(format!("section-{name}")))
-                        .cursor_pointer()
-                        .when(lit, |row| row.bg(theme.accent_wash))
-                        .when(!lit, |row| row.hover(|row| row.bg(theme.hover)))
-                        .on_click(dispatch(OpenSettingsSection { section: target }))
-                        .child(target.icon().view(px(14.), if lit { theme.accent_text } else { theme.text_dim }))
-                        .child(
-                            div()
-                                .flex_1()
-                                .typography(if lit { Type::UiStrong } else { Type::Ui })
-                                .text_color(if lit { theme.accent_text } else { theme.text_soft })
-                                .child(name),
-                        )
-                        .when(target == Section::Providers && count > 0, |row| {
-                            row.child(div().typography(Type::Small).text_color(theme.text_faint).child(count.to_string()))
-                        })
-                        .when(target == Section::Prompts && prompt_count > 0, |row| {
-                            row.child(div().typography(Type::Small).text_color(theme.text_faint).child(prompt_count.to_string()))
-                        })
-                        .tag(target.tag())
-                        .into_any_element()
-                }
-                None => row
-                    .child(Icon::Pencil.view(px(14.), theme.text_faint))
-                    .child(div().flex_1().typography(Type::Ui).text_color(theme.text_faint).child(name))
-                    .child(div().typography(Type::Small).text_color(theme.text_faint).child("soon"))
+            let lit = target == section;
+            list = list.child(
+                row.id(SharedString::from(format!("section-{name}")))
+                    .cursor_pointer()
+                    .when(lit, |row| row.bg(theme.accent_wash))
+                    .when(!lit, |row| row.hover(|row| row.bg(theme.hover)))
+                    .on_click(dispatch(OpenSettingsSection { section: target }))
+                    .child(target.icon().view(px(14.), if lit { theme.accent_text } else { theme.text_dim }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .typography(if lit { Type::UiStrong } else { Type::Ui })
+                            .text_color(if lit { theme.accent_text } else { theme.text_soft })
+                            .child(name),
+                    )
+                    .when(target == Section::Providers && count > 0, |row| {
+                        row.child(div().typography(Type::Small).text_color(theme.text_faint).child(count.to_string()))
+                    })
+                    .when(target == Section::Prompts && prompt_count > 0, |row| {
+                        row.child(div().typography(Type::Small).text_color(theme.text_faint).child(prompt_count.to_string()))
+                    })
+                    .tag(target.tag())
                     .into_any_element(),
-            });
+            );
             // On Providers the navigation opens up with every connection beneath it, as version
             // 2's did: each opens its editor.
-            if target == Some(Section::Providers) && section == Section::Providers && !connections.is_empty() {
+            if target == Section::Providers && section == Section::Providers && !connections.is_empty() {
                 let mut sub = div().flex().flex_col().gap(px(1.)).ml(px(17.)).pl(px(10.)).border_l_1().border_color(theme.border).my(px(2.));
                 for connection in &connections {
                     let id = connection.id.clone();
@@ -1209,9 +1200,12 @@ pub const FORM_STACK_BELOW: f32 = 820.;
 /// A connection being edited keeps a save bar at the foot, below the scrolling page.
 pub fn page(data: SettingsData, inline_nav: bool, narrow: bool, stack_form: bool, theme: &Theme) -> impl IntoElement {
     let section = data.section;
+    // Without the sidebar the navigation's groups head the page, one track each, so a narrow
+    // window wraps them onto another line rather than cutting the last sections off.
     let nav = inline_nav.then(|| {
-        let choices: Vec<(Section, &'static str)> = Section::ALL.iter().map(|section| (*section, section.name())).collect();
-        div().pb(px(26.)).flex().child(segmented("section", &choices, section, |section| Box::new(OpenSettingsSection { section }), theme))
+        div().pb(px(26.)).flex().flex_wrap().gap(px(8.)).children(
+            GROUPS.iter().map(|(group, entries)| segmented(group, entries, section, |section| Box::new(OpenSettingsSection { section }), theme)),
+        )
     });
     let editor = data.providers.editor.clone();
     let prompt_editor = data.prompts.editor.clone();

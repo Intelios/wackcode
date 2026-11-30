@@ -140,13 +140,20 @@ impl QuestionCard {
 }
 
 impl RenderOnce for QuestionCard {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
         let data = self.data;
         let count = data.questions.len();
         let tab = data.tab.min(count.saturating_sub(1));
         let Some(question) = data.questions.get(tab).cloned() else {
             return div().into_any_element();
+        };
+        // In a short window the body scrolls; a fade at its foot says more is below.
+        let scroll = window.use_keyed_state(SharedString::from(format!("question-scroll-{}", question.id)), cx, |_, _| gpui::ScrollHandle::new());
+        let scroll = scroll.read(cx).clone();
+        let more_below = {
+            let max = scroll.max_offset().y;
+            max > px(1.) && -scroll.offset().y < max - px(1.)
         };
         let draft = data.drafts.get(tab).cloned().unwrap_or_default();
         let all_answered = data.drafts.len() == count && data.drafts.iter().all(Draft::answered);
@@ -318,17 +325,35 @@ impl RenderOnce for QuestionCard {
             // The body scrolls when room is short; the head and the buttons always show.
             .child(
                 div()
-                    .id(SharedString::from(format!("question-body-{}", question.id)))
+                    .relative()
                     .flex_shrink(1.)
                     .min_h(px(56.))
                     .max_h(px(380.))
-                    .overflow_y_scroll()
                     .flex()
                     .flex_col()
-                    .gap(px(10.))
-                    .child(title)
-                    .child(options)
-                    .child(other),
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("question-body-{}", question.id)))
+                            .track_scroll(&scroll)
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.))
+                            .child(title)
+                            .child(options)
+                            .child(other),
+                    )
+                    .when(more_below, |body| {
+                        body.child(
+                            div().absolute().bottom(px(0.)).left(px(0.)).right(px(0.)).h(px(18.)).bg(gpui::linear_gradient(
+                                180.,
+                                gpui::linear_color_stop(Hsla { a: 0., ..theme.surface }, 0.),
+                                gpui::linear_color_stop(theme.surface, 1.),
+                            )),
+                        )
+                    }),
             )
             .child(actions.flex_none())
             .tag("question-card");

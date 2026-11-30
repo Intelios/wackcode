@@ -508,7 +508,7 @@ mod tests {
 
     #[test]
     fn the_planning_prompts_name_nothing_that_version_3_dropped() {
-        // The planning texts are version 2's, less what version 3 does not have yet.
+        // The planning texts are version 2's, less what version 3 leaves out.
         use crate::plan::{Contract, prompt};
         let texts = [
             prompt::contract(Contract::Plan),

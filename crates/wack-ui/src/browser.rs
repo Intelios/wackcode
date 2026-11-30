@@ -42,7 +42,7 @@ fn content_view(window: &Window) -> Option<*mut std::ffi::c_void> {
 }
 
 /// Lends the engine the window's view, for pages to live in while parked. Call when the window
-/// opens. Without the overlay yet: a parked page is off screen, so nothing needs to draw over it.
+/// opens. A parked page is off screen, so nothing needs to draw over it.
 ///
 /// It also gives a pressed page's pane the app's focus, so the app's keys (⌘W) act on that pane
 /// and the page gets the ones it handles (⌘A): GPUI never hears a press the page handles itself.

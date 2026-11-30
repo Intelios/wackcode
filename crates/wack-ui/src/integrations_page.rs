@@ -1,4 +1,4 @@
-//! Settings › Integrations: the apps that read what WackCode writes on this Mac. For now one,
+//! Settings › Integrations: the apps that read what WackCode writes on this Mac. There is one,
 //! TokenTrail, which turns the usage ledger into cost estimates. The switch is the ledger's
 //! published off switch; the card shows the ledger's health, read live from the writer.
 

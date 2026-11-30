@@ -381,6 +381,7 @@ impl RenderOnce for Composer {
             // In a narrow composer the model's name gives way first; the send button never does.
             .child({
                 let missing = data.model_missing.clone();
+                let label = model_label(data.model.clone(), window, cx);
                 picker(
                     "model",
                     pill("model")
@@ -394,8 +395,9 @@ impl RenderOnce for Composer {
                         .when(missing.is_none(), |pill| {
                             pill.when_some(data.brand, |pill, brand| pill.child(brand.view(px(14.), &theme)))
                         })
-                        .child(div().min_w_0().truncate().typography(Type::Ui).child(data.model.clone()))
-                        .child(Icon::ChevronDown.view(px(12.), theme.text_faint)),
+                        .child(label)
+                        // The chevron's room: it is drawn right after the name as shown.
+                        .child(div().flex_none().w(px(12.))),
                     menu_for(Menu::Model).map(|menu| ModelPicker { menu }.into_any_element()),
                     true,
                     viewport,
@@ -1603,6 +1605,77 @@ fn waiting_bubble(index: usize, queued: Option<usize>, waiting: Waiting, working
 }
 
 /// A round control in the composer's bar.
+/// The model pill's name and chevron. The pill is laid out from the whole name, so its width
+/// never depends on what is drawn; what is drawn is the name cut to the room the layout gave it,
+/// with the chevron straight after. GPUI's own truncation trims punctuation before the ellipsis
+/// ("GLM-5.3-…" becomes "GLM-5.3…") and leaves a gap where it was.
+fn model_label(model: SharedString, window: &mut Window, cx: &mut App) -> impl IntoElement {
+    let theme = Theme::get(cx);
+    let (chevron, faint) = (Icon::ChevronDown, theme.text_faint);
+    let room = window.use_keyed_state("model-label-room", cx, |_, _| 0f32);
+    let style = Type::Ui.style();
+    let font = gpui::Font { weight: style.weight, ..gpui::font(style.family) };
+    let text_system = window.text_system().clone();
+    let width = |text: &str| {
+        let run = gpui::TextRun { len: text.len(), font: font.clone(), color: faint, background_color: None, underline: None, strikethrough: None };
+        f32::from(text_system.shape_line(SharedString::from(text.to_string()), px(style.size), &[run], None).width())
+    };
+    let shown = fitted(&model, *room.read(cx), width);
+    div()
+        .relative()
+        .min_w_0()
+        .flex_shrink(1.)
+        // Holds the whole name's width, unseen.
+        .child(div().invisible().whitespace_nowrap().typography(Type::Ui).child(model))
+        .child(
+            div()
+                .absolute()
+                .top(px(0.))
+                .left(px(0.))
+                .h_full()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .whitespace_nowrap()
+                .child(div().typography(Type::Ui).child(shown))
+                .child(chevron.view(px(12.), faint)),
+        )
+        .child(
+            gpui::canvas(
+                move |bounds, _, cx| {
+                    let width = f32::from(bounds.size.width);
+                    if (*room.read(cx) - width).abs() > 0.5 {
+                        room.update(cx, |room, cx| {
+                            *room = width;
+                            cx.notify();
+                        });
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full(),
+        )
+}
+
+/// `text` as it fits in `room` points: whole, or as much of it as fits before an ellipsis. Whole
+/// when the room is not known yet.
+fn fitted(text: &str, room: f32, width: impl Fn(&str) -> f32) -> SharedString {
+    if room <= 0. || width(text) <= room + 0.5 {
+        return SharedString::from(text.to_string());
+    }
+    let ends: Vec<usize> = text.char_indices().map(|(at, _)| at).skip(1).collect();
+    let mut best = String::from("…");
+    for end in ends {
+        let candidate = format!("{}…", text[..end].trim_end());
+        if width(&candidate) > room + 0.5 {
+            break;
+        }
+        best = candidate;
+    }
+    best.into()
+}
+
 fn pill(tag: &'static str) -> gpui::Stateful<gpui::Div> {
     div().id(tag).h(px(28.)).px(px(10.)).rounded_full().flex().items_center().gap(px(4.))
 }
@@ -2756,6 +2829,18 @@ pub fn keyframes(keys: &[(f32, f32)], t: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_model_name_is_cut_to_its_room_without_losing_its_punctuation() {
+        // Ten points a character, the ellipsis included.
+        let width = |text: &str| 10. * text.chars().count() as f32;
+        assert_eq!(fitted("GLM-5.3-Flash", 0., width), "GLM-5.3-Flash", "whole until the room is known");
+        assert_eq!(fitted("GLM-5.3-Flash", 200., width), "GLM-5.3-Flash");
+        assert_eq!(fitted("GLM-5.3-Flash", 100., width), "GLM-5.3-F…");
+        assert_eq!(fitted("GLM-5.3-Flash", 90., width), "GLM-5.3-…", "punctuation is kept, as it would show");
+        assert_eq!(fitted("Big Model", 50., width), "Big…", "no space before the ellipsis");
+        assert_eq!(fitted("GLM", 5., width), "…");
+    }
 
     /// A tab whose todo in hand draws 200 points, beside 400 of everything else at its fullest;
     /// each step after the todo's words takes 40 off.

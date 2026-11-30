@@ -12,7 +12,9 @@
 //! {"cmd":"click","tag":"send"}                    also {"x":10,"y":20}; optional "count", "right"
 //! {"cmd":"hover","tag":"context-ring"}          the pointer moved there, no button; also x and y
 //! {"cmd":"drag","x":10,"y":20,"to_x":300,"to_y":20}   presses, moves in steps, releases
-//! {"cmd":"scroll","x":400,"y":300,"dy":600}      a wheel turn there; positive dy scrolls toward the top
+//! {"cmd":"scroll","x":400,"y":300,"dy":600}      a wheel turn there; positive dy scrolls toward the top.
+//!     "begins":true opens a trackpad gesture there (later turns continue it); "wheel":true sends
+//!     a mouse wheel's notches, dy counting lines
 //! {"cmd":"frames","x":400,"y":300,"seconds":5}   scrolls there as a trackpad does (120 moves a
 //!     second, "step" points each, turning every second and a half) and reports the frames the
 //!     display showed and those drawn. The window must be in front: macOS draws no covered window
@@ -107,6 +109,12 @@ enum Command {
         dx: f32,
         #[serde(default)]
         dy: f32,
+        /// The event opens a trackpad gesture, as the first of a swipe does.
+        #[serde(default)]
+        begins: bool,
+        /// A mouse wheel's notches instead of a trackpad's points: `dx` and `dy` count lines.
+        #[serde(default)]
+        wheel: bool,
     },
     /// Scrolls at `x`, `y` as a trackpad does for `seconds`, and reports the frames drawn meanwhile.
     Frames {
@@ -395,16 +403,16 @@ async fn run(command: Command, cx: &mut AsyncApp) -> Result<Value, String> {
             settle(window, cx).await;
             Ok(json!({ "ok": true, "x": f32::from(position.x), "y": f32::from(position.y) }))
         }
-        Command::Scroll { x, y, dx, dy } => {
+        Command::Scroll { x, y, dx, dy, begins, wheel } => {
             on_window(window, cx, |window, cx| {
                 let position = point(px(x), px(y));
                 window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers: Modifiers::default() }), cx);
                 window.dispatch_event(
                     PlatformInput::ScrollWheel(ScrollWheelEvent {
                         position,
-                        delta: ScrollDelta::Pixels(point(px(dx), px(dy))),
+                        delta: if wheel { ScrollDelta::Lines(point(dx, dy)) } else { ScrollDelta::Pixels(point(px(dx), px(dy))) },
                         modifiers: Modifiers::default(),
-                        touch_phase: TouchPhase::Moved,
+                        touch_phase: if begins { TouchPhase::Started } else { TouchPhase::Moved },
                     }),
                     cx,
                 );

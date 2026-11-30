@@ -1803,15 +1803,16 @@ fn block_view(
             let inner = prose.nested();
             let item_gap = if prose.kind == Type::Body { 6. } else { 3. };
             let mut list = div().flex().flex_col().gap(px(item_gap));
-            // Numbers line up on their dot whatever their width; bullets sit a little in.
+            // Numbers line up on their dot whatever their width, never wrapping off it (a wide
+            // digit and its dot outgrow a tight column); bullets sit a little in.
             let marker_width = match start {
-                Some(first) => 12. + 8. * (first + items.len() as u64).to_string().len() as f32,
+                Some(first) => 14. + 10. * (first + items.len() as u64).to_string().len() as f32,
                 None => if prose.kind == Type::Body { 22. } else { 18. },
             };
             for (index, item) in items.iter().enumerate() {
                 let marker: AnyElement = match (item.task, start) {
                     (Some(ticked), _) => task_box(ticked, prose.kind.style().line_height, theme).into_any_element(),
-                    (None, Some(first)) => div().text_color(prose.ink).child(format!("{}.", first + index as u64)).into_any_element(),
+                    (None, Some(first)) => div().whitespace_nowrap().text_color(prose.ink).child(format!("{}.", first + index as u64)).into_any_element(),
                     (None, None) => div().pl(px(4.)).text_color(theme.text_dim).child(bullet(prose.depth)).into_any_element(),
                 };
                 let mut body = div().flex_1().min_w_0().flex().flex_col().gap(px(item_gap));

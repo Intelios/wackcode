@@ -142,6 +142,11 @@ pub fn contract_with(contract: Contract, plan: Option<&str>, ultra_plan: Option<
     }
 }
 
+/// Sent, once a run, when a planning run ends with the plan written out as text instead of
+/// submitted: the app only shows a plan for review once `plan_mode_complete` carries it.
+pub const UNSUBMITTED_PLAN: &str = "[WACKCODE PLAN MODE]
+Your last reply wrote the plan out as text, so the user has nothing to review: in Plan mode a plan only reaches the user's review through plan_mode_complete. If the plan is decision-complete, call plan_mode_complete now, alone, with the complete plan as Markdown (the plan you just wrote is fine). If a material decision is still open, ask it with ask_user_question instead. Do not repeat the plan as text.";
+
 /// Added to a request, never saved, while the user has lifted planning's read-only policy.
 pub const UNRESTRICTED_ACCESS: &str = "[WACKCODE CURRENT PLANNING ACCESS POLICY]
 The user explicitly removed the app's read-only restrictions for Plan and Ultra Plan. This supersedes earlier app-provided instructions prohibiting mutating actions or restricting planning tools to inspection. You may run unrestricted shell commands and use all enabled tools, including file edits, when they help prepare the plan. Tool switches, access controls and explicit task constraints still apply. Remain in the current planning mode: retain the interview and plan submission/review workflow, and do not implement the finished plan before the user approves it.";

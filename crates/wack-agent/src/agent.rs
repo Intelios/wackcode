@@ -155,6 +155,13 @@ pub trait Feature: Send + Sync {
     /// Called with each reply once it is saved.
     fn after_turn(&self, _reply: &Message) {}
 
+    /// Called when the model finishes on its own, with its last reply's text, before
+    /// `on_run_end`: a note that sends the model back to finish properly (a plan written out as
+    /// text instead of submitted). The loop saves it and asks again, at most once a run.
+    fn follow_up(&self, _reply: &str) -> Option<Note> {
+        None
+    }
+
     /// Called when the model finishes on its own, with its last reply's text. A returned
     /// sentence is shown to the user as a notice.
     fn on_run_end(&self, _reply: &str) -> Option<String> {
@@ -528,6 +535,8 @@ impl Agent {
     /// Asks the model and runs its tools until it stops.
     async fn turns(&mut self, control: &Control, events: EventSink<'_>) -> Result<Outcome, String> {
         let mut compacted_for_overflow = false;
+        // A feature sent the model back once this run (`Feature::follow_up`).
+        let mut followed_up = false;
         let mut threshold_compaction_failed = false;
         loop {
             if control.stopped() {
@@ -685,6 +694,13 @@ impl Agent {
                     continue;
                 }
                 let reply = response.message.text();
+                if !followed_up && let Some(note) = self.features.iter().find_map(|feature| feature.follow_up(&reply)) {
+                    followed_up = true;
+                    let (tag, text) = (note.tag.clone(), note.text.clone());
+                    self.session.push_note(note)?;
+                    events(Event::Noted { tag, text });
+                    continue;
+                }
                 for feature in &self.features {
                     if let Some(notice) = feature.on_run_end(&reply) {
                         events(Event::Notice(notice));
@@ -2180,6 +2196,27 @@ mod tests {
         fn on_run_end(&self, reply: &str) -> Option<String> {
             reply.contains("oops").then(|| "The reply said oops.".to_string())
         }
+    }
+
+    /// Sends the model back whenever it finishes with "plan" in its reply.
+    struct Nudger;
+
+    impl Feature for Nudger {
+        fn follow_up(&self, reply: &str) -> Option<Note> {
+            reply.contains("plan").then(|| Note { tag: "nudge".into(), text: "Submit it with the tool.".into() })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_follow_up_sends_the_model_back_once_a_run() {
+        let steps = vec![say("Here is the plan."), say("Still the plan."), say("Next run's plan.")];
+        let mut rig = rig(steps, Vec::new());
+        rig.agent = rig.agent.with_feature(Box::new(Nudger));
+        assert_eq!(rig.run("plan it", &Control::new()).await, Ok(Outcome::Done));
+        let requests = rig.provider.requests();
+        assert_eq!(requests.len(), 2, "sent back once, then the run ends however it finishes");
+        let second = &requests[1].messages;
+        assert_eq!(second.last().unwrap().text(), "Submit it with the tool.", "the note is the newest message");
     }
 
     #[tokio::test]

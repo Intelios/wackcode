@@ -53,6 +53,30 @@ pub const PLAN_STATE: &str = "plan";
 pub const MAX_PLAN_CHARS: usize = 50_000;
 const NOTE_PREFIX: &str = "contract:";
 const ONLY_WHILE_PLANNING: &str = "plan_mode_complete is only available while Plan mode is active.";
+/// The note that sends a plan written out as text back to be submitted. Not `contract:`: the
+/// contract check reads the newest of those.
+const FOLLOW_UP_TAG: &str = "plan-nudge:unsubmitted";
+
+/// Whether a planning reply reads as the plan itself rather than an answer or a question: long,
+/// with headings and lists, and not ending on a question.
+pub(crate) fn looks_like_plan(reply: &str) -> bool {
+    let text = reply.trim();
+    if text.chars().count() < 400 || text.ends_with('?') {
+        return false;
+    }
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let headings = lines
+        .iter()
+        .filter(|line| line.starts_with('#') || (line.len() > 4 && line.starts_with("**") && line.trim_end_matches(':').ends_with("**")))
+        .count();
+    let items = lines
+        .iter()
+        .filter(|line| {
+            line.starts_with("- ") || line.starts_with("* ") || line.split_once(". ").is_some_and(|(number, _)| !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()))
+        })
+        .count();
+    headings >= 2 || (headings >= 1 && items >= 3)
+}
 
 /// What a chat is doing: working, or planning in one of two ways.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -303,6 +327,16 @@ impl Feature for Plan {
         Verdict::Deny(format!("Plan mode blocks the mutating tool '{name}'."))
     }
 
+    fn follow_up(&self, reply: &str) -> Option<Note> {
+        let state = self.state.lock().unwrap();
+        // Only a plan written out as text while planning, with none submitted: a proposed-plan
+        // block is taken as a submission by `on_run_end`, and a question waits for the user.
+        if !state.mode.planning() || state.plan.is_some() || proposed::parse(reply) != proposed::Proposed::Absent || !looks_like_plan(reply) {
+            return None;
+        }
+        Some(Note { tag: FOLLOW_UP_TAG.to_string(), text: prompt::UNSUBMITTED_PLAN.to_string() })
+    }
+
     fn on_run_end(&self, reply: &str) -> Option<String> {
         let mut state = self.state.lock().unwrap();
         if !state.mode.planning() {
@@ -415,6 +449,23 @@ impl Tool for Complete {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plan_written_as_text_is_sent_back_once_to_be_submitted() {
+        let (_folder, session) = session();
+        let plan = Plan::new(&session, Some(AgentMode::Plan), false);
+        let written = "# Compare tab: start blank\n\n## Summary\nThe page opens with no models chosen.\n\n## Changes\n- Drop the saved-pair fallback in `loadCatalog()`.\n- Drop the most-used fallback.\n- Compare only once both sides are chosen and differ.\n\n## Tests\n- A URL with a hidden model clears to blank with a notice.\n- A sync while blank fires nothing.\n- A pair of the same model is not a matchup.\n\n## Assumptions\n- The URL stays the only record of a matchup.";
+        let note = plan.follow_up(written).expect("a written plan is sent back");
+        assert!(note.text.contains("plan_mode_complete"));
+        assert!(!note.tag.starts_with(NOTE_PREFIX), "never read as a contract");
+        // A question, a short answer, or a proposed-plan block are left alone.
+        assert!(plan.follow_up("Should the URL win over the saved pair, or the other way round?").is_none());
+        assert!(plan.follow_up("Done reading; one question left.").is_none());
+        assert!(plan.follow_up(&format!("<proposed_plan>\n{written}\n</proposed_plan>")).is_none());
+        // Outside planning, nothing.
+        let build = Plan::new(&session, Some(AgentMode::Build), false);
+        assert!(build.follow_up(written).is_none());
+    }
 
     fn session() -> (tempfile::TempDir, Session) {
         let folder = tempfile::tempdir().unwrap();

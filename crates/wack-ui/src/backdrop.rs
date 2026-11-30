@@ -152,13 +152,17 @@ pub fn behind(picture: &Picture, window: Rect, ground: Hsla, dim: f32, baked: Op
         .h(px(window.height))
         .overflow_hidden()
         .child(
-            img(source)
-                .absolute()
-                .left(px(drawn.x))
-                .top(px(drawn.y))
-                .w(px(drawn.width))
-                .h(px(drawn.height))
-                .object_fit(ObjectFit::Fill),
+            // A picture drawn from its file goes through a cache that lets go of the ones no
+            // longer in use (`kept_images.rs`): GPUI's own would keep each one for good.
+            gpui::image_cache(crate::kept_images::Backdrops).size_full().child(
+                img(source)
+                    .absolute()
+                    .left(px(drawn.x))
+                    .top(px(drawn.y))
+                    .w(px(drawn.width))
+                    .h(px(drawn.height))
+                    .object_fit(ObjectFit::Fill),
+            ),
         )
         .when(blur > 0.5, |behind| {
             behind.child(
@@ -226,10 +230,11 @@ pub fn artwork(picture: &Picture, light: bool, cx: &mut App) -> Option<Arc<Rende
         return image.clone();
     }
     artworks.images.push((key.clone(), None));
-    if artworks.images.len() > KEPT {
-        artworks.images.remove(0);
-    }
+    let evicted = if artworks.images.len() > KEPT { artworks.images.remove(0).1 } else { None };
     let source = artworks.sources.iter().find(|(path, _)| *path == key.0).map(|(_, source)| source.clone());
+    if let Some(old) = evicted {
+        crate::kept_images::release(old, cx);
+    }
     let (path, texture) = (key.0.clone(), key.1);
     cx.spawn(async move |cx| {
         let made = cx
@@ -294,8 +299,10 @@ pub fn vibrant(picture: &Picture, soft: bool, cx: &mut App) -> Option<Arc<Render
         return image.clone();
     }
     vibrant.images.push((key.clone(), None));
-    if vibrant.images.len() > KEPT {
-        vibrant.images.remove(0);
+    if vibrant.images.len() > KEPT
+        && let (_, Some(old)) = vibrant.images.remove(0)
+    {
+        crate::kept_images::release(old, cx);
     }
     let path = if soft { picture.soft_path.clone() } else { picture.path.clone() };
     cx.spawn(async move |cx| {
@@ -420,10 +427,13 @@ pub fn baked(picture: &Picture, drawn: f32, cx: &mut App) -> Option<Baked> {
         return near;
     }
     copies.copies.push((key.clone(), None));
-    if copies.copies.len() > KEPT {
-        copies.copies.remove(0);
-    }
+    // Copies are made per window width, so resizing makes new ones: each old one is released.
+    let evicted = if copies.copies.len() > KEPT { copies.copies.remove(0).1 } else { None };
     let source = copies.sources.iter().find(|(path, _)| *path == picture.path).map(|(_, source)| source.clone());
+    if let Some(old) = evicted {
+        crate::kept_images::release(old.plain, cx);
+        crate::kept_images::release(old.vibrant, cx);
+    }
     let path = picture.path.clone();
     let height = ((width as f32 * picture.height as f32 / picture.width as f32).round() as u32).max(1);
     cx.spawn(async move |cx| {

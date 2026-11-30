@@ -1225,6 +1225,8 @@ impl Render for CanvasPane {
         let far = camera.zoom < FAR_ZOOM;
         let bounds_cell = self.bounds.clone();
 
+        // Renders come and go with every revision: a cache that lets go of old ones (`kept_images.rs`).
+        let pictures = crate::kept_images::canvas(cx);
         let mut layer = div().absolute().inset_0();
         if let Some(canvas) = &canvas {
             // A group's name sits a fixed height above its row's artboard names, which keep one
@@ -1269,7 +1271,7 @@ impl Render for CanvasPane {
                     .border_color(theme.border_strong)
                     .shadow_md();
                 card = match picture {
-                    Some(path) => card.child(img(path).size_full().object_fit(ObjectFit::Fill)),
+                    Some(path) => card.child(img(path).image_cache(&pictures).size_full().object_fit(ObjectFit::Fill)),
                     None => card.flex().items_center().justify_center().when(!far, |card| {
                         card.typography(Type::Small).text_color(theme.text_faint).child(if self.canvases.available() { "Drawing…" } else { "No picture yet" })
                     }),
@@ -1401,6 +1403,7 @@ impl Render for CanvasPane {
                 .when_some(shown.full.or(shown.thumb), |stage_view, path| {
                     stage_view.child(
                         img(path)
+                            .image_cache(&pictures)
                             .absolute()
                             .top_0()
                             .left_0()
@@ -2066,6 +2069,7 @@ impl CanvasPane {
     /// hands off seamlessly to the live interactive CEF page once settled.
     fn render_present(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = Theme::get(cx).clone();
+        let pictures = crate::kept_images::canvas(cx);
         let still = cx.reduce_motion();
         let viewport = window.viewport_size();
         let (view_w, view_h) = (f32::from(viewport.width), f32::from(viewport.height));
@@ -2135,6 +2139,7 @@ impl CanvasPane {
             .when_some(shown.full.or(shown.thumb), |stage_view, path| {
                 stage_view.child(
                     img(path)
+                        .image_cache(&pictures)
                         .absolute()
                         .top_0()
                         .left_0()

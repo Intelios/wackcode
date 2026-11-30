@@ -166,7 +166,11 @@ pub fn view(card: &CanvasCard, theme: &Theme) -> impl IntoElement {
             .tooltip(crate::tooltip::tip(format!("Show {} on the canvas", board.name)))
             .on_click(show(card.canvas.clone(), vec![board.id.clone()]))
             .child(match &board.picture {
-                Some(path) => img(path.clone()).size_full().object_fit(ObjectFit::Fill).into_any_element(),
+                // Thumbnails change with every revision: the canvas cache lets go of old ones.
+                Some(path) => gpui::image_cache(crate::kept_images::Canvas)
+                    .size_full()
+                    .child(img(path.clone()).size_full().object_fit(ObjectFit::Fill))
+                    .into_any_element(),
                 None => div()
                     .size_full()
                     .flex()

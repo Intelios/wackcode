@@ -37,6 +37,7 @@ pub mod git_page;
 pub mod glass;
 pub mod highlight;
 pub mod icon;
+pub mod kept_images;
 pub mod integrations_page;
 pub mod markdown;
 pub mod mcp_page;

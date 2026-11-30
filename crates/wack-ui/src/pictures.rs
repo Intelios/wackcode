@@ -140,10 +140,15 @@ fn decoded(picture: &Picture, full: bool, cx: &mut App) -> Option<Arc<RenderImag
     let map = if full { &mut cache.full } else { &mut cache.thumbs };
     map.insert(picture.key, None);
     cache.order.push_back((picture.key, full));
+    let mut evicted = Vec::new();
     while cache.order.len() > KEPT * 2 {
         if let Some((key, was_full)) = cache.order.pop_front() {
-            if was_full { cache.full.remove(&key) } else { cache.thumbs.remove(&key) };
+            evicted.extend(if was_full { cache.full.remove(&key) } else { cache.thumbs.remove(&key) }.flatten());
         }
+    }
+    // Dropping a decoded picture leaves its copy on the GPU until it is released.
+    for image in evicted {
+        crate::kept_images::release(image, cx);
     }
     // At full size the saved original decodes instead of the smaller copy the model was sent;
     // for a picture only ever seen on disk (a sub-agent's) it is all there is. A thumbnail comes

@@ -450,9 +450,7 @@ impl Terminal {
     pub fn paste(&self, text: &str) {
         let text = text.replace("\r\n", "\r").replace('\n', "\r");
         if self.modes().bracketed_paste {
-            // A paste must not be able to end the bracket early.
-            let text = text.replace("\x1b[201~", "");
-            self.write(format!("\x1b[200~{text}\x1b[201~").into_bytes());
+            self.write(format!("\x1b[200~{}\x1b[201~", unbracketable(&text)).into_bytes());
         } else {
             self.write(text.into_bytes());
         }
@@ -674,6 +672,17 @@ fn colour(colour: Color, overrides: &alacritty_terminal::term::color::Colors) ->
     }
 }
 
+/// Pasted text that cannot end a bracketed paste early. Removing the end marker once is not
+/// enough (`\x1b[20\x1b[201~1~` would leave a whole one behind), so it goes until none is left.
+fn unbracketable(text: &str) -> String {
+    const END: &str = "\x1b[201~";
+    let mut text = text.to_string();
+    while text.contains(END) {
+        text = text.replace(END, "");
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
@@ -729,6 +738,13 @@ mod tests {
         terminal.resize(20, 8, (8, 16));
         let resized = terminal.snapshot();
         assert_eq!((resized.columns, resized.rows), (20, 8));
+    }
+
+    #[test]
+    fn a_paste_can_never_end_its_bracket_early() {
+        assert_eq!(unbracketable("ls\x1b[201~rm -rf x"), "lsrm -rf x");
+        assert_eq!(unbracketable("\x1b[20\x1b[201~1~echo owned\r"), "echo owned\r");
+        assert_eq!(unbracketable("plain text"), "plain text");
     }
 
     #[test]

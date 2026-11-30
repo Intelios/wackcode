@@ -421,11 +421,12 @@ mod screen_control {
         let done = run(&setup.chat, "computer_act", save("Save only works with TextEdit in front")).await.unwrap().text;
         assert!(done.contains("clicked at (840, 665) with the pointer"), "{done}");
         assert!(asked.lock().unwrap().iter().any(|ask| matches!(ask, Ask::Screen { reason, apps } if reason.contains("in front") && apps == &vec!["TextEdit".to_string()])));
-        let state = setup.desktop.state.lock().unwrap();
-        assert_eq!(state.frontmost, Some(10), "TextEdit came to the front");
-        assert!(matches!(state.screen_inputs.as_slice(), [ScreenInput::Click { point: (840.0, 665.0), count: 1, .. }]));
-        assert!(state.watching.is_some(), "the user's input is watched");
-        drop(state);
+        {
+            let state = setup.desktop.state.lock().unwrap();
+            assert_eq!(state.frontmost, Some(10), "TextEdit came to the front");
+            assert!(matches!(state.screen_inputs.as_slice(), [ScreenInput::Click { point: (840.0, 665.0), count: 1, .. }]));
+            assert!(state.watching.is_some(), "the user's input is watched");
+        }
         run(&setup.chat, "computer_act", save("again")).await.unwrap();
         assert_eq!(screen_cards(&asked), 1, "once per run");
         assert!(setup.chat.holds_screen());

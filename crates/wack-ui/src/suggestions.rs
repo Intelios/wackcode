@@ -330,7 +330,7 @@ mod tests {
 
     #[test]
     fn links_find_only_this_chats_started_chats() {
-        let chats = vec![
+        let chats = [
             Chat {
                 id: "a".into(),
                 project: Some("p".into()),

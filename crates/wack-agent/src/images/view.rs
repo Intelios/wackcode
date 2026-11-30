@@ -61,6 +61,22 @@ pub fn media_type(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// A BMP or TIFF file as a PNG, which every provider takes (they take neither of those), or
+/// `None` for anything else, including a file that only starts like one.
+pub fn as_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    let format = if bytes.starts_with(b"BM") {
+        ImageFormat::Bmp
+    } else if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
+        ImageFormat::Tiff
+    } else {
+        return None;
+    };
+    let picture = image::load_from_memory_with_format(bytes, format).ok()?;
+    let mut png = Vec::new();
+    picture.write_to(&mut Cursor::new(&mut png), ImageFormat::Png).ok()?;
+    Some(png)
+}
+
 /// A picture's width and height, read from its header without decoding it.
 pub fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok()

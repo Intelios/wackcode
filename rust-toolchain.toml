@@ -1,3 +1,5 @@
 [toolchain]
-channel = "stable"
+# Pinned so a new stable release can never break the build unannounced: GPUI pulls in crates
+# (`block`, `proc-macro-error2`) that Rust has flagged as future-incompatible. Bump on purpose.
+channel = "1.98.1"
 components = ["rustfmt", "clippy"]

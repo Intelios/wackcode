@@ -153,4 +153,16 @@ mod tests {
         assert!(find(json!({ "pattern": "*", "limit": 2 })).await.unwrap().contains("[Stopped at 2 paths."));
         assert!(find(json!({ "pattern": "*.rs", "path": "README.md" })).await.is_err());
     }
+
+    #[tokio::test]
+    async fn gitignore_is_respected_in_a_folder_that_is_not_a_repository() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        std::fs::create_dir_all(root.join("build")).unwrap();
+        std::fs::write(root.join(".gitignore"), "build/\n").unwrap();
+        std::fs::write(root.join("build/out.rs"), "").unwrap();
+        std::fs::write(root.join("main.rs"), "").unwrap();
+        let context = ToolContext::detached(root.to_path_buf());
+        assert_eq!(Find.run(json!({ "pattern": "*.rs" }), &context).await.unwrap().text, "main.rs");
+    }
 }

@@ -742,9 +742,11 @@ pub(crate) mod tests {
         assert_eq!(layout, before, "every move into the bottom dock is refused");
 
         // A layout saved with a terminal at the bottom brings it back to the side panel.
-        let mut saved = Layout::default();
-        saved.bottom = Some(Node::Stack(Stack { panes: vec![Pane { id: 7, kind: PaneKind::Terminal }], active: 0 }));
-        saved.next_id = 8;
+        let saved = Layout {
+            bottom: Some(Node::Stack(Stack { panes: vec![Pane { id: 7, kind: PaneKind::Terminal }], active: 0 })),
+            next_id: 8,
+            ..Layout::default()
+        };
         let restored = Layout::from_saved(Some(&serde_json::to_value(&saved).unwrap()));
         assert!(restored.bottom.is_none());
         assert_eq!(restored.find(7).map(|(dock, _)| dock), Some(Dock::Right));

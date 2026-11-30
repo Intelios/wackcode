@@ -21,11 +21,30 @@ pub struct HttpProvider {
     format: WireFormat,
     base_url: String,
     api_key: String,
-    client: reqwest::Client,
 }
 
 impl HttpProvider {
     pub fn new(format: WireFormat, base_url: &str, api_key: &str) -> Result<Self, String> {
+        Ok(Self {
+            format,
+            base_url: base_url.trim().trim_end_matches('/').to_string(),
+            api_key: api_key.trim().to_string(),
+        })
+    }
+
+    /// The network client for a request starting now. A provider is built for every run, so the
+    /// client is shared instead: one per Tokio runtime (a pooled connection belongs to the runtime
+    /// that opened it), which keeps connections to a provider open between messages rather than
+    /// paying for a new TLS handshake each time. It holds no key: that goes on each request.
+    fn client(&self) -> Result<reqwest::Client, LlmError> {
+        static CLIENTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<tokio::runtime::Id, reqwest::Client>>> =
+            std::sync::LazyLock::new(Default::default);
+        let runtime = tokio::runtime::Handle::try_current().ok().map(|handle| handle.id());
+        if let Some(runtime) = runtime
+            && let Some(client) = CLIENTS.lock().unwrap_or_else(|error| error.into_inner()).get(&runtime)
+        {
+            return Ok(client.clone());
+        }
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(30))
             // A reply can take many minutes, but silence for this long means the connection died.
@@ -37,13 +56,11 @@ impl HttpProvider {
             .no_brotli()
             .no_deflate()
             .build()
-            .map_err(|error| format!("Could not set up the network client: {error}"))?;
-        Ok(Self {
-            format,
-            base_url: base_url.trim().trim_end_matches('/').to_string(),
-            api_key: api_key.trim().to_string(),
-            client,
-        })
+            .map_err(|error| self.fail(LlmError::new(ErrorKind::Network, format!("Could not set up the network client: {error}"))))?;
+        if let Some(runtime) = runtime {
+            CLIENTS.lock().unwrap_or_else(|error| error.into_inner()).insert(runtime, client.clone());
+        }
+        Ok(client)
     }
 
     /// The resolved base URL this provider sends requests to.
@@ -174,7 +191,7 @@ impl HttpProvider {
                 }
                 _ => {}
             }
-            let mut call = self.client.get(url.clone()).timeout(Duration::from_secs(30)).header("accept", "application/json");
+            let mut call = self.client().map_err(|error| error.message)?.get(url.clone()).timeout(Duration::from_secs(30)).header("accept", "application/json");
             if self.host_is("opencode.ai") {
                 call = call.header("user-agent", "WackCode");
             }
@@ -313,7 +330,7 @@ impl Provider for HttpProvider {
             WireFormat::MistralConversations => mistral::body(request),
         };
         let url = self.url(&request.model).map_err(|error| self.fail(error))?;
-        let mut call = self.client.post(url).header("accept", "text/event-stream").json(&body);
+        let mut call = self.client()?.post(url).header("accept", "text/event-stream").json(&body);
         if self.format == WireFormat::AnthropicMessages {
             call = call.header("anthropic-version", compat.anthropic_version);
         }

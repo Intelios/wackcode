@@ -633,6 +633,12 @@ impl Agent {
                 }
                 Some(Err(Some(error))) => {
                     self.record(Purpose::Chat, started, CallOutcome::Failed, None);
+                    // The user saw this text before the reply failed, so it stays, as when they
+                    // stop it: a retry or their next message then reads on from it.
+                    let text = written.into_inner().unwrap();
+                    if !text.trim().is_empty() {
+                        self.session.push(Message { role: Role::Assistant, content: vec![Block::Text { text }] }, None)?;
+                    }
                     return Err(error.message);
                 }
                 Some(Ok(response)) => {
@@ -1438,6 +1444,15 @@ mod tests {
         let mut rig = rig_recording(vec![Step::Fail(LlmError::new(ErrorKind::Auth, "no."))], calls.clone());
         assert!(rig.run("go", &Control::new()).await.is_err());
         assert_eq!(calls.summary(), [(Purpose::Chat, CallOutcome::Failed, None)]);
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_fails_part_way_keeps_the_words_the_user_saw() {
+        let failure = LlmError::new(ErrorKind::Invalid, "The provider broke off.");
+        let mut rig = rig(vec![Step::FailAfter { text: "Half of the ans".into(), error: failure }], Vec::new());
+        assert_eq!(rig.run("go", &Control::new()).await, Err("The provider broke off.".to_string()));
+        let last = rig.agent.session().messages().last().unwrap();
+        assert_eq!((last.role, last.text()), (Role::Assistant, "Half of the ans".to_string()));
     }
 
     #[tokio::test]

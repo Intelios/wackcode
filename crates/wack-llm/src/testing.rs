@@ -18,6 +18,8 @@ pub enum Step {
     Fail(LlmError),
     /// Streams `text` as a delta, then never finishes: for tests that stop a run mid-reply.
     Hang { text: String },
+    /// Streams `text` as a delta, then fails: a reply that broke off part-way.
+    FailAfter { text: String, error: LlmError },
 }
 
 /// Answers each request with the next step of its script and remembers every request it was sent.
@@ -52,6 +54,10 @@ impl Provider for ScriptedProvider {
         match step {
             None => panic!("the script ran out: the agent made a request the test did not expect"),
             Some(Step::Fail(error)) => Err(error),
+            Some(Step::FailAfter { text, error }) => {
+                deltas(Delta::Text(text));
+                Err(error)
+            }
             Some(Step::Hang { text }) => {
                 deltas(Delta::Text(text));
                 loop {

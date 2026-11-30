@@ -255,7 +255,7 @@ mod tests {
     #[tokio::test]
     async fn a_chat_with_no_suggestions_saves_nothing() {
         let folder = tempfile::tempdir().unwrap();
-        let mut session = Session::create(&folder.path().join("chat.jsonl"), folder.path()).unwrap();
+        let session = Session::create(&folder.path().join("chat.jsonl"), folder.path()).unwrap();
         let suggestions = Suggestions::new(&session);
         assert!(suggestions.state_to_save().is_empty());
     }
@@ -263,7 +263,7 @@ mod tests {
     #[test]
     fn the_spec_runs_while_planning() {
         let folder = tempfile::tempdir().unwrap();
-        let mut session = Session::create(&folder.path().join("chat.jsonl"), folder.path()).unwrap();
+        let session = Session::create(&folder.path().join("chat.jsonl"), folder.path()).unwrap();
         let spec = Suggestions::new(&session).spec();
         assert_eq!(spec.name, SUGGEST_TASK);
         assert!(spec.parallel_safe);

@@ -26,7 +26,7 @@ impl Tool for Read {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "read".into(),
-            description: format!("Reads a text file, or shows you a picture file (PNG, JPEG, GIF or WebP). Returns up to {MAX_LINES} lines or {} KB, whichever comes first, with 1-based line numbers (e.g. 42: text), and says how to continue when there is more. Omit the line-number prefix when passing old_text to edit. Use offset and limit to read part of a large file.", MAX_BYTES / 1024),
+            description: format!("Reads a text file, or shows you a picture file (PNG, JPEG, GIF, WebP, BMP or TIFF). Returns up to {MAX_LINES} lines or {} KB, whichever comes first, with 1-based line numbers (e.g. 42: text), and says how to continue when there is more. Omit the line-number prefix when passing old_text to edit. Use offset and limit to read part of a large file.", MAX_BYTES / 1024),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -56,6 +56,8 @@ impl Tool for Read {
             return Err(format!("{} is too large to read ({} MB). Search it with grep, or read part of it with a shell command.", input.path, size.len() / 1024 / 1024));
         }
         let bytes = tokio::fs::read(&path).await.map_err(|error| format!("Could not read {}: {error}.", input.path))?;
+        // BMP and TIFF are shown as PNG: no provider takes them as they are.
+        let bytes = view::as_png(&bytes).unwrap_or(bytes);
         if let Some(media) = view::media_type(&bytes) {
             // The agent makes the viewing copy and saves the original (`images::ingest`), and
             // leaves the picture out of the request when this model cannot view it.
@@ -133,6 +135,19 @@ mod tests {
         assert_eq!(output.images[0].media_type, "image/png");
         assert_eq!(output.images[0].label.as_deref(), Some("logo.png"));
         assert_eq!(view::decode(&output.images[0].data).unwrap(), png);
+    }
+
+    #[tokio::test]
+    async fn a_bmp_comes_back_as_a_png_and_text_starting_bm_stays_text() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut bmp = Vec::new();
+        image::DynamicImage::new_rgb8(4, 2).write_to(&mut std::io::Cursor::new(&mut bmp), image::ImageFormat::Bmp).unwrap();
+        std::fs::write(folder.path().join("old.bmp"), &bmp).unwrap();
+        std::fs::write(folder.path().join("notes.txt"), "BMW service notes\n").unwrap();
+        let output = Read.run(json!({ "path": "old.bmp" }), &context(&folder)).await.unwrap();
+        assert_eq!(output.text, "old.bmp is a picture, 4 × 2 pixels.");
+        assert_eq!(output.images[0].media_type, "image/png");
+        assert_eq!(Read.run(json!({ "path": "notes.txt" }), &context(&folder)).await.unwrap().text, "1: BMW service notes\n");
     }
 
     #[tokio::test]

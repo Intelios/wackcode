@@ -457,7 +457,15 @@ impl Feature for TasksFeature {
     }
 
     fn state_to_save(&self) -> Vec<(String, Value)> {
-        let list = self.tasks.list();
+        // Saved after every command, so each is kept to its first line: only that is read back
+        // (`TasksFeature::new`), and a heredoc written out in full would be saved again with
+        // every command after it.
+        let list: Vec<TaskInfo> = self
+            .tasks
+            .list()
+            .into_iter()
+            .map(|info| TaskInfo { command: first_line(&info.command).to_string(), ..info })
+            .collect();
         vec![(TASKS_STATE.to_string(), serde_json::to_value(list).unwrap_or(Value::Null))]
     }
 

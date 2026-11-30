@@ -589,7 +589,7 @@ pub fn activity(rows: &[WorkRow]) -> Option<String> {
     let target = match &row.target {
         Target::Code(text) if row.verb.as_ref() == "Fetched" => text.split('/').next().unwrap_or(text).to_string(),
         Target::Code(text) if row.verb.as_ref() != "Ran" => text.rsplit('/').next().unwrap_or(text).to_string(),
-        Target::Code(text) | Target::Words(text) | Target::Note(text) => text.to_string(),
+        Target::Code(text) | Target::Words(text) | Target::Note(text, _) => text.to_string(),
         Target::Thought(_) | Target::Stream(_) => String::new(),
     };
     Some(if target.is_empty() {
@@ -763,7 +763,7 @@ fn step_row(
         Step::Note(text) => WorkRow {
             key: key.to_string().into(),
             verb: "".into(),
-            target: Target::Note(text.clone().into()),
+            target: Target::Note(text.clone().into(), Rc::new(markdown::parse(text))),
             meta: Meta::None,
             detail: None,
             open: false,
@@ -821,7 +821,10 @@ fn thought_row(thought: &crate::conversation::Thought, key: &str, now_thinking: 
                 Some(started) => Meta::Thinking { started, at: now },
                 None => Meta::Running,
             },
-            detail: (!text.is_empty()).then(|| Detail::Thought { text: tail_chars(text, LIVE_BODY_CHARS).into(), live: true }),
+            detail: (!text.is_empty()).then(|| {
+                let tail = tail_chars(text, LIVE_BODY_CHARS);
+                Detail::Thought { blocks: Rc::new(markdown::parse(&tail)), text: tail.into(), live: true }
+            }),
             open: false,
             agent: None,
             pictures: Vec::new(),
@@ -837,7 +840,7 @@ fn thought_row(thought: &crate::conversation::Thought, key: &str, now_thinking: 
         .into(),
         target: Target::Thought(first_line(text).into()),
         meta: Meta::None,
-        detail: (!text.is_empty()).then(|| Detail::Thought { text: text.to_string().into(), live: false }),
+        detail: (!text.is_empty()).then(|| Detail::Thought { text: text.to_string().into(), blocks: Rc::new(markdown::parse(text)), live: false }),
         open: false,
         agent: None,
         pictures: Vec::new(),
@@ -1198,7 +1201,7 @@ fn past_tense(described: &str) -> Option<String> {
 /// The kind of step a row counts as in a group's sentence; `None` for what is not counted
 /// (thoughts, notes, events).
 fn kind_of(row: &WorkRow) -> Option<&'static str> {
-    if row.is_thought() || matches!(row.target, Target::Note(_)) {
+    if row.is_thought() || matches!(row.target, Target::Note(..)) {
         return None;
     }
     Some(match row.verb.as_ref() {
@@ -1299,6 +1302,44 @@ pub(crate) fn first_line(text: &str) -> String {
 }
 
 /// The skill a `…/<skill>/SKILL.md` path loads.
+/// The most of a read a row opens to; the rest is a line saying how much more there was.
+const READ_LINES: usize = 400;
+
+/// What a read returned, as numbered lines: `12: text` as line 12, and anything else (a note that
+/// a line was too long, or where to continue) as a quiet line between them.
+pub(crate) fn read_lines(text: &str) -> Vec<DiffLine> {
+    let mut lines: Vec<DiffLine> = Vec::new();
+    for line in text.lines() {
+        let numbered = line.split_once(": ").and_then(|(number, rest)| number.parse::<u32>().ok().map(|number| (number, rest)));
+        let numbered = numbered.or_else(|| line.strip_suffix(':').and_then(|number| number.parse::<u32>().ok()).map(|number| (number, "")));
+        match numbered {
+            Some((number, rest)) => lines.push(DiffLine { kind: LineKind::Context, number: Some(number), text: rest.to_string().into() }),
+            None if line.trim().is_empty() => {}
+            None => lines.push(DiffLine { kind: LineKind::Gap, number: None, text: line.trim().trim_start_matches('[').trim_end_matches(']').to_string().into() }),
+        }
+    }
+    if lines.len() > READ_LINES {
+        let more = lines.len() - READ_LINES;
+        lines.truncate(READ_LINES);
+        lines.push(DiffLine { kind: LineKind::Gap, number: None, text: format!("{more} more lines").into() });
+    }
+    lines
+}
+
+/// What a read returned, without its line numbers: the file's own text.
+fn read_text(text: &str) -> String {
+    read_lines(text).into_iter().filter(|line| line.kind == LineKind::Context).map(|line| line.text.to_string()).collect::<Vec<_>>().join("\n")
+}
+
+/// A skill's words without its `---` header of name and description.
+fn without_front_matter(text: &str) -> &str {
+    let Some(rest) = text.strip_prefix("---\n") else { return text };
+    match rest.find("\n---") {
+        Some(end) => rest[end + 4..].trim_start_matches(['\n', '-']).trim_start(),
+        None => text,
+    }
+}
+
 fn skill_folder(path: &str) -> Option<String> {
     let path = Path::new(path);
     (path.file_name()? == "SKILL.md").then(|| path.parent()?.file_name().map(|name| name.to_string_lossy().into_owned()))?
@@ -1344,11 +1385,12 @@ pub fn tool_row(tool: &ToolStep, cwd: &Path, live: bool) -> WorkRow {
         // Loading a skill is the agent choosing to follow it, so it reads as that, named by its
         // folder. The path's shape decides, not the skills on disk now, so an old chat still reads
         // right after a skill is renamed or removed.
+        // Either opens to what the agent read: a skill as the Markdown it is, a file as its lines.
         "read" if text_field(input, "path").and_then(skill_folder).is_some() => (
             "Used skill",
             Target::Words(text_field(input, "path").and_then(skill_folder).unwrap_or_default().into()),
             None,
-            None,
+            ok.map(read_text).map(|text| Detail::Markdown(Rc::new(markdown::parse(without_front_matter(&text))))),
         ),
         "read" => (
             "Read",
@@ -1358,7 +1400,7 @@ pub fn tool_row(tool: &ToolStep, cwd: &Path, live: bool) -> WorkRow {
                 None if text.starts_with("(The file is empty") => "empty".into(),
                 None => plural(result_lines(text), "line", "lines"),
             }),
-            None,
+            ok.filter(|text| picture_size(text).is_none() && !text.starts_with("(The file is empty")).map(read_lines).filter(|lines| !lines.is_empty()).map(Detail::File),
         ),
         "write" => {
             let content = text_field(input, "content").unwrap_or("");
@@ -1546,7 +1588,7 @@ pub fn tool_row(tool: &ToolStep, cwd: &Path, live: bool) -> WorkRow {
             if text_field(input, "name").is_some_and(|name| !name.trim().is_empty()) { "Updated memory" } else { "Saved memory" },
             Target::Words(text_field(input, "title").unwrap_or("").into()),
             None,
-            text_field(input, "body").map(|body| Detail::Text(body.to_string().into())),
+            text_field(input, "body").map(|body| Detail::Markdown(Rc::new(markdown::parse(body)))),
         ),
         wack_core::memory::MEMORY_RECALL => {
             let names: Vec<&str> = input
@@ -2208,7 +2250,7 @@ fn agent_news_row(news: &News, id: &str, key: &str) -> WorkRow {
         verb: verb.into(),
         target: Target::Words(format!("{} · {task}", role_name(&role)).into()),
         meta,
-        detail: report.map(|report| Detail::Text(report.into())),
+        detail: report.map(|report| Detail::Markdown(Rc::new(markdown::parse(&report)))),
         open: false,
         agent: None,
         pictures: Vec::new(),
@@ -2359,7 +2401,7 @@ mod tests {
         let saved = tool_row(&tool("memory_save", json!({ "type": "user", "title": "Tabs", "description": "", "body": "Prefers tabs" }), Some(("Saved user_tabs: Tabs", false))), cwd, false);
         assert_eq!(saved.verb.as_ref(), "Saved memory");
         assert!(matches!(&saved.target, Target::Words(words) if words.as_ref() == "Tabs"));
-        assert!(matches!(&saved.detail, Some(Detail::Text(body)) if body.as_ref() == "Prefers tabs"));
+        assert!(matches!(&saved.detail, Some(Detail::Markdown(body)) if body.len() == 1));
         let updated = tool_row(&tool("memory_save", json!({ "type": "user", "title": "Tabs", "body": "b", "name": "user_tabs" }), None), cwd, true);
         assert_eq!(updated.verb.as_ref(), "Updated memory");
         let recalled = tool_row(&tool("memory_recall", json!({ "names": ["user_tabs", "project_x"] }), Some(("# Tabs (user)\nPrefers tabs", false))), cwd, false);
@@ -2466,6 +2508,21 @@ mod tests {
         assert_eq!(tally(std::slice::from_ref(&skill)), "1 skill");
         let read = tool_row(&tool("read", json!({ "path": "a.rs" }), Some(("1\n2\n3\n\n[Lines 1-3 of 9. Continue with offset=4.]", false))), cwd, false);
         assert!(matches!(&read.meta, Meta::Note(note) if note.as_ref() == "3 lines"));
+        // Both open to what was read: a file as its numbered lines, a skill as its Markdown.
+        let read = tool_row(&tool("read", json!({ "path": "a.rs" }), Some(("1: fn main() {\n2: \n3: }\n\n[Lines 1-3 of 9. Continue with offset=4.]", false))), cwd, false);
+        let Some(Detail::File(lines)) = &read.detail else { panic!("{:?}", read.detail) };
+        assert_eq!(lines.iter().map(|line| (line.number, line.text.as_ref())).collect::<Vec<_>>(), vec![
+            (Some(1), "fn main() {"),
+            (Some(2), ""),
+            (Some(3), "}"),
+            (None, "Lines 1-3 of 9. Continue with offset=4."),
+        ]);
+        let skill = tool_row(&tool("read", json!({ "path": "/s/pdf/SKILL.md" }), Some(("1: ---\n2: name: pdf\n3: ---\n4: # PDFs\n5: \n6: - **Fill** forms", false))), cwd, false);
+        let Some(Detail::Markdown(blocks)) = &skill.detail else { panic!("{:?}", skill.detail) };
+        assert!(matches!(&blocks[0], markdown::Block::Heading(1, _)), "the header of name and description is left out: {blocks:?}");
+        assert!(matches!(&blocks[1], markdown::Block::List { .. }));
+        let picture = tool_row(&tool("read", json!({ "path": "a.png" }), Some(("a.png is a picture, 10 × 10 pixels.", false))), cwd, false);
+        assert!(picture.detail.is_none(), "a picture shows as itself");
         let running = tool_row(&tool("bash", json!({ "command": "cargo test\n--quiet" }), None), cwd, true);
         assert!(matches!(running.meta, Meta::Running));
         assert!(matches!(&running.target, Target::Code(command) if command.as_ref() == "cargo test"));
@@ -2914,7 +2971,7 @@ mod tests {
         let row = news_row(&news, "news-4");
         assert_eq!(row.verb.as_ref(), "Reported");
         assert!(matches!(&row.target, Target::Words(text) if text.as_ref() == "Explore · Find the loop"));
-        assert!(matches!(&row.detail, Some(Detail::Text(text)) if text.starts_with("It's in agent.rs.")));
+        assert!(matches!(&row.detail, Some(Detail::Markdown(blocks)) if matches!(&blocks[0], markdown::Block::Paragraph(spans) if spans[0].text.starts_with("It's in agent.rs."))));
         let lost = News { tag: "agent:a1:interrupted".into(), text: "Agent a1 (explore · Find the loop) was stopped when WackCode quit, before it reported.".into() };
         assert_eq!(news_row(&lost, "n").verb.as_ref(), "Stopped");
     }

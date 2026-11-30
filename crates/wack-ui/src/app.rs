@@ -417,7 +417,7 @@ impl AppState {
         // Shuffle-on-open: rotate the backdrop before applying the theme so the window's first
         // frame already wears the picture and theme this launch picked.
         let appearance_notice = store.shuffle_backdrop_on_open().err().map(Into::into);
-        let draft = cx.new(|cx| TextField::new(Type::Body, NEW_CHAT_PLACEHOLDER, cx).multiline(COMPOSER_ROWS).takes_pictures());
+        let draft = cx.new(|cx| TextField::new(Type::Body, NEW_CHAT_PLACEHOLDER, cx).multiline(COMPOSER_ROWS).takes_pictures().shows_mentions());
         let draft_subscription = cx.subscribe(&draft, |app, _, event, cx| match event {
             TextFieldEvent::Enter | TextFieldEvent::SendNow => app.start_chat(cx),
             TextFieldEvent::Changed => {

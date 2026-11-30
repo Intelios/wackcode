@@ -301,6 +301,12 @@ pub fn all() -> Vec<Scene> {
             build: |_, cx| chat_scene(fixtures::thinking_turn(&["turn-1-3"]), cx),
         },
         Scene {
+            name: "transcript-reads",
+            description: "A skill and a file the agent read, each opened to what it read: the skill as Markdown, the file as numbered lines; mentions in the message.",
+            size: WINDOW,
+            build: |_, cx| chat_scene(fixtures::reads_turn(&["turn-1", "r-1", "r-2"]), cx),
+        },
+        Scene {
             name: "chat-groups-backdrop",
             description: "The grouped turn over a backdrop, with a live thought below.",
             size: WINDOW,

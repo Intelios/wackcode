@@ -719,7 +719,7 @@ fn started_call(conversation: &mut Conversation, id: &str, name: &str, input: se
     call(conversation, id, name, input, result, at);
 }
 
-const THINKING: &str = "The Compare page picks its pair in loadCatalog(): the URL first, then the saved tt.compare.pair preference, then the two most-used models. So \"start blank\" means dropping the last two fallbacks and letting the URL be the only record of a matchup.\n\nBut the model list still has to load, or the two pickers have nothing in them. That is one cheap get_model_stats call; the comparison itself must wait until both sides are chosen and differ.\n\nEdge cases: a URL naming a model that was hidden or renamed should clear to blank with a notice rather than fail; a pair of the same model is not a matchup; and a sync while the page is blank must not fire a comparison.";
+const THINKING: &str = "The Compare page picks its pair in `loadCatalog()`: the URL first, then the saved `tt.compare.pair` preference, then the two most-used models. So **\"start blank\"** means dropping the last two fallbacks and letting the URL be the only record of a matchup.\n\nBut the model list still has to load, or the two pickers have nothing in them. That is one cheap `get_model_stats` call; the comparison itself must wait until both sides are chosen and differ.\n\nEdge cases:\n\n- a URL naming a model that was **hidden or renamed** should clear to blank with a notice rather than fail;\n- a pair of the same model is not a matchup;\n- a sync while the page is blank must not fire a comparison.";
 
 /// A finished turn the way a real one reads: reasoning and reading folded into a line, the
 /// model's own words between, the edits and checks folded, the answer and its changes.
@@ -796,6 +796,23 @@ pub fn thinking_turn(open: &[&str]) -> Vec<Item> {
     conversation.apply(&Event::Reply { usage: None }, now - 47_000);
     conversation.apply(&Event::Text("Found where the pair is chosen. Working out the blank state before I touch it.".into()), now - 46_000);
     conversation.apply(&Event::Thinking(THINKING.into()), now - 34_000);
+    items(&conversation, open, now)
+}
+
+/// A finished turn that loaded a skill and read a file, both opened to what the agent read, then
+/// said what it found as a list.
+pub fn reads_turn(open: &[&str]) -> Vec<Item> {
+    let mut conversation = Conversation::default();
+    let now = START + 90_000;
+    conversation.send("Fill in @forms/intake.pdf from @notes/ada.md", now - 60_000);
+    let skill = "1: ---\n2: name: pdf\n3: description: Read, fill and merge PDF files.\n4: ---\n5: # Filling PDF forms\n6: \n7: Use **pdftk** for forms with fields:\n8: \n9: 1. List them with `pdftk form.pdf dump_data_fields`.\n10: 2. Write the values as an FDF file.\n11: 3. Fill with `pdftk form.pdf fill_form values.fdf output filled.pdf flatten`.\n12: \n13: A field that takes a picture (a signature) can't be filled this way: say so.";
+    started_call(&mut conversation, "r-1", "read", json!({ "path": "/Users/you/.agents/skills/pdf/SKILL.md" }), Some(skill), now - 50_000);
+    let notes = "1: # Ada Lovelace\n2: \n3: - Email: ada@example.com\n4: - Born: 10 December 1815\n5: - Address: 12 St James's Square, London\n6: \n7: Prefers to be contacted by post.";
+    started_call(&mut conversation, "r-2", "read", json!({ "path": format!("{CWD}/notes/ada.md") }), Some(notes), now - 48_000);
+    started_call(&mut conversation, "r-3", "bash", json!({ "command": "pdftk forms/intake.pdf dump_data_fields", "description": "List the form's fields" }), Some("FieldName: name\nFieldName: email\nFieldName: dob\nFieldName: signature"), now - 40_000);
+    conversation.apply(&Event::Text("The form has four fields. Three come straight from the notes:\n\n- **name** and **email** as written\n- **dob** as `10/12/1815`, the form's *DD/MM/YYYY*\n\nThe **signature** takes a picture, so I've left it for you.".into()), now - 30_000);
+    conversation.apply(&Event::Reply { usage: None }, now - 30_000);
+    conversation.finish(&Ok(Outcome::Done), now - 29_000);
     items(&conversation, open, now)
 }
 

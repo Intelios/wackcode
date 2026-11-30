@@ -13,7 +13,8 @@
 //! A list can borrow the field's keys while it is open over it (the composer's `/` menu): with
 //! [`TextField::set_completing`] on, ↑ ↓ ⇥ ↩ ⎋ become [`TextFieldEvent::Menu`] for the owner,
 //! through the `TextField && completing` key context. [`TextField::set_highlight`] draws a
-//! range in the accent colour (a recognised `/command`).
+//! range in the accent colour (a recognised `/command`). A field that [`TextField::shows_mentions`]
+//! draws each `@path` mention as the sent message does: in mono, in the accent, on a soft ground.
 
 pub mod edit;
 
@@ -212,6 +213,8 @@ pub struct TextField {
     completing: bool,
     /// Drawn in the accent colour.
     highlight: Option<Range<usize>>,
+    /// `@` mentions are drawn as tokens.
+    mentions: bool,
     /// Pastes pictures and files instead of ignoring them.
     pictures: bool,
     pasted: Vec<Pasted>,
@@ -242,9 +245,16 @@ impl TextField {
             goal_x: None,
             completing: false,
             highlight: None,
+            mentions: false,
             pictures: false,
             pasted: Vec::new(),
         }
+    }
+
+    /// Draws `@` mentions as tokens, as the transcript shows them once sent.
+    pub fn shows_mentions(mut self) -> Self {
+        self.mentions = true;
+        self
     }
 
     /// Takes pasted pictures and files: a paste with no text holds them for
@@ -909,6 +919,8 @@ impl Render for TextField {
 struct Shaping {
     text: SharedString,
     runs: Vec<TextRun>,
+    /// Where `@` mentions are, in the shaped text, for their grounds.
+    mentions: Vec<Range<usize>>,
     font_size: Pixels,
     line_height: Pixels,
     max_rows: usize,
@@ -936,6 +948,9 @@ struct Prepainted {
     lines: Vec<WrappedLine>,
     placeholder: bool,
     selections: Vec<Bounds<Pixels>>,
+    /// The `@` mentions' grounds, and how they are painted.
+    mentions: Vec<Bounds<Pixels>>,
+    mention_ground: crate::grounds::Ground,
     caret: Option<Bounds<Pixels>>,
     selection_colour: Hsla,
     caret_colour: Hsla,
@@ -962,16 +977,30 @@ fn shaping(field: &TextField, theme: &Theme) -> Shaping {
     let placeholder = display.is_empty();
     let text: SharedString = if placeholder { field.placeholder.clone() } else { display.into() };
     let colour = if placeholder { theme.text_faint } else { theme.text };
-    let run = |len: usize, underline: bool, lit: bool| {
-        let color = if lit { theme.accent_text } else { colour };
+    let mono = Font { family: crate::typography::MONO_FONT.into(), ..font.clone() };
+    let run = |len: usize, underline: bool, lit: bool, mention: bool| {
+        let color = if lit || mention { theme.accent_text } else { colour };
         TextRun {
             len,
-            font: font.clone(),
+            font: if mention { mono.clone() } else { font.clone() },
             color,
             background_color: None,
             underline: underline.then_some(UnderlineStyle { color: Some(color), thickness: px(1.), wavy: false }),
             strikethrough: None,
         }
+    };
+    let mentions: Vec<Range<usize>> = if field.mentions && !placeholder && !field.masked {
+        let mut at = 0;
+        wack_core::files::split_mentions(&text)
+            .into_iter()
+            .filter_map(|segment| {
+                let range = at..at + segment.text.len();
+                at = range.end;
+                segment.mention.then_some(range)
+            })
+            .collect()
+    } else {
+        Vec::new()
     };
     // Runs change wherever composing text (underlined) or the highlight (lit) starts or ends.
     let marked = field.buffer.marked().filter(|_| !placeholder).map(|marked| field.display_offset(marked.start)..field.display_offset(marked.end));
@@ -981,7 +1010,7 @@ fn shaping(field: &TextField, theme: &Theme) -> Shaping {
         .filter(|range| !placeholder && !field.masked && range.end <= field.buffer.text().len())
         .map(|range| field.display_offset(range.start)..field.display_offset(range.end));
     let mut edges = vec![0, text.len()];
-    for range in marked.iter().chain(lit.iter()) {
+    for range in marked.iter().chain(lit.iter()).chain(mentions.iter()) {
         edges.extend([range.start.min(text.len()), range.end.min(text.len())]);
     }
     edges.sort_unstable();
@@ -990,14 +1019,16 @@ fn shaping(field: &TextField, theme: &Theme) -> Shaping {
         .windows(2)
         .filter(|edge| edge[1] > edge[0])
         .map(|edge| {
-            let within = |range: &Option<Range<usize>>| range.as_ref().is_some_and(|range| range.start <= edge[0] && edge[1] <= range.end);
-            run(edge[1] - edge[0], within(&marked), within(&lit))
+            let inside = |range: &Range<usize>| range.start <= edge[0] && edge[1] <= range.end;
+            let within = |range: &Option<Range<usize>>| range.as_ref().is_some_and(inside);
+            run(edge[1] - edge[0], within(&marked), within(&lit), mentions.iter().any(inside))
         })
         .collect::<Vec<_>>();
-    let runs = if runs.is_empty() { vec![run(text.len(), false, false)] } else { runs };
+    let runs = if runs.is_empty() { vec![run(text.len(), false, false, false)] } else { runs };
     Shaping {
         text,
         runs,
+        mentions,
         font_size: px(style.size),
         line_height: px(style.line_height),
         max_rows: if field.multiline { field.max_rows } else { 1 },
@@ -1121,6 +1152,23 @@ impl Element for FieldElement {
             .is_empty()
             .then(|| Bounds::new(point(origin.x + caret_at.x, origin.y + caret_at.y), size(px(2.), line_height)));
 
+        // Each mention's ground, row by row as it wraps: a little taller than its letters.
+        let high = (f32::from(shaping.font_size) * 1.32).min(f32::from(line_height));
+        let inset = (f32::from(line_height) - high) / 2.;
+        let mut mentions = Vec::new();
+        for range in &shaping.mentions {
+            let at = |index: usize| {
+                let position = locate(index);
+                Some((f32::from(position.x), f32::from(position.y)))
+            };
+            for (y, from, to) in crate::grounds::rows(range, shaping.text.len(), at, 0.) {
+                mentions.push(Bounds::new(
+                    point(origin.x + px(from - crate::grounds::FIELD_PAD_X), origin.y + px(y + inset)),
+                    size(px(to - from + 2. * crate::grounds::FIELD_PAD_X), px(high)),
+                ));
+            }
+        }
+
         let drawn = Drawn {
             // Shaped again for the field's own queries: the second call is served from GPUI's
             // per-frame line cache, and `WrappedLine` cannot be cloned.
@@ -1141,6 +1189,8 @@ impl Element for FieldElement {
             lines,
             placeholder,
             selections,
+            mentions,
+            mention_ground: crate::transcript::mention_ground(0..0, &theme),
             caret,
             selection_colour: theme.selection,
             caret_colour: theme.accent_text,
@@ -1166,6 +1216,13 @@ impl Element for FieldElement {
         };
         let focused = focus.is_focused(window);
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            for ground in prepainted.mentions.drain(..) {
+                let mut quad = fill(ground, prepainted.mention_ground.colour).corner_radii(px(crate::grounds::RADIUS));
+                if let Some(edge) = prepainted.mention_ground.edge {
+                    quad = quad.border_widths(px(1.)).border_color(edge);
+                }
+                window.paint_quad(quad);
+            }
             if focused {
                 for selection in prepainted.selections.drain(..) {
                     window.paint_quad(fill(selection, prepainted.selection_colour));

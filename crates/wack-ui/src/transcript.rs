@@ -249,8 +249,8 @@ pub enum Target {
     Code(SharedString),
     /// Words: a search, what a call does.
     Words(SharedString),
-    /// What the model said between steps, shown whole.
-    Note(SharedString),
+    /// What the model said between steps, shown whole: its text, and that parsed as Markdown.
+    Note(SharedString, Rc<Vec<markdown::Block>>),
     /// A settled thought: its first line, after "Thought for 12s".
     Thought(SharedString),
     /// A thought still coming: the newest of it, flattened to one line that runs into a caret.
@@ -289,13 +289,17 @@ fn thinking_clock(started: u64, at: u64, handlers: &Handlers) -> SharedString {
 #[derive(Clone, Debug)]
 pub enum Detail {
     Diff(Diff),
+    /// What a read returned, numbered as it was read, in a sheet that scrolls.
+    File(Vec<DiffLine>),
     /// A command's output or a tool's error, in mono.
     Output(SharedString),
-    /// A thought in full.
+    /// Words, plain.
     Text(SharedString),
+    /// Words the model or an agent wrote in Markdown (a report, a note, a skill), drawn as such.
+    Markdown(Rc<Vec<markdown::Block>>),
     /// A thought, in a body of capped height: the newest of it while `live` (pinned to its
-    /// end), all of it once settled (scrolling inside the body).
-    Thought { text: SharedString, live: bool },
+    /// end), all of it once settled (scrolling inside the body). `blocks` is `text` parsed.
+    Thought { text: SharedString, blocks: Rc<Vec<markdown::Block>>, live: bool },
     /// What the agent asked, with the user's picks.
     Asked(Vec<crate::question::Asked>),
 }
@@ -380,7 +384,7 @@ type Follow = (gpui::ScrollHandle, Rc<std::cell::Cell<bool>>);
 
 impl Follows {
     /// The scroll for `key`'s body, and whether it follows; a new one follows.
-    fn of(&self, key: &SharedString) -> Follow {
+    pub(crate) fn of(&self, key: &SharedString) -> Follow {
         self.0.borrow_mut().entry(key.clone()).or_insert_with(|| (gpui::ScrollHandle::new(), Rc::new(std::cell::Cell::new(true)))).clone()
     }
 }
@@ -421,24 +425,44 @@ fn command_bubble(bubble: gpui::Div, command: &CommandShown, theme: &Theme, hand
     })
 }
 
-/// A user message's words, with path-like and quoted `@` mentions tinted in mono.
+/// A user message's words, with path-like and quoted `@` mentions as version 2 drew them: in
+/// mono, in the accent, on a soft accent ground with a hairline round it.
 fn prompt_text(text: &SharedString, theme: &Theme) -> AnyElement {
     let segments = wack_core::files::split_mentions(text);
     if !segments.iter().any(|segment| segment.mention) {
         return text.clone().into_any_element();
     }
-    let runs: Vec<TextRun> = segments
-        .into_iter()
-        .map(|segment| TextRun {
-            len: segment.text.len(),
+    let mut grounds = Vec::new();
+    let mut shown = String::with_capacity(text.len() + 16);
+    let mut runs: Vec<TextRun> = Vec::new();
+    for segment in segments {
+        let start = shown.len();
+        if segment.mention {
+            // Padded inside its ground by a thin space at each end, as version 2's token was.
+            shown.push_str(crate::grounds::PAD);
+            shown.push_str(segment.text);
+            shown.push_str(crate::grounds::PAD);
+            grounds.push(mention_ground(start..shown.len(), theme));
+        } else {
+            shown.push_str(segment.text);
+        }
+        runs.push(TextRun {
+            len: shown.len() - start,
             font: font(if segment.mention { MONO_FONT } else { UI_FONT }),
             color: if segment.mention { theme.accent_text } else { theme.text },
             background_color: None,
             underline: None,
             strikethrough: None,
-        })
-        .collect();
-    StyledText::new(text.clone()).with_runs(runs).into_any_element()
+        });
+    }
+    let styled = StyledText::new(shown).with_runs(runs);
+    let layout = styled.layout().clone();
+    crate::grounds::grounded(styled, layout, grounds, Type::Body.style().size)
+}
+
+/// An `@` mention's ground: the accent, faint, edged a little stronger. Shared with the composer.
+pub fn mention_ground(range: std::ops::Range<usize>, theme: &Theme) -> crate::grounds::Ground {
+    crate::grounds::Ground { range, colour: theme.accent_wash, edge: Some(Hsla { a: theme.accent_line.a * 0.6, ..theme.accent_line }) }
 }
 
 /// The prompt a slash command sent, opened beneath its bubble.
@@ -737,8 +761,8 @@ fn rows_height(rows: &[WorkRow], earlier: bool) -> f32 {
             ROW + 33.
         } else if row.is_thought() {
             LINE
-        } else if matches!(row.target, Target::Note(_)) {
-            30.
+        } else if let Target::Note(text, _) = &row.target {
+            12. + 18. * (text.len() as f32 / 90.).ceil().max(1.)
         } else {
             ROW
         };
@@ -758,9 +782,11 @@ fn detail_height(detail: &Detail) -> f32 {
     let wrapped = |text: &str| (text.len() as f32 / 90.).ceil().max(1.) + text.matches("\n\n").count() as f32;
     12. + match detail {
         Detail::Diff(diff) => (diff.lines.len() as f32 * 20. + 14.).min(422.),
+        Detail::File(lines) => (lines.len() as f32 * 20. + 14.).min(FILE_SHEET + 2.),
         Detail::Output(text) => (lines(text) * 20. + 22.).min(322.),
         Detail::Thought { text, .. } => (wrapped(text) * 18.).min(THOUGHT_BODY),
         Detail::Text(text) => wrapped(text) * 18.,
+        Detail::Markdown(blocks) => (blocks.len() as f32 * 30.).min(MARKDOWN_SHEET + 24.),
         Detail::Asked(asked) => asked.len() as f32 * 64.,
     }
 }
@@ -976,8 +1002,11 @@ fn log_row(row: &WorkRow, live: bool, theme: &Theme, handlers: &Handlers) -> Any
     if row.is_thought() {
         return thought_line(row, live, theme, handlers);
     }
-    if let Target::Note(text) = &row.target {
-        return div().py(px(4.)).typography(Type::Ui).text_color(theme.text_soft).child(text.clone()).into_any_element();
+    if let Target::Note(_, blocks) = &row.target {
+        return div()
+            .py(px(4.))
+            .child(prose_column(&row.key, blocks, &[], false, Prose::quiet(theme.text_soft, theme.text), theme, handlers))
+            .into_any_element();
     }
     let running = row.meta.running();
     // A command the model described ("Run the test suite") says so in its own words: "Ran"
@@ -991,7 +1020,7 @@ fn log_row(row: &WorkRow, live: bool, theme: &Theme, handlers: &Handlers) -> Any
         Target::Code(text) if names_a_path(&row.verb) => path_words(text, theme),
         Target::Code(text) => div().min_w_0().truncate().typography(Type::Mono).text_color(theme.text_soft).child(text.clone()).into_any_element(),
         Target::Words(text) => div().min_w_0().truncate().typography(Type::Ui).text_color(theme.text_soft).child(text.clone()).into_any_element(),
-        Target::Note(_) | Target::Thought(_) | Target::Stream(_) => div().into_any_element(),
+        Target::Note(..) | Target::Thought(_) | Target::Stream(_) => div().into_any_element(),
     };
     let small = |text: SharedString, colour: Hsla| div().flex_none().typography(Type::Small).text_color(colour).child(text);
     let marked = |icon: Icon, text: SharedString, colour: Hsla| {
@@ -1327,9 +1356,9 @@ fn opened_detail(row: &WorkRow, above: f32, theme: &Theme, handlers: &Handlers) 
 /// thought's words.
 fn detail_view(detail: &Detail, key: &SharedString, theme: &Theme, handlers: &Handlers) -> AnyElement {
     match detail {
-        Detail::Diff(diff) => diff_sheet(diff, key, theme).into_any_element(),
+        Detail::Diff(diff) => diff_sheet(diff, key, theme, handlers).into_any_element(),
         Detail::Output(text) => sheet(theme)
-            .child(
+            .child(nested(
                 div()
                     .id(SharedString::from(format!("{key}-output")))
                     .max_h(px(320.))
@@ -1339,10 +1368,26 @@ fn detail_view(detail: &Detail, key: &SharedString, theme: &Theme, handlers: &Ha
                     .typography(Type::Code)
                     .text_color(theme.text_dim)
                     .child(text.clone()),
-            )
+                format!("{key}-output"),
+                handlers,
+            ))
             .into_any_element(),
         Detail::Asked(asked) => div().pl(px(GLYPH + GLYPH_GAP)).py(px(4.)).child(crate::question::asked_view(asked, theme)).into_any_element(),
-        Detail::Thought { text, live } => thought_body(text, *live, key, theme, handlers),
+        Detail::Thought { blocks, live, .. } => thought_body(blocks, *live, key, theme, handlers),
+        Detail::File(lines) => file_sheet(lines, key, theme, handlers).into_any_element(),
+        Detail::Markdown(blocks) => sheet(theme)
+            .child(nested(
+                div()
+                    .id(SharedString::from(format!("{key}-words")))
+                    .max_h(px(MARKDOWN_SHEET))
+                    .overflow_y_scroll()
+                    .px(px(16.))
+                    .py(px(12.))
+                    .child(prose_column(key, blocks, &[], false, Prose::quiet(theme.text_body, theme.text), theme, handlers)),
+                format!("{key}-words"),
+                handlers,
+            ))
+            .into_any_element(),
         Detail::Text(text) => div()
             .pl(px(GLYPH + GLYPH_GAP))
             .typography(Type::Ui)
@@ -1356,42 +1401,58 @@ fn detail_view(detail: &Detail, key: &SharedString, theme: &Theme, handlers: &Ha
 /// thought never sends the page scrolling endlessly (version 2 capped it the same way).
 const THOUGHT_BODY: f32 = 320.;
 
-/// A thought opened: its paragraphs, grey, indented under the duck's line, in a body of capped
-/// height that scrolls. Live, the body follows its end so the newest reasoning shows as it comes,
-/// until the reader scrolls up to read back; scrolling back down to the end follows again.
-fn thought_body(text: &SharedString, live: bool, key: &SharedString, theme: &Theme, handlers: &Handlers) -> AnyElement {
-    let paragraphs = div()
-        .flex()
-        .flex_col()
-        .gap(px(8.))
-        .typography(Type::Ui)
-        .text_color(if live { theme.text_soft } else { theme.text_dim })
-        .children(text.split("\n\n").map(str::trim).filter(|paragraph| !paragraph.is_empty()).map(|paragraph| div().child(SharedString::from(paragraph.to_string()))));
+/// A thought opened: its words, grey, drawn as the Markdown they were written in (lists, bold,
+/// code), indented under the duck's line, in a body of capped height that scrolls. Live, the body
+/// follows its end so the newest reasoning shows as it comes, until the reader scrolls up to read
+/// back; scrolling back down to the end follows again.
+fn thought_body(blocks: &Rc<Vec<markdown::Block>>, live: bool, key: &SharedString, theme: &Theme, handlers: &Handlers) -> AnyElement {
+    let prose = if live { Prose::quiet(theme.text_soft, theme.text) } else { Prose::quiet(theme.text_dim, theme.text_soft) };
+    let paragraphs = prose_column(key, blocks, &[], false, prose, theme, handlers);
     let (scroll, follow) = handlers.follows.of(key);
     if live && follow.get() {
         scroll.scroll_to_bottom();
     }
-    let watched = scroll.clone();
+    // Up leaves the end, so the words stay where the reader is; reaching the end again picks the
+    // newest back up. The wheel stays in the body while it can move (`nested_scroll`).
+    let scrolled: crate::nested_scroll::Scrolled = Rc::new(move |dy, at_end| {
+        if dy > 0. {
+            follow.set(false);
+        } else if at_end {
+            follow.set(true);
+        }
+    });
     div()
-        .id(SharedString::from(format!("{key}-body")))
-        .pl(px(INDENT - 1.))
-        .pr(px(12.))
-        .max_h(px(THOUGHT_BODY))
-        .overflow_y_scroll()
-        .track_scroll(&scroll)
-        .on_scroll_wheel(move |event, _, _| {
-            // Up leaves the end, so the words stay where the reader is; reaching the end again
-            // picks the newest back up.
-            let dy = f32::from(event.delta.pixel_delta(px(18.)).y);
-            let (at, end) = (-f32::from(watched.offset().y), f32::from(watched.max_offset().y));
-            if dy > 0. {
-                follow.set(false);
-            } else if at - dy >= end - 4. {
-                follow.set(true);
-            }
-        })
-        .child(paragraphs)
+        .relative()
+        .child(
+            div()
+                .id(SharedString::from(format!("{key}-body")))
+                .pl(px(INDENT - 1.))
+                .pr(px(12.))
+                .max_h(px(THOUGHT_BODY))
+                .overflow_y_scroll()
+                .track_scroll(&scroll)
+                .child(paragraphs),
+        )
+        .child(crate::nested_scroll::capture(key, scroll, Some(scrolled)))
         .into_any_element()
+}
+
+/// A scroll area inside the transcript that keeps the wheel to itself (`nested_scroll`). `area`
+/// carries its id and `overflow_y_scroll`; the chat keeps its scroll under `key`.
+fn nested(area: gpui::Stateful<gpui::Div>, key: String, handlers: &Handlers) -> gpui::Div {
+    let key = SharedString::from(key);
+    let (scroll, _) = handlers.follows.of(&key);
+    div().relative().child(area.track_scroll(&scroll)).child(crate::nested_scroll::capture(&key, scroll, None))
+}
+
+/// The tallest a file that was read, or a Markdown sheet, grows before it scrolls inside.
+const FILE_SHEET: f32 = 420.;
+const MARKDOWN_SHEET: f32 = 360.;
+
+/// What a read returned: its lines, numbered as the file numbers them, in a sheet.
+fn file_sheet(lines: &[DiffLine], key: &SharedString, theme: &Theme, handlers: &Handlers) -> impl IntoElement {
+    let body = div().flex().flex_col().py(px(6.)).children(lines.iter().map(|line| diff_line(line, theme)));
+    sheet(theme).child(nested(div().id(SharedString::from(format!("{key}-file"))).max_h(px(FILE_SHEET)).overflow_y_scroll().child(body), format!("{key}-file"), handlers))
 }
 
 /// A sheet: code, a diff or output, on the code's ground inside a hairline. No band, no seam:
@@ -1405,9 +1466,9 @@ fn head_band(theme: &Theme) -> gpui::Div {
     div().flex_none().h(px(30.)).px(px(12.)).flex().items_center().gap(px(8.)).border_b_1().border_color(theme.border)
 }
 
-fn diff_sheet(diff: &Diff, key: &SharedString, theme: &Theme) -> impl IntoElement {
+fn diff_sheet(diff: &Diff, key: &SharedString, theme: &Theme, handlers: &Handlers) -> impl IntoElement {
     let lines = div().flex().flex_col().py(px(6.)).children(diff.lines.iter().map(|line| diff_line(line, theme)));
-    sheet(theme).child(div().id(SharedString::from(format!("{key}-diff"))).max_h(px(420.)).overflow_y_scroll().child(lines))
+    sheet(theme).child(nested(div().id(SharedString::from(format!("{key}-diff"))).max_h(px(420.)).overflow_y_scroll().child(lines), format!("{key}-diff"), handlers))
 }
 
 /// One line of a diff: number, sign and text, on the added or removed ground. Shared by edit
@@ -1478,13 +1539,65 @@ fn lightbox_set(images: &[crate::pictures::ReplyImage]) -> Vec<crate::pictures::
 
 /// A reply; `fresh`, while it streams in, its newest words are fresh ink (`freshen`).
 fn reply_inked(key: &str, blocks: &[markdown::Block], images: &[crate::pictures::ReplyImage], fresh: bool, theme: &Theme, handlers: &Handlers) -> impl IntoElement {
+    prose_column(key, blocks, images, fresh, Prose::reply(theme), theme, handlers)
+}
+
+/// Blocks of Markdown, one under another, in `prose`'s type and inks.
+fn prose_column(
+    key: &str,
+    blocks: &[markdown::Block],
+    images: &[crate::pictures::ReplyImage],
+    fresh: bool,
+    prose: Prose,
+    theme: &Theme,
+    handlers: &Handlers,
+) -> gpui::Div {
     let set = Arc::new(lightbox_set(images));
-    let mut column = div().flex().flex_col().gap(px(12.));
+    let mut column = div().flex().flex_col().gap(px(prose.gap));
     for (index, block) in blocks.iter().enumerate() {
         let last = index + 1 == blocks.len();
-        column = column.child(block_view(block, &format!("{key}-b{index}"), fresh && last, images, &set, theme, handlers));
+        column = column.child(block_view(block, &format!("{key}-b{index}"), fresh && last, images, &set, prose, theme, handlers));
     }
     column
+}
+
+/// The type and inks Markdown is drawn in: a reply's running text, or the quieter words of the
+/// work log (what the model said between steps, its reasoning).
+#[derive(Clone, Copy)]
+pub(crate) struct Prose {
+    pub kind: Type,
+    /// Running text.
+    pub ink: Hsla,
+    /// Bold, inline code and headings: a step brighter.
+    pub strong: Hsla,
+    /// Between blocks.
+    pub gap: f32,
+    /// How deep in lists: the marker changes with it.
+    pub depth: usize,
+}
+
+impl Prose {
+    pub fn reply(theme: &Theme) -> Self {
+        Prose { kind: Type::Body, ink: theme.text_body, strong: theme.text, gap: 12., depth: 0 }
+    }
+
+    /// The work log's words, in the UI face: `ink` for the text, `strong` for what stands out.
+    pub fn quiet(ink: Hsla, strong: Hsla) -> Self {
+        Prose { kind: Type::Ui, ink, strong, gap: 8., depth: 0 }
+    }
+
+    fn nested(self) -> Self {
+        Prose { depth: self.depth + 1, ..self }
+    }
+}
+
+/// A list's marker: a bullet, a hollow one a level in, a small square deeper still.
+fn bullet(depth: usize) -> &'static str {
+    match depth % 3 {
+        0 => "•",
+        1 => "◦",
+        _ => "▪",
+    }
 }
 
 /// How many of a streaming reply's newest characters are still fresh ink.
@@ -1530,19 +1643,21 @@ fn freshen(text: &str, runs: Vec<TextRun>, accent: Hsla) -> Vec<TextRun> {
 
 /// `fresh`: the block is the newest of a streaming reply, so its tail is fresh ink. `images` and
 /// `set` are the reply's resolved pictures and their distinct lightbox set, for `Pictures` blocks.
+#[allow(clippy::too_many_arguments)]
 fn block_view(
     block: &markdown::Block,
     key: &str,
     fresh: bool,
     images: &[crate::pictures::ReplyImage],
     set: &Arc<Vec<crate::pictures::Picture>>,
+    prose: Prose,
     theme: &Theme,
     handlers: &Handlers,
 ) -> AnyElement {
     use markdown::Block;
     match block {
         Block::Paragraph(spans) => {
-            div().typography(Type::Body).text_color(theme.text_body).child(rich(spans, key, fresh, theme, handlers)).into_any_element()
+            div().typography(prose.kind).text_color(prose.ink).child(rich(spans, key, fresh, prose.kind, prose, theme, handlers)).into_any_element()
         }
         // One picture stands as a figure, framed and captioned; several adjacent ones as a strip.
         Block::Pictures(pictures) => {
@@ -1567,37 +1682,43 @@ fn block_view(
                 row.into_any_element()
             }
         }
-        Block::Heading(level, spans) => div()
-            .pt(px(6.))
-            .typography(if *level <= 2 { Type::Heading } else { Type::UiStrong })
-            .text_color(theme.text)
-            .child(rich(spans, key, fresh, theme, handlers))
-            .into_any_element(),
+        Block::Heading(level, spans) => {
+            let kind = match (prose.kind, *level) {
+                (Type::Body, 1 | 2) => Type::Heading,
+                _ => Type::UiStrong,
+            };
+            div()
+                .pt(px(if prose.kind == Type::Body { 6. } else { 2. }))
+                .typography(kind)
+                .text_color(prose.strong)
+                .child(rich(spans, key, fresh, kind, prose, theme, handlers))
+                .into_any_element()
+        }
         Block::List { start, items } => {
-            let mut list = div().flex().flex_col().gap(px(6.));
+            let inner = prose.nested();
+            let item_gap = if prose.kind == Type::Body { 6. } else { 3. };
+            let mut list = div().flex().flex_col().gap(px(item_gap));
+            // Numbers line up on their dot whatever their width; bullets sit a little in.
+            let marker_width = match start {
+                Some(first) => 12. + 8. * (first + items.len() as u64).to_string().len() as f32,
+                None => if prose.kind == Type::Body { 22. } else { 18. },
+            };
             for (index, item) in items.iter().enumerate() {
-                let marker = match (item.task, start) {
-                    (Some(true), _) => "☑".to_string(),
-                    (Some(false), _) => "☐".to_string(),
-                    (None, Some(first)) => format!("{}.", first + index as u64),
-                    (None, None) => "–".to_string(),
+                let marker: AnyElement = match (item.task, start) {
+                    (Some(ticked), _) => task_box(ticked, prose.kind.style().line_height, theme).into_any_element(),
+                    (None, Some(first)) => div().text_color(prose.ink).child(format!("{}.", first + index as u64)).into_any_element(),
+                    (None, None) => div().pl(px(4.)).text_color(theme.text_dim).child(bullet(prose.depth)).into_any_element(),
                 };
-                let mut body = div().flex_1().min_w_0().flex().flex_col().gap(px(6.));
-                for (inner, block) in item.blocks.iter().enumerate() {
-                    let newest = fresh && index + 1 == items.len() && inner + 1 == item.blocks.len();
-                    body = body.child(block_view(block, &format!("{key}-{index}-{inner}"), newest, images, set, theme, handlers));
+                let mut body = div().flex_1().min_w_0().flex().flex_col().gap(px(item_gap));
+                for (place, block) in item.blocks.iter().enumerate() {
+                    let newest = fresh && index + 1 == items.len() && place + 1 == item.blocks.len();
+                    body = body.child(block_view(block, &format!("{key}-{index}-{place}"), newest, images, set, inner, theme, handlers));
                 }
                 list = list.child(
                     div()
                         .flex()
-                        .typography(Type::Body)
-                        .child(
-                            div()
-                                .flex_none()
-                                .w(px(if start.is_some() { 24. } else { 18. }))
-                                .text_color(theme.text_faint)
-                                .child(marker),
-                        )
+                        .typography(prose.kind)
+                        .child(div().flex_none().w(px(marker_width)).when(start.is_some(), |marker| marker.text_right().pr(px(8.))).child(marker))
                         .child(body),
                 );
             }
@@ -1605,9 +1726,10 @@ fn block_view(
         }
         Block::Code { language, text } => code_block(language, text, key, theme).into_any_element(),
         Block::Quote(blocks) => {
+            let quiet = Prose { ink: theme.text_soft, ..prose };
             let mut quote = div().pl(px(14.)).border_l_2().border_color(theme.border_strong).flex().flex_col().gap(px(8.));
             for (index, block) in blocks.iter().enumerate() {
-                quote = quote.child(block_view(block, &format!("{key}-q{index}"), fresh && index + 1 == blocks.len(), images, set, theme, handlers));
+                quote = quote.child(block_view(block, &format!("{key}-q{index}"), fresh && index + 1 == blocks.len(), images, set, quiet, theme, handlers));
             }
             quote.into_any_element()
         }
@@ -1624,7 +1746,7 @@ fn block_view(
                             .py(px(5.))
                             .typography(if strong { Type::UiStrong } else { Type::Ui })
                             .text_color(if strong { theme.text } else { theme.text_body })
-                            .child(rich(cell, &format!("{row_key}-{index}"), false, theme, handlers)),
+                            .child(rich(cell, &format!("{row_key}-{index}"), false, if strong { Type::UiStrong } else { Type::Ui }, Prose::reply(theme), theme, handlers)),
                     );
                 }
                 line
@@ -1638,29 +1760,44 @@ fn block_view(
     }
 }
 
-/// Running text with bold, italic, inline code and links, wrapped as one run of text. `fresh`: its
-/// tail is a streaming reply's newest words.
-fn rich(spans: &[Span], key: &str, fresh: bool, theme: &Theme, handlers: &Handlers) -> AnyElement {
+/// Running text with bold, italic, inline code and links, wrapped as one run of text, in `kind`
+/// (the type of the block it is in) and `prose`'s inks. Inline code sits on a soft ground of its
+/// own (`grounds`). `fresh`: its tail is a streaming reply's newest words.
+#[allow(clippy::too_many_arguments)]
+fn rich(spans: &[Span], key: &str, fresh: bool, kind: Type, prose: Prose, theme: &Theme, handlers: &Handlers) -> AnyElement {
     let mut text = String::new();
     let mut runs = Vec::new();
     let mut links = Vec::new();
+    let mut code = Vec::new();
+    let base = kind.style().weight;
     for span in spans {
         let start = text.len();
-        text.push_str(&span.text);
+        let grounded = span.code && !span.text.trim().is_empty();
+        // A thin space inside each end of a code span is its ground's padding.
+        if grounded {
+            text.push_str(crate::grounds::PAD);
+            text.push_str(&span.text);
+            text.push_str(crate::grounds::PAD);
+        } else {
+            text.push_str(&span.text);
+        }
         let mut face = font(if span.code { MONO_FONT } else { UI_FONT });
-        face.weight = if span.bold { FontWeight::SEMIBOLD } else { FontWeight::NORMAL };
+        face.weight = if span.bold { FontWeight(FontWeight::SEMIBOLD.0.max(base.0)) } else { base };
         if span.italic {
             face.style = FontStyle::Italic;
         }
         let colour: Hsla = if span.link.is_some() {
             theme.accent_text
         } else if span.code || span.bold {
-            theme.text
+            prose.strong
         } else {
-            theme.text_body
+            prose.ink
         };
+        if grounded {
+            code.push(crate::grounds::Ground { range: start..text.len(), colour: theme.hover, edge: Some(theme.border) });
+        }
         runs.push(TextRun {
-            len: span.text.len(),
+            len: text.len() - start,
             font: face,
             color: colour,
             background_color: None,
@@ -1676,14 +1813,36 @@ fn rich(spans: &[Span], key: &str, fresh: bool, theme: &Theme, handlers: &Handle
     }
     let runs = if fresh { freshen(&text, runs, theme.accent_text) } else { runs };
     let styled = StyledText::new(text).with_runs(runs);
+    let layout = styled.layout().clone();
+    let size = kind.style().size;
     if links.is_empty() {
-        return styled.into_any_element();
+        return crate::grounds::grounded(styled, layout, code, size);
     }
     let open = handlers.open_link.clone();
     let ranges: Vec<_> = links.iter().map(|(range, _)| range.clone()).collect();
-    InteractiveText::new(SharedString::from(format!("{key}-text")), styled)
-        .on_click(ranges, move |index, window, cx| open(links[index].1.clone(), window, cx))
-        .into_any_element()
+    let text = InteractiveText::new(SharedString::from(format!("{key}-text")), styled)
+        .on_click(ranges, move |index, window, cx| open(links[index].1.clone(), window, cx));
+    crate::grounds::grounded(text, layout, code, size)
+}
+
+/// A task list's box: ticked in the accent, open as a hairline square.
+fn task_box(ticked: bool, line_height: f32, theme: &Theme) -> impl IntoElement {
+    div().h(px(line_height)).flex().items_center().child(
+        div()
+            .size(px(13.))
+            .rounded(px(3.5))
+            .border_1()
+            .flex()
+            .items_center()
+            .justify_center()
+            .map(|square| {
+                if ticked {
+                    square.bg(theme.accent).border_color(theme.accent).child(Icon::Check.view(px(9.), theme.on_accent))
+                } else {
+                    square.border_color(theme.border_strong)
+                }
+            }),
+    )
 }
 
 /// A reply's code: a sheet whose head band names the language and copies the code.

@@ -331,7 +331,7 @@ impl ChatSession {
         let mut panes = ChatPanes::new(layout, cwd.clone());
         panes.set_runner(runner);
         panes.set_commands(commands.0, commands.1, cx);
-        let composer = cx.new(|cx| TextField::new(Type::Body, FOLLOW_UP_PLACEHOLDER, cx).multiline(crate::app::COMPOSER_ROWS).takes_pictures());
+        let composer = cx.new(|cx| TextField::new(Type::Body, FOLLOW_UP_PLACEHOLDER, cx).multiline(crate::app::COMPOSER_ROWS).takes_pictures().shows_mentions());
         let tasks = Tasks::new(tasks_folder);
         let tasks_watch = watch_tasks(&tasks, cx);
         panes.set_tasks(tasks.clone());

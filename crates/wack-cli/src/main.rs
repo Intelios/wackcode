@@ -1,5 +1,6 @@
 //! `wack`: the agent without the app. It shares the app's data folder, so a connection added
-//! here is the one the app uses, and a debug build uses the dev app's folder.
+//! here is the one the app uses, and a debug build uses the dev app's folder. While the app has
+//! the folder open, commands that would change its settings refuse ([`Store::app_has_open`]).
 //!
 //! API keys are typed at a hidden prompt (or piped in) and go straight to the secret store. No
 //! command prints one, and none takes one as an argument, where it would land in shell history.
@@ -113,7 +114,17 @@ fn format_name(format: WireFormat) -> &'static str {
     }
 }
 
+/// Refuses a change the open app would overwrite: it keeps the settings and keys in memory and
+/// writes them whole when it next saves.
+fn app_must_be_closed(folder: &Path, instead: &str) -> Result<(), String> {
+    if Store::app_has_open(folder) {
+        return Err(format!("WackCode is open, and would undo this the next time it saves. {instead}, or quit WackCode and try again."));
+    }
+    Ok(())
+}
+
 fn connect(args: &mut Args, folder: &Path) -> Result<ExitCode, String> {
+    app_must_be_closed(folder, "Add the connection in Settings › Providers")?;
     let name = match args.value("--name")? {
         Some(name) => name,
         None => terminal::ask("Name")?,
@@ -158,6 +169,7 @@ fn connect(args: &mut Args, folder: &Path) -> Result<ExitCode, String> {
         "API key (hidden)"
     };
     let key = terminal::ask_hidden(prompt)?;
+    app_must_be_closed(folder, "Add the connection in Settings › Providers")?;
     let mut store = Store::open(folder)?;
     // Reasoning efforts are picked in Settings › Providers; a model added here does not reason.
     let models = models.into_iter().map(|id| Model::new(id, context_window)).collect();
@@ -181,6 +193,7 @@ fn connections(folder: &Path) -> Result<ExitCode, String> {
 
 fn disconnect(args: &mut Args, folder: &Path) -> Result<ExitCode, String> {
     let name = args.rest().join(" ");
+    app_must_be_closed(folder, "Remove it in Settings › Providers")?;
     let mut store = Store::open(folder)?;
     let connection = store.connection(&name).ok_or_else(|| format!("There is no connection named {name}."))?.clone();
     store.remove_connection(&connection.id)?;
@@ -313,8 +326,12 @@ async fn mcp(args: &mut Args, folder: &Path) -> Result<ExitCode, String> {
             let hub = Servers(wack_mcp::Hub::new(Some(store.mcp_cache_folder())));
             eprintln!("{}", print::dim(&format!("Connecting to {}…", spec.name)));
             let tools = hub.0.probe(&spec, &cwd).await?;
-            let mut store = store;
-            store.set_mcp_tools(&id, &spec.fingerprint(), &tools)?;
+            // The tool list is remembered for runs to come, unless the app has the folder open:
+            // it would overwrite it, and learns the list itself when it next connects.
+            if !Store::app_has_open(folder) {
+                let mut store = store;
+                store.set_mcp_tools(&id, &spec.fingerprint(), &tools)?;
+            }
             println!("{} tool{}:", tools.len(), if tools.len() == 1 { "" } else { "s" });
             for tool in &tools {
                 let about = tool.description.as_deref().unwrap_or_default().lines().next().unwrap_or_default();

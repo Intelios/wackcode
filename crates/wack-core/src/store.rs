@@ -567,6 +567,19 @@ pub fn title_from(prompt: &str) -> String {
     format!("{}…", cut[..at].trim_end_matches([',', '.', ':', ';', ' ']))
 }
 
+/// `folder`'s `app.lock`, flocked with `kind` without waiting: `None` when someone else holds a
+/// lock that conflicts. The lock lasts as long as the returned file is open.
+fn lock_file(folder: &Path, kind: libc::c_int) -> Result<Option<fs::File>, std::io::Error> {
+    use std::os::fd::AsRawFd;
+    let file = fs::OpenOptions::new().create(true).truncate(false).write(true).open(folder.join("app.lock"))?;
+    // SAFETY: `file` owns the descriptor for the whole call.
+    if unsafe { libc::flock(file.as_raw_fd(), kind | libc::LOCK_NB) } == 0 {
+        return Ok(Some(file));
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::EWOULDBLOCK) { Ok(None) } else { Err(error) }
+}
+
 pub struct Store {
     folder: PathBuf,
     state: State,
@@ -576,6 +589,8 @@ pub struct Store {
     usage: std::sync::Arc<UsageWriter>,
     /// Stands in for `$HOME` where skill folders are looked for, in tests.
     home: Option<PathBuf>,
+    /// The app's hold on `app.lock` while it has this folder open ([`Store::claim_for_app`]).
+    app_lock: Option<fs::File>,
 }
 
 impl Store {
@@ -614,6 +629,7 @@ impl Store {
             secrets: SecretStore::load(folder)?,
             web_usage: std::sync::Arc::new(crate::web_usage::WebUsage::load(folder)),
             home: None,
+            app_lock: None,
         };
         store.tend_pictures();
         Ok(store)
@@ -658,6 +674,20 @@ impl Store {
         if self.state.appearance != before {
             let _ = self.save();
         }
+    }
+
+    /// Marks this folder as open in the app until the store is dropped (or the app ends, however
+    /// it ends): the app keeps `state.json` and `secrets.json` in memory and writes them whole, so
+    /// `wack` must not change them underneath it ([`Store::app_has_open`]). A second app on the
+    /// same folder is not stopped; it simply holds no mark.
+    pub fn claim_for_app(&mut self) {
+        self.app_lock = lock_file(&self.folder, libc::LOCK_EX).ok().flatten();
+    }
+
+    /// Whether the app has `folder` open now, so a change written here would be lost when it
+    /// next saves.
+    pub fn app_has_open(folder: &Path) -> bool {
+        matches!(lock_file(folder, libc::LOCK_SH), Ok(None))
     }
 
     fn save(&self) -> Result<(), String> {
@@ -1859,6 +1889,20 @@ mod tests {
         let written = serde_json::to_string(&named).unwrap();
         assert_eq!(written, r#"{"id":"z-ai/glm-5.3","name":"GLM 5.3"}"#);
         assert_eq!(serde_json::from_str::<Model>(&written).unwrap(), named);
+    }
+
+    #[test]
+    fn the_app_marks_its_folder_open_until_it_lets_go() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut app = Store::open(folder.path()).unwrap();
+        assert!(!Store::app_has_open(folder.path()));
+        let cli = Store::open(folder.path()).unwrap();
+        assert!(!Store::app_has_open(folder.path()), "a store the app has not claimed marks nothing");
+        app.claim_for_app();
+        assert!(Store::app_has_open(folder.path()));
+        drop(cli);
+        drop(app);
+        assert!(!Store::app_has_open(folder.path()), "the mark goes with the app, crash or quit");
     }
 
     /// Answers one connection with a model list, and reports the request it was sent.

@@ -42,6 +42,7 @@ State lives in models, not views. Closing a pane or switching a tab must never l
   usage/v1/...              the TokenTrail ledger: a published contract, see wackcode-usage-v1.md
   v3/state.json             projects, chats, settings
   v3/secrets.json           API keys, mode 0600
+  v3/app.lock               flocked while the app has the folder open, so `wack` never changes what the app would overwrite
   v3/sessions/<chat>.jsonl  one append-only file per chat
   v3/sessions/<chat>/<id>.jsonl  each of the chat's sub-agents (a1, a2…), removed with the chat
   v3/checkpoints/<chat>/    the chat's checkpoints: a shadow Git store of its folder before each of the user's messages (0700, removed with the chat)

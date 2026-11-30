@@ -405,9 +405,12 @@ const LAYOUT_SAVE_DELAY: Duration = Duration::from_millis(400);
 const SAVE_NOTICE_TIME: Duration = Duration::from_secs(3);
 
 impl AppState {
-    /// Opens the store in the data folder: the dev app's own for a debug build.
+    /// Opens the store in the data folder (the dev app's own for a debug build) and marks it
+    /// open in the app, so `wack` leaves what the app saves alone.
     pub fn open_store() -> Result<Store, String> {
-        Store::open(&Store::default_folder()?)
+        let mut store = Store::open(&Store::default_folder()?)?;
+        store.claim_for_app();
+        Ok(store)
     }
 
     pub fn new(mut store: Store, cx: &mut Context<Self>) -> Self {

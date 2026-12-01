@@ -367,12 +367,11 @@ impl Tool for AgentMessage {
         }
         let background = input["background"].as_bool() == Some(true);
         let (def, model, tools, system) = if child.role == COPY_ROLE {
-            // A copy keeps its parent's tools, so its requests still match the parent's.
-            let settings = context.seen.settings.ok_or("This chat can't continue a copy of its conversation.")?;
-            let registry = context.seen.registry.ok_or("This chat can't continue a copy of its conversation.")?;
-            let model = ChildModel { settings: settings.clone(), ..shared.setup.chat.clone() };
-            let tools = registry.specs().filter_map(|spec| registry.get(&spec.name).map(|(_, tool)| tool.clone())).collect();
-            (definition_for_copy(&shared.setup), model, tools, Some(context.seen.system.to_vec()))
+            // A copy keeps what its parent sends, so its requests still match the parent's.
+            let source = agents.copy_source().ok_or("This chat can't continue a copy of its conversation.")?;
+            let model = ChildModel { settings: source.settings.clone(), ..shared.setup.chat.clone() };
+            let tools = source.registry.specs().filter_map(|spec| source.registry.get(&spec.name).map(|(_, tool)| tool.clone())).collect();
+            (definition_for_copy(&shared.setup), model, tools, Some(source.system))
         } else {
             let def = shared
                 .role(&child.role)

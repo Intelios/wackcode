@@ -57,9 +57,13 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, Semaphore, watch};
-use wack_llm::Usage;
+use wack_llm::{SystemPart, Usage};
 
-use crate::{agent::Control, session::Note};
+use crate::{
+    agent::{Control, Settings},
+    registry::Registry,
+    session::Note,
+};
 
 pub use child::{COPY_DIRECTIVE, ChildModel, child_tools};
 pub use definition::{AgentDef, Catalog, ModelPref};
@@ -259,6 +263,7 @@ impl Default for Agents {
             inner: Arc::new(Inner {
                 children: Mutex::default(),
                 messenger: Mutex::default(),
+                copy_source: Mutex::default(),
                 inbox: Mutex::default(),
                 news: Notify::new(),
                 observer: Mutex::default(),
@@ -275,6 +280,9 @@ struct Inner {
     /// The latest run's `agent_message`, and its folder: how the user's own follow-ups reach a
     /// child between runs.
     messenger: Mutex<Option<(Arc<tools::AgentMessage>, PathBuf)>>,
+    /// What the latest run sends: how a copy of the conversation works another round, started by
+    /// the user or the model, in or out of a run.
+    copy_source: Mutex<Option<CopySource>>,
     /// Each report for the model, and whether it should wake the chat.
     inbox: Mutex<VecDeque<(Note, bool)>>,
     news: Notify,
@@ -284,6 +292,16 @@ struct Inner {
     started: AtomicU32,
     /// How many children there were when the user last wrote: those after it are this message's.
     before_message: AtomicUsize,
+}
+
+/// What a copy of the conversation sends another round with: the instructions, tools and
+/// settings of the run that published it, so its requests still match its parent's and the
+/// prompt cache holds.
+#[derive(Clone)]
+pub(crate) struct CopySource {
+    pub system: Vec<SystemPart>,
+    pub registry: Arc<Registry>,
+    pub settings: Settings,
 }
 
 impl Inner {
@@ -583,6 +601,18 @@ impl Agents {
     /// and tools), working in `cwd`. Each run hands over its own.
     pub(crate) fn set_messenger(&self, messenger: Arc<tools::AgentMessage>, cwd: PathBuf) {
         *self.inner.messenger.lock().unwrap_or_else(|e| e.into_inner()) = Some((messenger, cwd));
+    }
+
+    /// What this run sends, published as it starts: a copy of the conversation another round is
+    /// started from these, whether the user asks from its pane between runs or the model does in
+    /// one. Each run hands over its own.
+    pub(crate) fn set_copy_source(&self, system: Vec<SystemPart>, registry: Arc<Registry>, settings: Settings) {
+        *self.inner.copy_source.lock().unwrap_or_else(|e| e.into_inner()) = Some(CopySource { system, registry, settings });
+    }
+
+    /// What the latest run sends, for a copy of the conversation working another round.
+    pub(crate) fn copy_source(&self) -> Option<CopySource> {
+        self.inner.copy_source.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// A message from the user to one of the chat's agents, from its pane. A working agent reads

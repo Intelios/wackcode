@@ -485,6 +485,7 @@ impl Agent {
         control: &Control,
         events: EventSink<'_>,
     ) -> Result<Outcome, String> {
+        self.publish_copy_source();
         for feature in &self.features {
             feature.on_run_start();
         }
@@ -505,6 +506,7 @@ impl Agent {
     /// Runs with no message from the user, for news a feature has for the model (a background
     /// task finished while the chat was idle). Done at once, sending nothing, when there is none.
     pub async fn wake(&mut self, control: &Control, events: EventSink<'_>) -> Result<Outcome, String> {
+        self.publish_copy_source();
         for feature in &self.features {
             feature.on_run_start();
         }
@@ -518,6 +520,7 @@ impl Agent {
     /// Carries on from the session as it is, adding nothing: for a session that already ends
     /// with what the model should answer (a sub-agent started from a copy of a conversation).
     pub async fn carry_on(&mut self, control: &Control, events: EventSink<'_>) -> Result<Outcome, String> {
+        self.publish_copy_source();
         for feature in &self.features {
             feature.on_run_start();
         }
@@ -530,6 +533,14 @@ impl Agent {
     pub fn with_system(mut self, system: Vec<SystemPart>) -> Self {
         self.system = system;
         self
+    }
+
+    /// Hands the chat's sub-agents what this run sends: a copy of the conversation works another
+    /// round from these instructions, tools and settings, so its requests still match its
+    /// parent's. Constant through the run, so publishing once as it starts is exact; every entry
+    /// point publishes before its first step.
+    fn publish_copy_source(&self) {
+        self.agents.set_copy_source(self.system.clone(), self.registry.clone(), self.settings.clone());
     }
 
     /// Asks the model and runs its tools until it stops.
@@ -965,6 +976,7 @@ impl Agent {
         control: &Control,
         events: EventSink<'_>,
     ) -> Result<(), String> {
+        self.publish_copy_source();
         match self.compact_inner(focus, forced, control, events).await? {
             true => Ok(()),
             false => Err(NOTHING_TO_COMPACT.to_string()),

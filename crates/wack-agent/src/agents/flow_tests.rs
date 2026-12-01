@@ -572,6 +572,59 @@ async fn the_user_can_follow_up_from_the_pane_and_its_report_is_quiet() {
 }
 
 #[tokio::test]
+async fn the_user_can_follow_up_on_a_copy_from_the_pane() {
+    let child = ScriptedProvider::new([say("Side task done."), say("Follow-up done.")]);
+    let mut parent = parent_with(
+        vec![call(&[("p1", AGENT, json!({ "description": "Side task", "prompt": "Rename the helper.", "with_conversation": true }))]), say("ok")],
+        child.clone(),
+        Vec::new(),
+    );
+    parent.run("Do the main thing", &Control::new()).await.unwrap();
+    assert_eq!(parent.agents.list()[0].role, super::tools::COPY_ROLE);
+
+    let sent = parent.agents.message_from_user("a1", "Rename the caller too.").await.unwrap();
+    assert!(sent.contains("working in the background"), "{sent}");
+    parent.agents.get("a1").unwrap().ended().await;
+
+    // The copy worked another round in its own session, sending the parent's instructions and
+    // tools, with the user's message on top of its first round.
+    let second = &child.requests()[1];
+    assert_eq!(second.system, parent.provider.requests()[0].system);
+    assert_eq!(second.tools, parent.provider.requests()[0].tools);
+    let texts: Vec<String> = second.messages.iter().map(|message| message.text()).collect();
+    assert_eq!(texts.last().unwrap().trim_end(), "The user, who can see your work in WackCode, sends you this message:\n\nRename the caller too.");
+    assert!(texts.iter().any(|text| text.contains("Side task done.")), "the first round carried over: {texts:?}");
+    assert!(parent.agents.has_news() && !parent.agents.wakes());
+}
+
+#[tokio::test]
+async fn a_copy_works_another_round_when_the_model_asks_mid_run() {
+    let child = ScriptedProvider::new([say("Side task done."), say("Follow-up done.")]);
+    let mut parent = parent_with(
+        vec![
+            call(&[("p1", AGENT, json!({ "description": "Side task", "prompt": "Rename the helper.", "with_conversation": true }))]),
+            call(&[("p2", AGENT_MESSAGE, json!({ "agent_id": "a1", "message": "Rename the caller too." }))]),
+            say("Both done."),
+        ],
+        child.clone(),
+        Vec::new(),
+    );
+    parent.run("Do the main thing", &Control::new()).await.unwrap();
+    let (followed, is_error) = &parent.results()[1];
+    assert!(!is_error && followed.starts_with("Follow-up done."), "{followed}");
+
+    // The second round continued the copy's own session, still sending the parent's instructions
+    // and tools.
+    let second = &child.requests()[1];
+    assert_eq!(second.system, parent.provider.requests()[0].system);
+    assert_eq!(second.tools, parent.provider.requests()[0].tools);
+    let texts: Vec<String> = second.messages.iter().map(|message| message.text()).collect();
+    assert_eq!(texts.last().unwrap(), "Rename the caller too.");
+    assert!(texts.iter().any(|text| text.contains("Side task done.")), "the first round carried over: {texts:?}");
+    assert_eq!(parent.agents.list()[0].round_call_id, "p2");
+}
+
+#[tokio::test]
 async fn an_agent_the_app_already_restored_is_still_announced_as_interrupted() {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("chat.jsonl");

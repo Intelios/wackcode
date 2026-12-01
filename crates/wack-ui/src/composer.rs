@@ -381,7 +381,7 @@ impl RenderOnce for Composer {
             // In a narrow composer the model's name gives way first; the send button never does.
             .child({
                 let missing = data.model_missing.clone();
-                let label = model_label(data.model.clone(), window, cx);
+                let label = model_label(data.model.clone(), &theme);
                 picker(
                     "model",
                     pill("model")
@@ -1604,23 +1604,19 @@ fn waiting_bubble(index: usize, queued: Option<usize>, waiting: Waiting, working
     )
 }
 
-/// A round control in the composer's bar.
 /// The model pill's name and chevron. The pill is laid out from the whole name, so its width
 /// never depends on what is drawn; what is drawn is the name cut to the room the layout gave it,
 /// with the chevron straight after. GPUI's own truncation trims punctuation before the ellipsis
 /// ("GLM-5.3-…" becomes "GLM-5.3…") and leaves a gap where it was.
-fn model_label(model: SharedString, window: &mut Window, cx: &mut App) -> impl IntoElement {
-    let theme = Theme::get(cx);
-    let (chevron, faint) = (Icon::ChevronDown, theme.text_faint);
-    let room = window.use_keyed_state("model-label-room", cx, |_, _| 0f32);
+///
+/// Painted directly against the laid-out bounds on the same frame rather than caching the width
+/// across frames, so switching from a short model name to a long one never flashes a stale
+/// truncation.
+fn model_label(model: SharedString, theme: &Theme) -> impl IntoElement {
+    let faint = theme.text_faint;
     let style = Type::Ui.style();
     let font = gpui::Font { weight: style.weight, ..gpui::font(style.family) };
-    let text_system = window.text_system().clone();
-    let width = |text: &str| {
-        let run = gpui::TextRun { len: text.len(), font: font.clone(), color: faint, background_color: None, underline: None, strikethrough: None };
-        f32::from(text_system.shape_line(SharedString::from(text.to_string()), px(style.size), &[run], None).width())
-    };
-    let shown = fitted(&model, *room.read(cx), width);
+    let drawn = model.clone();
     div()
         .relative()
         .min_w_0()
@@ -1628,32 +1624,52 @@ fn model_label(model: SharedString, window: &mut Window, cx: &mut App) -> impl I
         // Holds the whole name's width, unseen.
         .child(div().invisible().whitespace_nowrap().typography(Type::Ui).child(model))
         .child(
-            div()
-                .absolute()
-                .top(px(0.))
-                .left(px(0.))
-                .h_full()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .whitespace_nowrap()
-                .child(div().typography(Type::Ui).child(shown))
-                .child(chevron.view(px(12.), faint)),
-        )
-        .child(
             gpui::canvas(
-                move |bounds, _, cx| {
-                    let width = f32::from(bounds.size.width);
-                    if (*room.read(cx) - width).abs() > 0.5 {
-                        room.update(cx, |room, cx| {
-                            *room = width;
-                            cx.notify();
-                        });
-                    }
+                |_, _, _| (),
+                move |bounds, (), window, cx| {
+                    let room = f32::from(bounds.size.width);
+                    let font_size = px(style.size);
+                    let line_height = px(style.line_height);
+                    let color = window.text_style().color;
+                    let text_system = window.text_system().clone();
+                    let shape = |text: SharedString| {
+                        let run = gpui::TextRun {
+                            len: text.len(),
+                            font: font.clone(),
+                            color,
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        text_system.shape_line(text, font_size, &[run], None)
+                    };
+                    let full = shape(drawn.clone());
+                    let line = if room <= 0. || f32::from(full.width()) <= room + 0.5 {
+                        full
+                    } else {
+                        let shown = fitted(&drawn, room, |text| f32::from(shape(SharedString::from(text.to_string())).width()));
+                        shape(shown)
+                    };
+                    let text_origin = point(bounds.left(), bounds.top() + (bounds.size.height - line_height) / 2.);
+                    let _ = line.paint(text_origin, line_height, gpui::TextAlign::Left, None, window, cx);
+                    let chevron = px(12.);
+                    let chevron_bounds = Bounds::new(
+                        point(bounds.left() + line.width() + px(6.), bounds.top() + (bounds.size.height - chevron) / 2.),
+                        gpui::size(chevron, chevron),
+                    );
+                    let _ = window.paint_svg(
+                        chevron_bounds,
+                        SharedString::new_static(Icon::ChevronDown.path()),
+                        None,
+                        gpui::TransformationMatrix::unit(),
+                        faint,
+                        cx,
+                    );
                 },
-                |_, _, _, _| {},
             )
             .absolute()
+            .top_0()
+            .left_0()
             .size_full(),
         )
 }
@@ -1676,6 +1692,7 @@ fn fitted(text: &str, room: f32, width: impl Fn(&str) -> f32) -> SharedString {
     best.into()
 }
 
+/// A round control in the composer's bar.
 fn pill(tag: &'static str) -> gpui::Stateful<gpui::Div> {
     div().id(tag).h(px(28.)).px(px(10.)).rounded_full().flex().items_center().gap(px(4.))
 }

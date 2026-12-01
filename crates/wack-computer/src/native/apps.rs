@@ -93,8 +93,9 @@ pub fn is_running(pid: i32) -> bool {
     NSRunningApplication::runningApplicationWithProcessIdentifier(pid).is_some_and(|app| !app.isTerminated())
 }
 
-/// Every installed app whose name or bundle id contains `query` (any case), from the usual
-/// application folders, at most `limit`.
+/// Every installed app whose `.app` file name (without the extension) contains `query` (any
+/// case), from the usual application folders, at most `limit`. Bundle ids never match here:
+/// reading every bundle's id would be slow.
 pub fn installed(query: &str, home: Option<&Path>, limit: usize) -> Vec<InstalledApp> {
     let lower = query.trim().to_lowercase();
     let mut folders = APPLICATION_FOLDERS.iter().map(PathBuf::from).collect::<Vec<_>>();

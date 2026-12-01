@@ -85,7 +85,7 @@ The dev app keeps its data in `~/Library/Application Support/com.wackcode.deskto
 
 Agent behaviour is tested with a scripted provider (`wack_llm::testing::ScriptedProvider`): a test lists the replies the model will give, runs the loop, and checks the requests it sent and the session it left. See the tests in `crates/wack-agent/src/agent.rs`. A new loop behaviour gets a test there.
 
-`cargo wack` runs the same agent from a shell, with the seven core tools, against a real or local provider:
+`cargo wack` runs the same agent from a shell, with the ten core tools, against a real or local provider:
 
 ```sh
 cargo wack connect                             # asks for name, type, address, model; the key is typed hidden

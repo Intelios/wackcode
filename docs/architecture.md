@@ -14,7 +14,7 @@ apps/xtask         assembles the .app bundles: `cargo dev`, `cargo xtask bundle`
 crates/wack-ui     views, pane tree, layout solver, theme        (GPUI)
 crates/wack-core   engine: projects, chats, settings, secrets, Git, PTYs, events
 crates/wack-agent  turn loop, tool registry, prompt assembly, sessions, compaction
-crates/wack-tools  read, write, edit, bash, grep, find, ls
+crates/wack-tools  the ten core tools: read, write, edit, bash, grep, find, ls, and the tools for background commands (stop_task, wait_for_tasks, watch)
 crates/wack-web    web_fetch (and web_search), and the guard that keeps them on the public internet
 crates/wack-browser  the browser engine: Chromium through CEF, each chat's tabs, the agent's address policy
 crates/wack-canvas  canvases: the agent's HTML artboards, drawn offline by the browser engine; their tools, tweaks and comments

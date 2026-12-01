@@ -147,7 +147,7 @@ WackCode builds from source with Cargo. No Node, pnpm, or full Xcode app require
 ### Requirements
 
 - A Mac with **Apple Silicon** running **macOS 26** or later
-- [Rust](https://rustup.rs) (stable) and Xcode Command Line Tools (`xcode-select --install`)
+- [Rust](https://rustup.rs) (rustup installs the version pinned in [`rust-toolchain.toml`](rust-toolchain.toml)) and Xcode Command Line Tools (`xcode-select --install`)
 - `git` on your `PATH` (core `grep` and `find` tools are built into the binary in Rust)
 
 ### Build the app

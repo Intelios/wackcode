@@ -2243,17 +2243,21 @@ impl AppState {
     }
 
     /// A row's Archive: asks once, then puts the chat in its area's Archived view. A run in it
-    /// stops, and it leaves the tabs; on screen, its area's new chat takes its place.
+    /// stops, its background tasks are terminated, and it leaves the tabs; on screen, its area's
+    /// new chat takes its place.
     pub fn archive_chat(&mut self, id: &str, ask: bool, cx: &mut Context<Self>) {
         if ask && !self.confirmed(id, RowConfirm::Archive, cx) {
             return;
         }
         let Some(chat) = self.store.chat(id).cloned() else { return };
-        self.stop(id, cx);
         if let Err(message) = self.store.set_archived(id, true) {
             self.notice = Some(message.into());
             cx.notify();
             return;
+        }
+        self.stop(id, cx);
+        if let Some(tasks) = self.chat_tasks.get(id).cloned() {
+            std::thread::spawn(move || tasks.terminate_all());
         }
         self.tabs.retain(|tab| tab != id);
         if self.selection == Selection::Chat(id.to_string()) {
@@ -3876,14 +3880,14 @@ impl AppState {
     }
 
     /// A background task or sub-agent in an idle chat has news: the chat wakes so the model can act on it,
-    /// unless something is waiting on the user (a plan to review, a queued message), the user
-    /// stopped the last run, or it has already woken [`MAX_WAKES`] times since they last wrote.
+    /// unless the chat is archived, something is waiting on the user (a plan to review, a queued message),
+    /// the user stopped the last run, or it has already woken [`MAX_WAKES`] times since they last wrote.
     /// The news is never lost: it waits for the next run, and the tasks pill shows it.
     fn wake(&mut self, chat: &str, cx: &mut Context<Self>) {
         let Some(session) = self.sessions.get(chat).cloned() else {
             return;
         };
-        if self.store.chat(chat).is_none_or(|listed| self.store.chat_model_problem(listed).is_some()) {
+        if self.store.chat(chat).is_none_or(|listed| listed.is_archived() || self.store.chat_model_problem(listed).is_some()) {
             return;
         }
         // A sub-agent's report doesn't count against the cap: each answers an agent the model
@@ -3904,11 +3908,8 @@ impl AppState {
                 && !session.wake_paused;
             (may, !agents)
         };
-        if may {
-            if counted {
-                session.update(cx, |session, _| session.wakes += 1);
-            }
-            self.run(chat, Job::Wake, cx);
+        if may && self.run(chat, Job::Wake, cx) && counted {
+            session.update(cx, |session, _| session.wakes += 1);
         }
     }
 

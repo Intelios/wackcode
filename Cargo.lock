@@ -2298,7 +2298,7 @@ dependencies = [
 
 [[package]]
 name = "gallery"
-version = "3.0.0-dev.0"
+version = "3.0.0"
 dependencies = [
  "gpui",
  "gpui_platform",
@@ -7193,7 +7193,7 @@ dependencies = [
 
 [[package]]
 name = "wack-agent"
-version = "3.0.0-dev.0"
+version = "3.0.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -7212,7 +7212,7 @@ dependencies = [
 
 [[package]]
 name = "wack-browser"
-version = "3.0.0-dev.0"
+version = "3.0.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -7233,7 +7233,7 @@ dependencies = [
 
 [[package]]
 name = "wack-canvas"
-version = "3.0.0-dev.0"
+version = "3.0.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -7251,7 +7251,7 @@ dependencies = [
 
 [[package]]
 name = "wack-catalog"
-version = "3.0.0-dev.0"
+version = "3.0.0"
 dependencies = [
  "reqwest",
  "serde",
@@ -7262,7 +7262,7 @@ dependencies = [
 
 [[package]]
 name = "wack-cli"
-version = "3.0.0-dev.0"
+version = "3.0.0"
 dependencies = [
  "libc",
  "serde_json",
@@ -7277,7 +7277,7 @@ dependencies = [
 
 [[package]]
 name = "wack-computer"
-version = "3.0.0-dev.0"
+version = "3.0.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -7302,7 +7302,7 @@ dependencies = [
 
 [[package]]
 name = "wack-core"
-version = "3.0.0-dev.0"
+version = "3.0.0"
 dependencies = [
  "alacritty_terminal",
  "async-trait",
@@ -7327,7 +7327,7 @@ dependencies = [
 
 [[package]]
 name = "wack-llm"
-version = "3.0.0-dev.0"
+version = "3.0.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -7339,7 +7339,7 @@ dependencies = [
 
 [[package]]
 name = "wack-mcp"
-version = "3.0.0-dev.0"
+version = "3.0.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -7358,7 +7358,7 @@ dependencies = [
 
 [[package]]
 name = "wack-tools"
-version = "3.0.0-dev.0"
+version = "3.0.0"
 dependencies = [
  "async-trait",
  "globset",
@@ -7377,7 +7377,7 @@ dependencies = [
 
 [[package]]
 name = "wack-ui"
-version = "3.0.0-dev.0"
+version = "3.0.0"
 dependencies = [
  "async-channel",
  "base64 0.22.1",
@@ -7405,7 +7405,7 @@ dependencies = [
 
 [[package]]
 name = "wack-web"
-version = "3.0.0-dev.0"
+version = "3.0.0"
 dependencies = [
  "async-trait",
  "dom_query",
@@ -7423,7 +7423,7 @@ dependencies = [
 
 [[package]]
 name = "wackcode"
-version = "3.0.0-dev.0"
+version = "3.0.0"
 dependencies = [
  "gpui",
  "gpui_platform",
@@ -7434,7 +7434,7 @@ dependencies = [
 
 [[package]]
 name = "wackcode-helper"
-version = "3.0.0-dev.0"
+version = "3.0.0"
 dependencies = [
  "cef",
 ]
@@ -8337,7 +8337,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "3.0.0-dev.0"
+version = "3.0.0"
 dependencies = [
  "cef-dll-sys",
  "tempfile",

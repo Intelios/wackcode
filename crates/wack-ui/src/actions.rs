@@ -161,7 +161,6 @@ actions!(
         ShowDoneTodos,
         /// Opens or folds the todo list from its status pill.
         ToggleTodos,
-        /// Opens or folds the waiting messages from their status pill.
         /// Settings › Tools: turns unrestricted planning off, or asks before turning it on.
         ToggleUnrestrictedPlanning,
         ConfirmUnrestrictedPlanning,

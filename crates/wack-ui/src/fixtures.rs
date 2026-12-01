@@ -1113,8 +1113,8 @@ pub fn strip(active: Option<&'static str>) -> crate::shell::StripData {
     }
 }
 
-pub const BUILD_SESSION: &str = "\x1b[1;32m    Checking\x1b[0m wack-core v3.0.0-dev.0 (/Users/you/Code/wackcode/crates/wack-core)\r\n\
-\x1b[1;32m    Checking\x1b[0m wack-ui v3.0.0-dev.0 (/Users/you/Code/wackcode/crates/wack-ui)\r\n\
+pub const BUILD_SESSION: &str = "\x1b[1;32m    Checking\x1b[0m wack-core v3.0.0 (/Users/you/Code/wackcode/crates/wack-core)\r\n\
+\x1b[1;32m    Checking\x1b[0m wack-ui v3.0.0 (/Users/you/Code/wackcode/crates/wack-ui)\r\n\
 \x1b[1;31merror[E0308]\x1b[0m\x1b[1m: mismatched types\x1b[0m\r\n\
   \x1b[1;34m-->\x1b[0m crates/wack-ui/src/app.rs:142:9\r\n\
    \x1b[1;34m|\x1b[0m\r\n\
@@ -1177,7 +1177,7 @@ pub const CHANGES_DIFF: &str = "diff --git a/crates/wack-llm/src/sse.rs b/crates
 
 /// A terminal that ran the tests: a prompt, coloured output, and the prompt again.
 pub const TERMINAL_SESSION: &str = "\x1b[1;32m➜\x1b[0m  \x1b[1;36mwackcode\x1b[0m \x1b[1;34mgit:(\x1b[31m3.0-Remake\x1b[34m)\x1b[0m cargo test -p wack-llm sse\r\n\
-\x1b[1;32m   Compiling\x1b[0m wack-llm v3.0.0-dev.0 (/Users/you/Documents/GitHub/wackcode/crates/wack-llm)\r\n\
+\x1b[1;32m   Compiling\x1b[0m wack-llm v3.0.0 (/Users/you/Documents/GitHub/wackcode/crates/wack-llm)\r\n\
 \x1b[1;32m    Finished\x1b[0m `test` profile [unoptimized + debuginfo] target(s) in 2.41s\r\n\
 \x1b[1;32m     Running\x1b[0m unittests src/lib.rs (target/debug/deps/wack_llm-5c1e0d)\r\n\
 \r\n\

@@ -126,7 +126,7 @@ impl ThemeName {
         ThemeName::Mono,
     ];
 
-    /// How the theme is written in `wackcode.json`.
+    /// How the theme is written in `state.json`.
     pub fn id(self) -> &'static str {
         match self {
             ThemeName::WackCode => "wackcode",

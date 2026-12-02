@@ -45,7 +45,6 @@ pub fn normalize_base_url(base_url: &str, format: WireFormat) -> String {
     if format == WireFormat::GoogleGenerativeAi {
         return normalize_google_url(trimmed);
     }
-    let mut value = trimmed.trim_end_matches('/').to_string();
     let suffixes: &[&str] = match format {
         WireFormat::AnthropicMessages => &["/v1/messages", "/v1"],
         WireFormat::MistralConversations => &["/v1/chat/completions", "/v1"],
@@ -53,13 +52,7 @@ pub fn normalize_base_url(base_url: &str, format: WireFormat) -> String {
         WireFormat::OpenaiResponses => &["/responses"],
         WireFormat::GoogleGenerativeAi => &[],
     };
-    for suffix in suffixes {
-        if value.len() >= suffix.len() && value[value.len() - suffix.len()..].eq_ignore_ascii_case(suffix) {
-            value.truncate(value.len() - suffix.len());
-            break;
-        }
-    }
-    value.trim_end_matches('/').to_string()
+    strip_suffixes(trimmed, suffixes)
 }
 
 fn normalize_google_url(base_url: &str) -> String {
@@ -187,8 +180,10 @@ pub fn resolve_base_url(
 fn strip_suffixes(base: &str, suffixes: &[&str]) -> String {
     let mut value = base.trim_end_matches('/').to_string();
     for suffix in suffixes {
-        if value.len() >= suffix.len() && value[value.len() - suffix.len()..].eq_ignore_ascii_case(suffix) {
-            value.truncate(value.len() - suffix.len());
+        if let Some(start) = value.len().checked_sub(suffix.len())
+            && value.get(start..).is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+        {
+            value.truncate(start);
             break;
         }
     }
@@ -326,5 +321,36 @@ mod tests {
         }
         // Rejects query parameters when a model overrides to Google.
         assert!(resolve_base_url("https://example.test/v1?key=abc", WireFormat::OpenaiChat, WireFormat::GoogleGenerativeAi).is_err());
+    }
+
+    #[test]
+    fn non_ascii_and_emoji_urls_never_panic_on_suffix_stripping() {
+        let urls = [
+            "https://api.example.com/🦆",
+            "https://api.example.com/v1/🚀",
+            "https://api.example.com/ééé",
+            "https://api.example.com/path/✨/v1",
+        ];
+        let formats = [
+            WireFormat::OpenaiChat,
+            WireFormat::OpenaiResponses,
+            WireFormat::AnthropicMessages,
+            WireFormat::MistralConversations,
+            WireFormat::GoogleGenerativeAi,
+        ];
+        for url in urls {
+            for &format in &formats {
+                let normalized = normalize_base_url(url, format);
+                assert!(!normalized.is_empty());
+                let _ = validate_base_url(url, format);
+                for &model_format in &formats {
+                    let _ = resolve_base_url(url, format, model_format);
+                }
+            }
+        }
+        assert_eq!(
+            normalize_base_url("https://api.example.com/🦆/v1", WireFormat::AnthropicMessages),
+            "https://api.example.com/🦆"
+        );
     }
 }

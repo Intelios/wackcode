@@ -468,20 +468,33 @@ fn diff_view(pane: &Entity<ChangesPane>, theme: &Theme, cx: &App) -> AnyElement 
         Diff::Ready(lines) if lines.is_empty() => note("Only the file’s mode or name changed.".into(), theme.text_dim),
         Diff::Ready(_) => {
             let pane = pane.clone();
-            list(state.lines.clone(), move |index, _, cx| {
+            let selection = crate::select::Selection::of(cx);
+            let list_sel = selection.clone();
+            let diff_list = list(state.lines.clone(), move |index, _, cx| {
                 let theme = Theme::get(cx);
                 match &pane.read(cx).diff {
                     // A full-width column, so a row's ground spans the pane and long lines wrap.
                     Diff::Ready(lines) => match lines.get(index) {
-                        Some(line) => div().w_full().flex().flex_col().child(transcript::diff_line(line, theme)).into_any_element(),
+                        Some(line) => div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .child(transcript::diff_line_selectable(
+                                line,
+                                crate::select::BlockId(index, 0),
+                                crate::select::Scope::Changes,
+                                list_sel.clone(),
+                                theme,
+                            ))
+                            .into_any_element(),
                         None => div().into_any_element(),
                     },
                     _ => div().into_any_element(),
                 }
             })
             .size_full()
-            .pb(px(12.))
-            .into_any_element()
+            .pb(px(12.));
+            crate::select::SelectScope::new(crate::select::Scope::Changes, selection, diff_list).into_any_element()
         }
     };
     div()

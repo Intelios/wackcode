@@ -672,6 +672,42 @@ pub fn failed_turn() -> Vec<Item> {
     items(&conversation, &[], START + 56_000)
 }
 
+/// A finished turn paired with a cross-block text selection spanning prose (including an inline
+/// code pill) into a syntax-highlighted code block, showing the highlight and floating Copy pill.
+pub fn selection_turn() -> (Vec<Item>, crate::select::Selection) {
+    let mut conversation = Conversation::default();
+    conversation.send("Why did the retry loop stall after a 504 gateway timeout?", START);
+    call(&mut conversation, "s1", "read", json!({ "path": "crates/wack-llm/src/error.rs" }), Some("1: //! Errors"), START + 2_000);
+    call(
+        &mut conversation,
+        "s2",
+        "bash",
+        json!({ "command": "cargo test -p wack-llm", "description": "Run wack-llm tests" }),
+        Some("test result: ok. 28 passed; 0 failed"),
+        START + 6_000,
+    );
+    let code = "pub fn json_error_code(value: &Value) -> Option<String> {\n    let code = value.get(\"code\")?;\n    code.as_str()\n        .map(str::to_owned)\n        .or_else(|| code.as_i64().map(|n| n.to_string()))\n}";
+    let reply = format!(
+        "The stream parser checked `err.type` as a string, so OpenRouter's numeric `{{\"code\": 504}}` fell through to a fatal error instead of retrying:\n\n```rust\n{code}\n```\n\nI updated `error.rs` to classify HTTP `499..=599` and numeric gateway codes as transient, and added progressive backoff (`1s`, `3s`, `8s`, `16s`, `30s`) with jitter."
+    );
+    conversation.apply(&Event::Text(reply), START + 10_000);
+    conversation.apply(&Event::Reply { usage: None }, START + 12_000);
+    conversation.finish(&Ok(Outcome::Done), START + 14_000);
+
+    let rendered = items(&conversation, &[], START + 15_000);
+    let reply_index = rendered.iter().position(|item| matches!(item, Item::Reply { .. })).unwrap_or(2);
+    let pad = crate::grounds::PAD;
+    let first_para_shown = format!("The stream parser checked {pad}err.type{pad} as a string, so OpenRouter's numeric {pad}{{\"code\": 504}}{pad} fell through to a fatal error instead of retrying:");
+    let start_offset = first_para_shown.find("OpenRouter's").unwrap_or(0);
+    let end_offset = code.find("n.to_string()))").map(|i| i + "n.to_string()))".len()).unwrap_or(code.len());
+    let selection = crate::select::Selection::fixture(
+        crate::select::Scope::Transcript,
+        crate::select::TextPos { block: crate::select::BlockId(reply_index, 0), offset: start_offset },
+        crate::select::TextPos { block: crate::select::BlockId(reply_index, 1), offset: end_offset },
+    );
+    (rendered, selection)
+}
+
 /// The finished chat with a short second turn after it: two messages of the user's, to edit,
 /// rewind or retry.
 pub fn two_turns() -> Vec<Item> {

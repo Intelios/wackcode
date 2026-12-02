@@ -456,7 +456,7 @@ fn card_view(card: &Item, theme: &Theme, handlers: &Handlers) -> impl IntoElemen
                 .pr(px(12.))
                 .pt(px(11.))
                 .child(kind_pill(card.kind, theme))
-                .child(div().flex_1().min_w_0().pt(px(1.)).typography(Type::UiStrong).text_color(theme.text).child(card.title.clone()))
+                .child(div().flex_1().min_w_0().pt(px(1.)).typography(Type::UiStrong).text_color(theme.text).child(handlers.selectable_plain(card.title.clone(), crate::select::Join::Line, theme)))
                 .when(!started, |head| {
                     head.child(
                         div()

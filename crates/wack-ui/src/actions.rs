@@ -1340,6 +1340,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("alt-cmd-2", EnterChatArea, Some(CONTEXT)),
         KeyBinding::new("cmd-o", AddFolder, Some(CONTEXT)),
         KeyBinding::new("cmd-,", OpenSettings, Some(CONTEXT)),
+        KeyBinding::new("cmd-c", crate::text_field::Copy, Some(CONTEXT)),
         KeyBinding::new("escape", Back, Some(CONTEXT)),
         KeyBinding::new("escape", CancelRename, Some(RENAME_CONTEXT)),
         KeyBinding::new("escape", CancelEdit, Some(crate::rewind::EDIT_CONTEXT)),

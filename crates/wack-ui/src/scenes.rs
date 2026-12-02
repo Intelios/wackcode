@@ -350,6 +350,52 @@ pub fn all() -> Vec<Scene> {
             },
         },
         Scene {
+            name: "chat-selection",
+            description: "Cross-block text selection spanning prose (including inline code) into a highlighted code block, with the floating Copy pill.",
+            size: WINDOW,
+            build: |_, cx| {
+                let (items, selection) = fixtures::selection_turn();
+                cx.new(|_| {
+                    Shell::showing_tabs(
+                        fixtures::sidebar(Selected::Finished),
+                        Screen::Chat {
+                            title: fixtures::FINISHED_TITLE.into(),
+                            project: fixtures::project(),
+                            body: Body::Items(items),
+                            composer: fixtures::composer_empty(false),
+                        },
+                        fixtures::strip(Some(fixtures::FINISHED_TITLE)),
+                    )
+                    .with_selection(selection)
+                })
+                .into()
+            },
+        },
+        Scene {
+            name: "chat-selection-backdrop",
+            description: "Cross-block text selection and floating Copy pill over a backdrop picture.",
+            size: WINDOW,
+            build: |_, cx| {
+                let picture = over(fixtures::backdrop(wack_core::Texture::None), cx);
+                let (items, selection) = fixtures::selection_turn();
+                cx.new(|_| {
+                    Shell::showing_tabs(
+                        fixtures::sidebar(Selected::Finished),
+                        Screen::Chat {
+                            title: fixtures::FINISHED_TITLE.into(),
+                            project: fixtures::project(),
+                            body: Body::Items(items),
+                            composer: fixtures::composer_empty(false),
+                        },
+                        fixtures::strip(Some(fixtures::FINISHED_TITLE)),
+                    )
+                    .with_backdrop(picture)
+                    .with_selection(selection)
+                })
+                .into()
+            },
+        },
+        Scene {
             name: "chat-groups",
             description: "A finished turn as it reads: thought and reading folded into a line, the model's words between groups, edits and checks folded, the answer and its changes.",
             size: WINDOW,

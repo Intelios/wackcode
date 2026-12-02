@@ -49,7 +49,7 @@ use std::{
 };
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, ElementId, FontStyle, FontWeight, Hsla, InteractiveText, SharedString,
+    Animation, AnimationExt, AnyElement, App, ElementId, FontStyle, FontWeight, Hsla, SharedString,
     StrikethroughStyle, StyledText, TextRun, Transformation, UnderlineStyle, Window, div, font, prelude::*, px, radians,
     relative,
 };
@@ -57,6 +57,7 @@ use gpui::{
 use crate::{
     icon::Icon,
     markdown::{self, Span},
+    select::{BlockId, Join, Scope, SelectScope, SelectableText, Selection},
     tags::Tag,
     theme::Theme,
     typography::{MONO_FONT, Type, Typography, UI_FONT},
@@ -390,6 +391,14 @@ pub struct Handlers {
     pub follows: Follows,
     /// How much of each streaming reply has been shown (`Reveals`).
     pub reveals: Reveals,
+    /// Window-wide text selection state.
+    pub selection: Selection,
+    /// Which scrollable surface owns these items (`Transcript`, `Agents`, …).
+    pub scope: Scope,
+    /// Deterministic reading-order index of the item currently being rendered.
+    pub(crate) item_index: usize,
+    /// Sequential sub-block counter within `item_index`.
+    pub(crate) sub_index: Rc<std::cell::Cell<usize>>,
 }
 
 impl Handlers {
@@ -404,7 +413,40 @@ impl Handlers {
             folds: Default::default(),
             follows: Default::default(),
             reveals: Default::default(),
+            selection: Selection::new(),
+            scope: Scope::Transcript,
+            item_index: 0,
+            sub_index: Rc::new(std::cell::Cell::new(0)),
         }
+    }
+
+    /// Binds these handlers to a shared text selection surface.
+    pub fn with_selection(self, selection: Selection, scope: Scope) -> Self {
+        Self { selection, scope, ..self }
+    }
+
+    /// Clones these handlers for transcript item `index`, resetting the per-item sub-block
+    /// counter so reading-order [`BlockId`]s stay stable across redraws and virtual list scrolling.
+    pub fn for_item(&self, index: usize) -> Self {
+        Self {
+            item_index: index,
+            sub_index: Rc::new(std::cell::Cell::new(0)),
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn next_block(&self) -> BlockId {
+        let sub = self.sub_index.get();
+        self.sub_index.set(sub + 1);
+        BlockId(self.item_index, sub)
+    }
+
+    pub(crate) fn selectable_plain(&self, text: impl Into<SharedString>, join: Join, theme: &Theme) -> AnyElement {
+        let text: SharedString = text.into();
+        if text.is_empty() {
+            return text.into_any_element();
+        }
+        SelectableText::plain(self.next_block(), self.scope, self.selection.clone(), text, join, theme.selection).into_any_element()
     }
 
     /// `key` was opened or closed a moment ago, so it is still moving. Never with Reduce Motion.
@@ -542,16 +584,16 @@ fn command_bubble(bubble: gpui::Div, command: &CommandShown, theme: &Theme, hand
             .tag("command-name"),
     )
     .when(!command.args.is_empty(), |bubble| {
-        bubble.child(div().flex_none().text_color(theme.text_faint).child("·")).child(prompt_text(&command.args, theme))
+        bubble.child(div().flex_none().text_color(theme.text_faint).child("·")).child(prompt_text(&command.args, theme, handlers))
     })
 }
 
 /// A user message's words, with path-like and quoted `@` mentions as version 2 drew them: in
 /// mono, in the accent, on a soft accent ground with a hairline round it.
-fn prompt_text(text: &SharedString, theme: &Theme) -> AnyElement {
+fn prompt_text(text: &SharedString, theme: &Theme, handlers: &Handlers) -> AnyElement {
     let segments = wack_core::files::split_mentions(text);
     if !segments.iter().any(|segment| segment.mention) {
-        return text.clone().into_any_element();
+        return handlers.selectable_plain(text.clone(), Join::Paragraph, theme);
     }
     let mut grounds = Vec::new();
     let mut shown = String::with_capacity(text.len() + 16);
@@ -576,9 +618,11 @@ fn prompt_text(text: &SharedString, theme: &Theme) -> AnyElement {
             strikethrough: None,
         });
     }
-    let styled = StyledText::new(shown).with_runs(runs);
-    let layout = styled.layout().clone();
-    crate::grounds::grounded(styled, layout, grounds, Type::Prompt.style().size)
+    let shown = SharedString::from(shown);
+    let styled = StyledText::new(shown.clone()).with_runs(runs);
+    SelectableText::styled(handlers.next_block(), handlers.scope, handlers.selection.clone(), shown, styled, Join::Paragraph, theme.selection)
+        .with_grounds(grounds, Type::Prompt.style().size)
+        .into_any_element()
 }
 
 /// An `@` mention's ground: the accent, faint, edged a little stronger. Shared with the composer.
@@ -587,7 +631,7 @@ pub fn mention_ground(range: std::ops::Range<usize>, theme: &Theme) -> crate::gr
 }
 
 /// The prompt a slash command sent, opened beneath its bubble.
-fn sent_prompt(key: &SharedString, text: &SharedString, theme: &Theme) -> impl IntoElement {
+fn sent_prompt(key: &SharedString, text: &SharedString, theme: &Theme, handlers: &Handlers) -> impl IntoElement {
     let copied = text.clone();
     div()
         .max_w(relative(BUBBLE_SHARE))
@@ -614,7 +658,7 @@ fn sent_prompt(key: &SharedString, text: &SharedString, theme: &Theme) -> impl I
                 .overflow_y_scroll()
                 .typography(Type::StepMono)
                 .text_color(theme.text_soft)
-                .child(text.clone()),
+                .child(handlers.selectable_plain(text.clone(), Join::Paragraph, theme)),
         )
         .tag("command-prompt")
 }
@@ -681,7 +725,7 @@ pub fn item(item: &Item, previous: Option<&Item>, theme: &Theme, handlers: &Hand
                 .text_color(theme.text);
             let bubble = match (editing, command) {
                 (Some(field), _) => crate::rewind::editor(field, BUBBLE_SHARE, theme),
-                (None, None) => bubble.child(prompt_text(text, theme)).into_any_element(),
+                (None, None) => bubble.child(prompt_text(text, theme, handlers)).into_any_element(),
                 (None, Some(command)) => command_bubble(bubble, command, theme, handlers).into_any_element(),
             };
             div()
@@ -729,7 +773,7 @@ pub fn item(item: &Item, previous: Option<&Item>, theme: &Theme, handlers: &Hand
                     )
                 })
                 .when_some(command.as_ref().filter(|command| command.open), |prompt, command| {
-                    prompt.child(sent_prompt(&command.key, text, theme))
+                    prompt.child(sent_prompt(&command.key, text, theme, handlers))
                 })
                 .map(|prompt| match card {
                     Some(card) => prompt.child(crate::rewind::card(card, theme)),
@@ -764,7 +808,7 @@ pub fn item(item: &Item, previous: Option<&Item>, theme: &Theme, handlers: &Hand
         Item::Notice { text, failed } => div()
             .typography(Type::Step)
             .text_color(if *failed { theme.danger } else { theme.text_dim })
-            .child(text.clone())
+            .child(handlers.selectable_plain(text.clone(), Join::Paragraph, theme))
             .into_any_element(),
         Item::Retrying(banner) => retry_banner(banner, theme, handlers),
         Item::Failed { key, message, can_retry, indented } => failed_banner(key, message, *can_retry, *indented, theme, handlers),
@@ -1081,7 +1125,7 @@ fn retry_banner(banner: &RetryBanner, theme: &Theme, handlers: &Handlers) -> Any
                 .child(div().typography(Type::Meta).text_color(theme.text_faint).child("·"))
                 .child(div().typography(Type::Meta).text_color(theme.text_faint).child(banner.attempt.clone())),
         )
-        .child(div().typography(Type::Small).text_color(theme.text_dim).child(banner.reason.clone()));
+        .child(div().typography(Type::Small).text_color(theme.text_dim).child(handlers.selectable_plain(banner.reason.clone(), Join::Paragraph, theme)));
     let action = banner.waiting.then(|| {
         let hover = theme.hover;
         let edge = theme.border_strong;
@@ -1196,7 +1240,7 @@ fn failed_banner(key: &SharedString, message: &SharedString, can_retry: bool, in
                 .items_center()
                 .gap(px(10.))
                 .child(badge)
-                .child(div().flex_1().min_w_0().typography(Type::Step).text_color(theme.danger).child(message.clone()))
+                .child(div().flex_1().min_w_0().typography(Type::Step).text_color(theme.danger).child(handlers.selectable_plain(message.clone(), Join::Paragraph, theme)))
                 .children(retry),
         )
         .tag("failed-banner");
@@ -1662,7 +1706,7 @@ fn detail_view(detail: &Detail, key: &SharedString, theme: &Theme, handlers: &Ha
                     .py(px(10.))
                     .typography(Type::Code)
                     .text_color(theme.text_dim)
-                    .child(text.clone()),
+                    .child(handlers.selectable_plain(text.clone(), Join::Paragraph, theme)),
                 format!("{key}-output"),
                 handlers,
             ))
@@ -1687,7 +1731,7 @@ fn detail_view(detail: &Detail, key: &SharedString, theme: &Theme, handlers: &Ha
             .pl(px(GLYPH + GLYPH_GAP))
             .typography(Type::Step)
             .text_color(theme.text_dim)
-            .child(text.clone())
+            .child(handlers.selectable_plain(text.clone(), Join::Paragraph, theme))
             .into_any_element(),
     }
 }
@@ -1746,7 +1790,7 @@ const MARKDOWN_SHEET: f32 = 360.;
 
 /// What a read returned: its lines, numbered as the file numbers them, in a sheet.
 fn file_sheet(lines: &[DiffLine], key: &SharedString, theme: &Theme, handlers: &Handlers) -> impl IntoElement {
-    let body = div().flex().flex_col().py(px(6.)).children(lines.iter().map(|line| diff_line(line, theme)));
+    let body = div().flex().flex_col().py(px(6.)).children(lines.iter().map(|line| diff_line_in(line, theme, handlers)));
     sheet(theme).child(nested(div().id(SharedString::from(format!("{key}-file"))).max_h(px(FILE_SHEET)).overflow_y_scroll().child(body), format!("{key}-file"), handlers))
 }
 
@@ -1762,13 +1806,28 @@ fn head_band(theme: &Theme) -> gpui::Div {
 }
 
 fn diff_sheet(diff: &Diff, key: &SharedString, theme: &Theme, handlers: &Handlers) -> impl IntoElement {
-    let lines = div().flex().flex_col().py(px(6.)).children(diff.lines.iter().map(|line| diff_line(line, theme)));
+    let lines = div().flex().flex_col().py(px(6.)).children(diff.lines.iter().map(|line| diff_line_in(line, theme, handlers)));
     sheet(theme).child(nested(div().id(SharedString::from(format!("{key}-diff"))).max_h(px(420.)).overflow_y_scroll().child(lines), format!("{key}-diff"), handlers))
 }
 
 /// One line of a diff: number, sign and text, on the added or removed ground. Shared by edit
 /// diffs in the transcript and the Changes pane.
 pub fn diff_line(line: &DiffLine, theme: &Theme) -> AnyElement {
+    diff_line_core(line, theme, None)
+}
+
+/// One line of a diff inside a transcript item, with selectable code text (skipping line numbers
+/// and `+`/`−` gutters).
+pub(crate) fn diff_line_in(line: &DiffLine, theme: &Theme, handlers: &Handlers) -> AnyElement {
+    diff_line_core(line, theme, Some((handlers.next_block(), handlers.scope, handlers.selection.clone())))
+}
+
+/// One line of a diff in a standalone pane (e.g. Changes), with selectable code text.
+pub fn diff_line_selectable(line: &DiffLine, id: BlockId, scope: Scope, selection: Selection, theme: &Theme) -> AnyElement {
+    diff_line_core(line, theme, Some((id, scope, selection)))
+}
+
+fn diff_line_core(line: &DiffLine, theme: &Theme, target: Option<(BlockId, Scope, Selection)>) -> AnyElement {
     if line.kind == LineKind::Gap {
         return div()
             .h(px(19.))
@@ -1785,6 +1844,10 @@ pub fn diff_line(line: &DiffLine, theme: &Theme) -> AnyElement {
         LineKind::Removed => (Some(theme.diff_removed_ground), "−", theme.text_body, theme.diff_removed),
         _ => (None, " ", theme.text_soft, theme.text_faint),
     };
+    let text_el: AnyElement = match target {
+        Some((id, scope, selection)) => SelectableText::plain(id, scope, selection, line.text.clone(), Join::Line, theme.selection).into_any_element(),
+        None => line.text.clone().into_any_element(),
+    };
     div()
         .min_h(px(19.))
         .flex()
@@ -1800,7 +1863,7 @@ pub fn diff_line(line: &DiffLine, theme: &Theme) -> AnyElement {
                 .child(line.number.map(|n| n.to_string()).unwrap_or_default()),
         )
         .child(div().flex_none().w(px(14.)).text_color(sign_colour).child(sign))
-        .child(div().flex_1().min_w_0().pr(px(12.)).text_color(ink).child(line.text.clone()))
+        .child(div().flex_1().min_w_0().pr(px(12.)).text_color(ink).child(text_el))
         .into_any_element()
 }
 
@@ -1963,7 +2026,8 @@ fn block_view(
     use markdown::Block;
     match block {
         Block::Paragraph(spans) => {
-            div().typography(prose.kind).text_color(prose.ink).child(rich(spans, key, fresh, prose.kind, prose, theme, handlers)).into_any_element()
+            let join = if prose.depth > 0 { Join::Line } else { Join::Paragraph };
+            div().typography(prose.kind).text_color(prose.ink).child(rich(spans, fresh, prose.kind, prose, join, theme, handlers)).into_any_element()
         }
         // One picture stands as a figure, framed and captioned; several adjacent ones as a strip.
         Block::Pictures(pictures) => {
@@ -1995,7 +2059,7 @@ fn block_view(
                 .pt(px(if prose.kind == Type::Reply { 6. } else { 2. }))
                 .typography(kind)
                 .text_color(prose.strong)
-                .child(rich(spans, key, fresh, kind, prose, theme, handlers))
+                .child(rich(spans, fresh, kind, prose, Join::Paragraph, theme, handlers))
                 .into_any_element()
         }
         Block::List { start, items } => {
@@ -2029,7 +2093,7 @@ fn block_view(
             }
             list.into_any_element()
         }
-        Block::Code { language, text } => code_block(language, text, key, theme).into_any_element(),
+        Block::Code { language, text } => code_block(language, text, key, theme, handlers).into_any_element(),
         Block::Quote(blocks) => {
             let quiet = Prose { ink: theme.text_soft, ..prose };
             let mut quote = div().pl(px(14.)).border_l_2().border_color(theme.border_strong).flex().flex_col().gap(px(8.));
@@ -2040,9 +2104,10 @@ fn block_view(
         }
         Block::Rule => div().h(px(1.)).my(px(6.)).bg(theme.border).into_any_element(),
         Block::Table { header, rows } => {
-            let row = |cells: &Vec<Vec<Span>>, row_key: String, strong: bool| {
+            let row = |cells: &Vec<Vec<Span>>, strong: bool| {
                 let mut line = div().flex().border_b_1().border_color(theme.border);
                 for (index, cell) in cells.iter().enumerate() {
+                    let join = if index + 1 < cells.len() { Join::Cell } else { Join::Line };
                     line = line.child(
                         div()
                             .flex_1()
@@ -2051,14 +2116,14 @@ fn block_view(
                             .py(px(5.))
                             .typography(if strong { Type::StepStrong } else { Type::Step })
                             .text_color(if strong { theme.text } else { theme.text_body })
-                            .child(rich(cell, &format!("{row_key}-{index}"), 0., if strong { Type::StepStrong } else { Type::Step }, Prose::reply(theme), theme, handlers)),
+                            .child(rich(cell, 0., if strong { Type::StepStrong } else { Type::Step }, Prose::reply(theme), join, theme, handlers)),
                     );
                 }
                 line
             };
-            let mut table = div().flex().flex_col().child(row(header, format!("{key}-h"), true));
-            for (index, cells) in rows.iter().enumerate() {
-                table = table.child(row(cells, format!("{key}-r{index}"), false));
+            let mut table = div().flex().flex_col().child(row(header, true));
+            for cells in rows {
+                table = table.child(row(cells, false));
             }
             table.into_any_element()
         }
@@ -2069,7 +2134,7 @@ fn block_view(
 /// (the type of the block it is in) and `prose`'s inks. Inline code sits on a soft ground of its
 /// own (`grounds`). `fresh`: its tail is a streaming reply's newest words.
 #[allow(clippy::too_many_arguments)]
-fn rich(spans: &[Span], key: &str, fresh: f32, kind: Type, prose: Prose, theme: &Theme, handlers: &Handlers) -> AnyElement {
+fn rich(spans: &[Span], fresh: f32, kind: Type, prose: Prose, join: Join, theme: &Theme, handlers: &Handlers) -> AnyElement {
     let mut text = String::new();
     let mut runs = Vec::new();
     let mut links = Vec::new();
@@ -2117,17 +2182,23 @@ fn rich(spans: &[Span], key: &str, fresh: f32, kind: Type, prose: Prose, theme: 
         return div().into_any_element();
     }
     let runs = if fresh > 0. { freshen(&text, runs, theme.accent_text, fresh) } else { runs };
-    let styled = StyledText::new(text).with_runs(runs);
-    let layout = styled.layout().clone();
+    let shown = SharedString::from(text);
+    let styled = StyledText::new(shown.clone()).with_runs(runs);
     let size = kind.style().size;
-    if links.is_empty() {
-        return crate::grounds::grounded(styled, layout, code, size);
+    let mut selectable = SelectableText::styled(
+        handlers.next_block(),
+        handlers.scope,
+        handlers.selection.clone(),
+        shown,
+        styled,
+        join,
+        theme.selection,
+    )
+    .with_grounds(code, size);
+    if !links.is_empty() {
+        selectable = selectable.with_links(links, handlers.open_link.clone());
     }
-    let open = handlers.open_link.clone();
-    let ranges: Vec<_> = links.iter().map(|(range, _)| range.clone()).collect();
-    let text = InteractiveText::new(SharedString::from(format!("{key}-text")), styled)
-        .on_click(ranges, move |index, window, cx| open(links[index].1.clone(), window, cx));
-    crate::grounds::grounded(text, layout, code, size)
+    selectable.into_any_element()
 }
 
 /// A task list's box: ticked in the accent, open as a hairline square.
@@ -2151,8 +2222,19 @@ fn task_box(ticked: bool, line_height: f32, theme: &Theme) -> impl IntoElement {
 }
 
 /// A reply's code: a sheet whose head band names the language and copies the code.
-fn code_block(language: &str, text: &str, key: &str, theme: &Theme) -> impl IntoElement {
+fn code_block(language: &str, text: &str, key: &str, theme: &Theme, handlers: &Handlers) -> impl IntoElement {
     let copy = crate::copy::CopyButton::new(key.to_string(), text.to_string(), "Copy", "copy-code");
+    let shown = if text.is_empty() { " " } else { text };
+    let styled = crate::highlight::highlighted(language, shown, theme);
+    let code = SelectableText::styled(
+        handlers.next_block(),
+        handlers.scope,
+        handlers.selection.clone(),
+        shown.to_string(),
+        styled,
+        Join::Paragraph,
+        theme.selection,
+    );
     sheet(theme)
         .child(
             head_band(theme)
@@ -2178,7 +2260,7 @@ fn code_block(language: &str, text: &str, key: &str, theme: &Theme) -> impl Into
                         .typography(Type::Code)
                         .whitespace_nowrap()
                         .text_color(theme.text_body)
-                        .child(crate::highlight::highlighted(language, text, theme)),
+                        .child(code),
                 ),
         )
 }
@@ -2188,11 +2270,12 @@ fn code_block(language: &str, text: &str, key: &str, theme: &Theme) -> impl Into
 pub struct Transcript {
     items: Vec<Item>,
     prompts: crate::rewind::Prompts,
+    selection: Selection,
 }
 
 impl Transcript {
     pub fn new(items: Vec<Item>) -> Self {
-        Self { items, prompts: Default::default() }
+        Self { items, prompts: Default::default(), selection: Selection::new() }
     }
 
     /// What the user's messages offer, as a chat's do.
@@ -2200,18 +2283,26 @@ impl Transcript {
         self.prompts = prompts;
         self
     }
+
+    /// Shared selection state (e.g. a scene fixture highlighting part of the transcript).
+    pub fn selection(mut self, selection: Selection) -> Self {
+        self.selection = selection;
+        self
+    }
 }
 
 impl RenderOnce for Transcript {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
-        let handlers = Handlers { still: cx.reduce_motion(), prompts: self.prompts, ..Handlers::inert() };
+        let base = Handlers { still: cx.reduce_motion(), prompts: self.prompts, ..Handlers::inert() }
+            .with_selection(self.selection.clone(), Scope::Transcript);
         let mut column = div().w_full().flex().flex_col();
         for (index, current) in self.items.iter().enumerate() {
             let previous = index.checked_sub(1).map(|index| &self.items[index]);
+            let handlers = base.for_item(index);
             column = column.child(item(current, previous, &theme, &handlers));
         }
-        column
+        SelectScope::new(Scope::Transcript, self.selection, column)
     }
 }
 
@@ -2270,7 +2361,7 @@ fn file_chip(file: &AttachedFileShown, theme: &Theme, handlers: &Handlers) -> im
                     .py(px(10.))
                     .typography(Type::StepMono)
                     .text_color(theme.text_soft)
-                    .child(file.text.clone())
+                    .child(handlers.selectable_plain(file.text.clone(), Join::Paragraph, theme))
                     .tag("attached-file-content"),
             )
         })

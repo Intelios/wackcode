@@ -219,10 +219,33 @@ impl Render for TasksPane {
                                 .tag("stop-task-pane"),
                         )
                     });
+                let selection = crate::select::Selection::of(cx);
                 let body = if shown.trim().is_empty() {
-                    div().p(px(12.)).typography(Type::Small).text_color(theme.text_faint).child(if running { "No output yet." } else { "It printed nothing." })
+                    div()
+                        .p(px(12.))
+                        .typography(Type::Small)
+                        .text_color(theme.text_faint)
+                        .child(if running { "No output yet." } else { "It printed nothing." })
+                        .into_any_element()
                 } else {
-                    div().p(px(12.)).typography(Type::Mono).text_color(theme.text_body).whitespace_normal().child(shown)
+                    crate::select::SelectScope::new(
+                        crate::select::Scope::Tasks,
+                        selection.clone(),
+                        div()
+                            .p(px(12.))
+                            .typography(Type::Mono)
+                            .text_color(theme.text_body)
+                            .whitespace_normal()
+                            .child(crate::select::SelectableText::plain(
+                                crate::select::BlockId(0, 0),
+                                crate::select::Scope::Tasks,
+                                selection,
+                                shown,
+                                crate::select::Join::Paragraph,
+                                theme.selection,
+                            )),
+                    )
+                    .into_any_element()
                 };
                 div()
                     .flex_1()

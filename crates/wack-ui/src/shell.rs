@@ -246,6 +246,8 @@ pub struct Shell {
     /// A chat's first send playing out: when it began, and how far above its dock the composer's
     /// foot stood on the screen it came from.
     launch: Option<(std::time::Instant, f32)>,
+    /// Window-wide click-and-drag text selection across the transcript and panes.
+    text_selection: crate::select::Selection,
 }
 
 /// How long a first send takes to land in its chat ([`Launch`]).
@@ -318,6 +320,10 @@ impl Shell {
         let bounds = cx.observe_window_bounds(window, |shell, window, cx| {
             shell.record_window(window, cx);
         });
+        let focus = cx.focus_handle();
+        let text_selection = crate::select::Selection::new();
+        text_selection.set_focus(focus.clone());
+        cx.set_global(text_selection.clone());
         Self {
             source,
             traffic_light_stand_ins: false,
@@ -333,7 +339,7 @@ impl Shell {
             _activation: Some(activation),
             _bounds: Some(bounds),
             last_window,
-            focus: Some(cx.focus_handle()),
+            focus: Some(focus),
             paddling: false,
             clear: None,
             had_command_editor: false,
@@ -348,6 +354,7 @@ impl Shell {
             side_width: 0.,
             was_hero: false,
             launch: None,
+            text_selection,
         }
     }
 
@@ -401,6 +408,7 @@ impl Shell {
             side_width: 0.,
             was_hero: false,
             launch: None,
+            text_selection: crate::select::Selection::new(),
         }
     }
 
@@ -440,6 +448,12 @@ impl Shell {
     /// A scene drawn over a backdrop.
     pub fn with_backdrop(mut self, picture: Picture) -> Self {
         self.scene_backdrop = Some(picture);
+        self
+    }
+
+    /// A scene with a pre-settled text selection highlight and Copy pill.
+    pub fn with_selection(mut self, selection: crate::select::Selection) -> Self {
+        self.text_selection = selection;
         self
     }
 
@@ -635,6 +649,10 @@ impl Shell {
     fn back(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(canvas) = self.current_panes(cx).and_then(|panes| panes.presenting_canvas(cx)) {
             canvas.update(cx, |pane, cx| pane.escape(cx));
+            return;
+        }
+        if self.text_selection.close_menu() || self.text_selection.clear() {
+            cx.notify();
             return;
         }
         let Some(app) = self.app() else {
@@ -908,6 +926,7 @@ impl Shell {
         if self.focused.as_ref() == Some(&selection) {
             return;
         }
+        self.text_selection.clear();
         self.focused = Some(selection);
         let handle = match app.active_field(cx) {
             Some(field) => Some(field.read(cx).focus_handle(cx)),
@@ -1439,7 +1458,7 @@ impl Render for Shell {
                         )),
                         _ => None,
                     };
-                    chat(body, composer, header, narrow, transcript_height, cx.reduce_motion(), jump, veil, launch, rail).into_any_element()
+                    chat(body, composer, header, narrow, transcript_height, cx.reduce_motion(), jump, veil, launch, rail, self.text_selection.clone()).into_any_element()
                 },
             ),
             Screen::Settings(data) => {
@@ -1548,6 +1567,14 @@ impl Render for Shell {
             div()
                 .key_context(actions::context())
                 .when_some(self.focus.as_ref(), |root, focus| root.track_focus(focus))
+                .on_mouse_down(gpui::MouseButton::Left, cx.listener(|shell, _, _, cx| {
+                    if shell.text_selection.clear() {
+                        cx.notify();
+                    }
+                }))
+                .on_action(cx.listener(|shell, _: &crate::text_field::Copy, window, cx| {
+                    shell.text_selection.copy_to_clipboard(window, cx);
+                }))
                 .on_action(cx.listener(|shell, _: &NewChat, _, cx| shell.with_app(cx, |app, cx| app.new_chat(None, cx))))
                 .on_action(cx.listener(|shell, _: &EnterCodeArea, _, cx| shell.with_app(cx, |app, cx| app.enter_area(ChatKind::Code, cx))))
                 .on_action(cx.listener(|shell, _: &EnterChatArea, _, cx| shell.with_app(cx, |app, cx| app.enter_area(ChatKind::Chat, cx))))
@@ -2644,6 +2671,7 @@ impl Render for Shell {
                         .children(lights)
                         .children(chat_menu)
                         .children(prompt_menu)
+                        .child(crate::select::Overlay::new(self.text_selection.clone(), theme.clone(), still))
                         .children(lightbox.map(|lightbox| crate::pictures::LightboxView { lightbox })),
                 })
                 .child(present_mark(crate::browser::end_frame)),
@@ -4391,6 +4419,7 @@ fn chat(
     veil: Option<Hsla>,
     launch: Option<Launch>,
     rail: Option<gpui::AnyElement>,
+    text_selection: crate::select::Selection,
 ) -> impl IntoElement {
     // An open question may take more of the chat: answering it is what the chat waits on.
     let kept = if composer.question.is_some() { TRANSCRIPT_KEPT / 3. } else { TRANSCRIPT_KEPT };
@@ -4402,7 +4431,7 @@ fn chat(
             .flex_col()
             .justify_end()
             .pb(DOCK_FADE)
-            .child(column(Transcript::new(items), narrow))
+            .child(column(Transcript::new(items).selection(text_selection), narrow))
             .into_any_element(),
         Body::Prompted(items, prompts) => div()
             .size_full()
@@ -4411,7 +4440,7 @@ fn chat(
             .flex_col()
             .justify_end()
             .pb(DOCK_FADE)
-            .child(column(Transcript::new(items).prompts(*prompts), narrow))
+            .child(column(Transcript::new(items).prompts(*prompts).selection(text_selection), narrow))
             .into_any_element(),
         Body::Live(session, list_state) => {
             let state = session.clone();
@@ -4429,8 +4458,10 @@ fn chat(
                 folds: Default::default(),
                 follows: Default::default(),
                 reveals: Default::default(),
-            };
-            list(list_state, move |index, _, cx| {
+                ..Handlers::inert()
+            }
+            .with_selection(text_selection.clone(), crate::select::Scope::Transcript);
+            let live_list = list(list_state, move |index, _, cx| {
                 let theme = Theme::get(cx);
                 let chat = session.read(cx);
                 let items = chat.items();
@@ -4438,18 +4469,19 @@ fn chat(
                     return div().into_any_element();
                 };
                 let previous = index.checked_sub(1).and_then(|index| items.get(index));
+                let item_handlers = handlers.for_item(index);
                 let handlers = match current {
                     transcript::Item::Prompt { .. } | transcript::Item::Failed { .. } => {
-                        Handlers { prompts: chat.prompt_view(), ..handlers.clone() }
+                        Handlers { prompts: chat.prompt_view(), ..item_handlers }
                     }
-                    _ => Handlers { folds: chat.folds(), follows: chat.follows(), reveals: chat.reveals(), ..handlers.clone() },
+                    _ => Handlers { folds: chat.folds(), follows: chat.follows(), reveals: chat.reveals(), ..item_handlers },
                 };
                 column(transcript::item(current, previous, theme, &handlers), narrow).into_any_element()
             })
             .size_full()
             .pt(px(24.))
-            .pb(DOCK_FADE)
-            .into_any_element()
+            .pb(DOCK_FADE);
+            crate::select::SelectScope::new(crate::select::Scope::Transcript, text_selection, live_list).into_any_element()
         }
     };
     // A first send landing: the header drops in, the conversation rises in a beat later, and the

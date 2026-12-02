@@ -31,7 +31,7 @@ use crate::{
     tags::Tag,
     theme::Theme,
     tooltip::tip,
-    transcript::{DiffLine, Handlers, LineKind, diff_line},
+    transcript::{DiffLine, Handlers, LineKind, diff_line_in},
     typography::{MONO_FONT, Type, Typography},
     work::{cap, edit_lines, plural, shown_path, write_lines},
 };
@@ -609,7 +609,7 @@ fn file_row(file: &ChangedFile, theme: &Theme, handlers: &Handlers) -> impl Into
                 .py(px(6.))
                 .flex()
                 .flex_col()
-                .children(file.lines.iter().map(|line| diff_line(line, theme)))
+                .children(file.lines.iter().map(|line| diff_line_in(line, theme, handlers)))
                 .into_any_element()
         };
 

@@ -726,7 +726,7 @@ pub fn item(item: &Item, theme: &Theme, handlers: &Handlers, still: bool) -> Opt
                             .border_color(theme.border_strong)
                             .typography(Type::Meta)
                             .text_color(theme.text_dim)
-                            .child(text.clone()),
+                            .child(handlers.selectable_plain(text.clone(), crate::select::Join::Paragraph, theme)),
                     )
                 })
                 .into_any_element()

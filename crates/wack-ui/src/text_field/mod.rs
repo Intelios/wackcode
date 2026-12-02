@@ -633,8 +633,14 @@ impl TextField {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.masked && !self.buffer.selection().is_empty() {
+        if self.masked {
+            return;
+        }
+        if !self.buffer.selection().is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(self.buffer.selected_text().to_string()));
+        } else {
+            // Let ⌘C / Edit › Copy bubble up to the shell when text is selected in a transcript or pane.
+            cx.propagate();
         }
     }
 

@@ -290,6 +290,8 @@ impl TerminalPane {
     fn copy(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = self.terminal.as_ref().and_then(Terminal::selected_text) {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
+        } else {
+            cx.propagate();
         }
     }
 

@@ -471,7 +471,8 @@ impl Render for AgentsPane {
 
         let items = self.items(&selected, cx);
         let pane = cx.entity();
-        let handlers = Handlers {
+        let selection = crate::select::Selection::of(cx);
+        let base_handlers = Handlers {
             toggle: std::rc::Rc::new(move |key, _, cx| pane.update(cx, |pane, cx| pane.toggle(key, cx))),
             open_link: std::rc::Rc::new(|url, _, cx| {
                 if url.starts_with("https://") || url.starts_with("http://") {
@@ -485,15 +486,19 @@ impl Render for AgentsPane {
             folds: Default::default(),
             follows: self.follows.clone(),
             reveals: Default::default(),
-        };
+            ..Handlers::inert()
+        }
+        .with_selection(selection.clone(), crate::select::Scope::Agents);
         let mut work = div().px(px(16.)).py(px(14.)).flex().flex_col();
         if items.is_empty() {
             work = work.child(div().typography(Type::Small).text_color(theme.text_faint).child(if working { "Starting…" } else { "Nothing was saved of its work." }));
         }
         for (index, item) in items.iter().enumerate() {
             let previous = index.checked_sub(1).and_then(|index| items.get(index));
+            let handlers = base_handlers.for_item(index);
             work = work.child(transcript::item(item, previous, &theme, &handlers));
         }
+        let work = crate::select::SelectScope::new(crate::select::Scope::Agents, selection, work);
 
         let note = self.sent.clone();
         let footer = div()

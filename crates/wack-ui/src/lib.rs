@@ -57,6 +57,7 @@ pub mod rewind;
 pub mod ring;
 pub mod run_button;
 pub mod scenes;
+pub mod select;
 pub mod settings;
 pub mod settings_kit;
 pub mod slash_menu;

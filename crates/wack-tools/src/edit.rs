@@ -5,7 +5,7 @@ use wack_agent::{Loading, Tool, ToolContext, ToolOutput, ToolSpec};
 
 use crate::{
     diff::{AppliedSpan, EditDiff, unified_diff},
-    text::{parse, resolve},
+    text::{parse, resolve, write_atomic},
 };
 
 const BOM: char = '\u{FEFF}';
@@ -122,7 +122,7 @@ impl Tool for Edit {
             let bytes = std::fs::read(&path).map_err(|error| format!("Could not read {shown}: {error}."))?;
             let original = String::from_utf8(bytes).map_err(|_| format!("{shown} is not a text file."))?;
             let applied = apply(&original, &edits)?;
-            std::fs::write(&path, &applied.content).map_err(|error| format!("Could not write {shown}: {error}."))?;
+            write_atomic(&path, applied.content.as_bytes()).map_err(|error| format!("Could not write {shown}: {error}."))?;
             Ok::<_, String>(applied)
         })
         .await

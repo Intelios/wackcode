@@ -118,6 +118,59 @@ pub fn looks_binary(bytes: &[u8]) -> bool {
     bytes.iter().take(8_192).any(|byte| *byte == 0)
 }
 
+/// Writes `bytes` to `path` via a sibling temporary file, fsyncing the temp file and atomically
+/// renaming it into place so a crash or full disk mid-write never leaves `path` half-written.
+/// Preserves an existing file's permissions and follows existing symlinks rather than replacing
+/// them.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::{
+        io::Write,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let target = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+        _ => path.to_path_buf(),
+    };
+    let existing_perms = std::fs::metadata(&target).ok().map(|meta| meta.permissions());
+    let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let file_name = target.file_name().and_then(|name| name.to_str()).unwrap_or("file");
+    let pid = std::process::id();
+
+    let (temp_path, mut file) = loop {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.wacktmp-{pid}-{seq}"));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(file) => break (candidate, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+
+    let write_result = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        if let Some(perms) = existing_perms {
+            file.set_permissions(perms)?;
+        }
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&temp_path, &target) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
 /// Cuts a string to at most `max` bytes without splitting a character.
 pub fn cut(text: &str, max: usize) -> &str {
     if text.len() <= max {
@@ -240,5 +293,35 @@ mod tests {
     fn cutting_never_splits_a_character() {
         assert_eq!(cut("héllo", 2), "h");
         assert_eq!(cut("héllo", 3), "hé");
+    }
+
+    #[test]
+    fn write_atomic_preserves_permissions_follows_symlinks_and_leaves_no_temps() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let folder = tempfile::tempdir().unwrap();
+        let script = folder.path().join("run.sh");
+        std::fs::write(&script, "#!/bin/sh\necho old\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        write_atomic(&script, b"#!/bin/sh\necho new\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&script).unwrap(), "#!/bin/sh\necho new\n");
+        assert_eq!(std::fs::metadata(&script).unwrap().permissions().mode() & 0o777, 0o755);
+
+        // Following a symlink updates its target in place without replacing the symlink.
+        let link = folder.path().join("run-link.sh");
+        std::os::unix::fs::symlink(&script, &link).unwrap();
+        write_atomic(&link, b"#!/bin/sh\necho linked\n").unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&script).unwrap(), "#!/bin/sh\necho linked\n");
+        assert_eq!(std::fs::metadata(&script).unwrap().permissions().mode() & 0o777, 0o755);
+
+        // No leftover temp files remain in the directory.
+        let leftovers: Vec<_> = std::fs::read_dir(folder.path())
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".wacktmp-"))
+            .collect();
+        assert!(leftovers.is_empty());
     }
 }

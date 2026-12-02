@@ -3,7 +3,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use wack_agent::{Loading, Tool, ToolContext, ToolOutput, ToolSpec};
 
-use crate::text::{parse, resolve};
+use crate::text::{parse, resolve, write_atomic};
 
 pub struct Write;
 
@@ -52,7 +52,7 @@ impl Tool for Write {
             // What it replaces, so the result can say what changed: the transcript and the turn's
             // Changes card read these counts, and a whole file counted as added disagreed with Git.
             let old = if existed { std::fs::read_to_string(&path).ok() } else { None };
-            std::fs::write(&path, &content).map_err(|error| format!("Could not write {shown}: {error}."))?;
+            write_atomic(&path, content.as_bytes()).map_err(|error| format!("Could not write {shown}: {error}."))?;
             Ok::<_, String>((existed, old))
         })
         .await

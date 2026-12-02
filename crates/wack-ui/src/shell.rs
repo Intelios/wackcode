@@ -51,7 +51,7 @@ use crate::{
         CloseModelSuggestions, RefreshCatalog, FetchModels, TickAllFetched, AddFetchedModels, CloseFetchedModels, PickModelSuggestion, ToggleFetchedModel,
         NewChat, NewChatIn, SelectDraft, CloseDraft, NewTerminal, NewTerminalWith, TogglePaneMenu, ClosePaneMenu, HideSidePanel, ToggleSidePanel, RevealProject, OpenPaneKind, NextTab, OpenEffortMenu, OpenModelMenu, OpenSettings,
         OpenSettingsSection, PinProject, PreviousTab, RecoverFresh, RemoveConnection, RemovePicture, ShowCommandOutput, ShowPicture, ShuffleBackdrop, ToggleBackdropShuffle, ToggleModelLogos, RemoveProject, ResetDockSize,
-        PickCommand, RetryWorkspaceFiles, SelectChat, Send, Stop, StopCommand, MoveToBackground, ToggleTasks, ToggleTasksPane, StopTask, ShowTask, ToggleAgentsPane, ShowTeam, ToggleBrowserPane, ToggleCanvasPane, ShowCanvas, WriteInComposer, ShowAgent, StopAgent, ShowChanges, ToggleChanges, ToggleProject, ToggleSidebar, ToggleTerminal, TriggerProjectCommand, Unqueue,
+        PickCommand, RetryFailedTurn, RetryNow, RetryWorkspaceFiles, SelectChat, Send, Stop, StopCommand, ToggleAutoRetry, MoveToBackground, ToggleTasks, ToggleTasksPane, StopTask, ShowTask, ToggleAgentsPane, ShowTeam, ToggleBrowserPane, ToggleCanvasPane, ShowCanvas, WriteInComposer, ShowAgent, StopAgent, ShowChanges, ToggleChanges, ToggleProject, ToggleSidebar, ToggleTerminal, TriggerProjectCommand, Unqueue,
         ToggleAutoTitles, ToggleTitleModels, ChooseTitleModel, ToggleStepSummaries, ToggleSummaryModels, ChooseSummaryModel, RenameChat, RenameChatAt, CancelRename, ToggleProjectPicker, CloseProjectPicker, ChooseNewChatProject, OpenChatMenu, CloseChatMenu, ChatMenuPick, ChatPick, OpenPromptMenu, ClosePromptMenu, CopyPrompt, EditPrompt, CancelEdit, SendEdit, RewindPrompt, RetryPrompt, CancelRewind, ToggleRewindFile, ToggleRewindFiles, ConfirmRewind, UndoRewind, ToggleModelReasoning, ToggleModelRow, ToggleModelVision, AttachPictures, AttachFiles, AttachTerminalSelection, RemoveAttachment, InsertFile, RemoveFile, SteerQueued, RemoveQueued, OpenPicture, ClosePicture, StepPicture,
         StartSuggestion, DismissSuggestion, CopySuggestion, OpenChat,
         ArchiveChat, ArchiveCurrentChat, ClearSearch, RevealScratchpadFile, DeleteAllArchived, DeleteArchivedChat, ToggleArchived, UnarchiveChat,
@@ -1634,6 +1634,19 @@ impl Render for Shell {
                     let number = action.number;
                     shell.with_app(cx, |app, cx| app.retry_prompt(number, cx));
                 }))
+                .on_action(cx.listener(|shell, _: &RetryNow, _, cx| {
+                    if let Some(chat) = shell.selected_chat(cx) {
+                        shell.with_app(cx, |app, cx| app.retry_now(&chat, cx));
+                    }
+                }))
+                .on_action(cx.listener(|shell, _: &RetryFailedTurn, _, cx| {
+                    if let Some(chat) = shell.selected_chat(cx) {
+                        shell.with_app(cx, |app, cx| app.resume_failed(&chat, cx));
+                    }
+                }))
+                .on_action(cx.listener(|shell, _: &ToggleAutoRetry, _, cx| {
+                    shell.with_app(cx, |app, cx| app.toggle_auto_retry(cx));
+                }))
                 .on_action(cx.listener(|shell, _: &CancelRewind, _, cx| shell.with_app(cx, |app, cx| app.cancel_rewind(cx))))
                 .on_action(cx.listener(|shell, action: &ToggleRewindFile, _, cx| {
                     let path = action.path.clone();
@@ -2823,7 +2836,9 @@ fn live_view(app: &AppState, cx: &App) -> (SidebarData, Screen, StripData) {
             let appearance = store.appearance();
             Screen::Settings(Box::new(SettingsData {
                 section: app.settings_section,
-                providers: ProvidersData::new(store.connections(), |id| store.has_key(id), &app.form, cx).with_catalog(app.catalog.line()),
+                providers: ProvidersData::new(store.connections(), |id| store.has_key(id), &app.form, cx)
+                    .with_catalog(app.catalog.line())
+                    .with_auto_retry(store.auto_retry()),
                 appearance: AppearanceData {
                     mode: appearance.mode,
                     theme: appearance.theme,
@@ -4424,7 +4439,9 @@ fn chat(
                 };
                 let previous = index.checked_sub(1).and_then(|index| items.get(index));
                 let handlers = match current {
-                    transcript::Item::Prompt { .. } => Handlers { prompts: chat.prompt_view(), ..handlers.clone() },
+                    transcript::Item::Prompt { .. } | transcript::Item::Failed { .. } => {
+                        Handlers { prompts: chat.prompt_view(), ..handlers.clone() }
+                    }
                     _ => Handlers { folds: chat.folds(), follows: chat.follows(), reveals: chat.reveals(), ..handlers.clone() },
                 };
                 column(transcript::item(current, previous, theme, &handlers), narrow).into_any_element()

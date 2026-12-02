@@ -48,7 +48,8 @@ impl LlmError {
         detail: &str,
         retry_after: Option<Duration>,
     ) -> Self {
-        let detail = detail.trim();
+        let cleaned = clean_html_detail(status, detail.trim());
+        let detail = cleaned.as_str();
         let kind = if is_context_overflow(status, detail) {
             ErrorKind::ContextOverflow
         } else if is_quota_exhausted(code, detail) {
@@ -57,7 +58,7 @@ impl LlmError {
             match status {
                 401 | 403 => ErrorKind::Auth,
                 408 | 409 | 429 => ErrorKind::RateLimited,
-                500..=599 => ErrorKind::Unavailable,
+                499..=599 => ErrorKind::Unavailable,
                 _ => ErrorKind::Invalid,
             }
         };
@@ -75,25 +76,160 @@ impl LlmError {
 
     /// Sorts an error reported inside an otherwise successful stream.
     pub fn from_stream(error_type: &str, detail: &str) -> Self {
-        let rate_limited = matches!(error_type.to_ascii_lowercase().as_str(), "rate_limit_error" | "rate_limit_exceeded" | "resource_exhausted");
-        let kind = if is_context_overflow(if rate_limited { 429 } else { 400 }, detail) {
+        let kind_key = error_type.trim().to_ascii_lowercase();
+        let detail_trimmed = detail.trim();
+        let detail_lower = detail_trimmed.to_ascii_lowercase();
+        let rate_limited = matches!(
+            kind_key.as_str(),
+            "rate_limit_error"
+                | "rate_limit_exceeded"
+                | "resource_exhausted"
+                | "too_many_requests"
+                | "throttling_error"
+                | "429"
+                | "408"
+                | "409"
+        ) || is_rate_limit_wording(&detail_lower);
+        let kind = if is_context_overflow(if rate_limited { 429 } else { 400 }, detail_trimmed) {
             ErrorKind::ContextOverflow
-        } else if is_quota_exhausted(Some(error_type), detail) {
+        } else if is_quota_exhausted(Some(error_type), detail_trimmed) {
             ErrorKind::Invalid
+        } else if let Ok(status) = kind_key.parse::<u16>() {
+            match status {
+                401 | 403 => ErrorKind::Auth,
+                408 | 409 | 429 => ErrorKind::RateLimited,
+                499..=599 => ErrorKind::Unavailable,
+                _ if is_transient_wording(&detail_lower) => ErrorKind::Unavailable,
+                _ => ErrorKind::Invalid,
+            }
         } else {
-            match error_type.to_ascii_lowercase().as_str() {
-                "rate_limit_error" | "rate_limit_exceeded" | "resource_exhausted" => ErrorKind::RateLimited,
-                "overloaded_error" | "api_error" | "server_error" | "unavailable" | "internal" | "deadline_exceeded" => {
-                    ErrorKind::Unavailable
-                }
-                "authentication_error" | "permission_error" | "unauthenticated" | "permission_denied" => ErrorKind::Auth,
+            match kind_key.as_str() {
+                "rate_limit_error"
+                | "rate_limit_exceeded"
+                | "resource_exhausted"
+                | "too_many_requests"
+                | "throttling_error"
+                | "request_timeout" => ErrorKind::RateLimited,
+                "overloaded_error"
+                | "overloaded"
+                | "api_error"
+                | "server_error"
+                | "unavailable"
+                | "service_unavailable"
+                | "temporarily_unavailable"
+                | "internal"
+                | "internal_error"
+                | "internal_server_error"
+                | "deadline_exceeded"
+                | "gateway_timeout"
+                | "gateway_time_out"
+                | "timeout"
+                | "upstream_timeout"
+                | "bad_gateway"
+                | "upstream_error"
+                | "provider_error"
+                | "stream_error"
+                | "connection_error" => ErrorKind::Unavailable,
+                "authentication_error"
+                | "permission_error"
+                | "unauthenticated"
+                | "permission_denied"
+                | "invalid_api_key" => ErrorKind::Auth,
+                _ if is_rate_limit_wording(&detail_lower) => ErrorKind::RateLimited,
+                _ if is_transient_wording(&detail_lower) => ErrorKind::Unavailable,
                 _ => ErrorKind::Invalid,
             }
         };
-        let message =
-            if detail.is_empty() { "The provider reported an error.".to_string() } else { detail.to_string() };
+        let message = if detail_trimmed.is_empty() {
+            "The provider reported an error.".to_string()
+        } else {
+            detail_trimmed.to_string()
+        };
         Self { kind, message, retry_after: None }
     }
+}
+
+/// Extracts an error `code`/`type`/`status` from a JSON value whether the server sent a string
+/// (`"gateway_timeout"`) or a numeric HTTP status (`504`, as OpenRouter and some gateways do).
+pub(crate) fn json_error_code(value: &serde_json::Value) -> Option<String> {
+    if let Some(text) = value.as_str().map(str::trim).filter(|text| !text.is_empty()) {
+        return Some(text.to_string());
+    }
+    if let Some(code) = value.as_u64() {
+        return Some(code.to_string());
+    }
+    if let Some(code) = value.as_i64() {
+        return Some(code.to_string());
+    }
+    None
+}
+
+/// Replaces raw HTML gateway/proxy error pages (nginx/Cloudflare `504 Gateway Time-out`) with
+/// their `<title>` or a short status phrase so the user never sees raw HTML tags.
+fn clean_html_detail(status: u16, detail: &str) -> String {
+    let lower = detail.to_ascii_lowercase();
+    let html = lower.contains("<html") || lower.contains("<!doctype") || lower.contains("<head") || lower.contains("<body");
+    if !html {
+        return detail.to_string();
+    }
+    if let Some(start) = lower.find("<title")
+        && let Some(gt) = lower[start..].find('>')
+        && let Some(end) = lower[start + gt + 1..].find("</title>")
+    {
+        let raw = &detail[start + gt + 1..start + gt + 1 + end];
+        let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        let status_prefix = format!("{status} ");
+        let trimmed = collapsed.strip_prefix(&status_prefix).unwrap_or(&collapsed).trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    match status {
+        408 => "Request timeout",
+        429 => "Too many requests",
+        500 => "Internal server error",
+        502 => "Bad gateway",
+        503 => "Service unavailable",
+        504 | 524 => "Gateway timeout",
+        529 => "Service overloaded",
+        _ => "",
+    }
+    .to_string()
+}
+
+/// Words a transient gateway, proxy, timeout or overloaded server uses in an error message.
+/// `detail` is lowercase.
+fn is_transient_wording(detail: &str) -> bool {
+    [
+        "gateway timeout",
+        "gateway time-out",
+        "bad gateway",
+        "service unavailable",
+        "temporarily unavailable",
+        "upstream request timeout",
+        "upstream connect error",
+        "upstream error",
+        "provider returned error",
+        "timed out",
+        "request timeout",
+        "connection timeout",
+        "read timeout",
+        "internal server error",
+        "server error",
+        "server overloaded",
+        "high demand",
+        "connection reset",
+        "broken pipe",
+        "unexpected eof",
+        "try again",
+        "502",
+        "503",
+        "504",
+        "524",
+        "529",
+    ]
+    .iter()
+    .any(|needle| detail.contains(needle))
 }
 
 impl std::fmt::Display for LlmError {
@@ -271,5 +407,42 @@ mod tests {
         assert!(LlmError::new(ErrorKind::Network, "").retryable());
         assert!(!LlmError::new(ErrorKind::ContextOverflow, "").retryable());
         assert!(!LlmError::new(ErrorKind::Invalid, "").retryable());
+    }
+
+    #[test]
+    fn gateway_timeout_and_numeric_stream_errors_are_retryable() {
+        let bare = LlmError::from_stream("", "Gateway timeout");
+        assert_eq!(bare.kind, ErrorKind::Unavailable);
+        assert!(bare.retryable());
+
+        let numeric_504 = LlmError::from_stream("504", "Gateway timeout");
+        assert_eq!(numeric_504.kind, ErrorKind::Unavailable);
+        assert!(numeric_504.retryable());
+
+        let numeric_429 = LlmError::from_stream("429", "Too many requests");
+        assert_eq!(numeric_429.kind, ErrorKind::RateLimited);
+        assert!(numeric_429.retryable());
+
+        let typed = LlmError::from_stream("gateway_timeout", "Upstream request timed out");
+        assert_eq!(typed.kind, ErrorKind::Unavailable);
+        assert!(typed.retryable());
+
+        let bad_gw = LlmError::from_stream("error", "502 Bad Gateway");
+        assert_eq!(bad_gw.kind, ErrorKind::Unavailable);
+        assert!(bad_gw.retryable());
+
+        let invalid = LlmError::from_stream("invalid_request_error", "temperature must be between 0 and 2");
+        assert_eq!(invalid.kind, ErrorKind::Invalid);
+        assert!(!invalid.retryable());
+
+        let html_504 = LlmError::from_status(
+            504,
+            "<html><head><title>504 Gateway Time-out</title></head><body><center><h1>504 Gateway Time-out</h1></center></body></html>",
+            None,
+        );
+        assert_eq!(html_504.kind, ErrorKind::Unavailable);
+        assert!(html_504.retryable());
+        assert_eq!(html_504.message, "The provider answered with HTTP 504: Gateway Time-out");
+        assert!(!html_504.message.contains("<html>"));
     }
 }

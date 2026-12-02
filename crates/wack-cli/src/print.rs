@@ -110,7 +110,13 @@ impl Printer {
             }
             Event::Retrying(notice) => {
                 Self::break_line(&mut state);
-                println!("{}", dim(&format!("Retrying in {}s (try {}): {}", notice.wait.as_secs(), notice.attempt, notice.reason)));
+                let retry = notice.attempt.saturating_sub(1);
+                let total = notice.max_attempts.saturating_sub(1).max(1);
+                let secs = notice.wait.as_millis().div_ceil(1000).max(1);
+                println!("{}", dim(&format!("Retrying in {secs}s ({retry}/{total}): {}", notice.reason)));
+            }
+            Event::RetryReset => {
+                state.thinking = false;
             }
             Event::Thought { .. } | Event::Context { .. } => {}
             Event::Interrupted => {

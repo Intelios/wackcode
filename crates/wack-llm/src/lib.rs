@@ -30,7 +30,7 @@ pub use http::HttpProvider;
 pub use model::{
     Block, Delta, Effort, Image, Message, Request, Response, Role, StopReason, SystemPart, ToolDef, Usage, WireFormat,
 };
-pub use retry::{RetryNotice, stream_with_retry};
+pub use retry::{MAX_ATTEMPTS, RetryNotice, next_wait, stream_with_retry, stream_with_retry_opts};
 
 /// Where deltas go while a response streams. Called from the task that drives the request.
 pub type DeltaSink<'a> = &'a (dyn Fn(Delta) + Send + Sync);

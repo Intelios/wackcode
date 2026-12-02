@@ -378,6 +378,7 @@ impl Store {
                 model_name: None,
                 commit_attribution: false,
                 session_id: Some(session.to_string()),
+                auto_retry: self.auto_retry(),
             },
             recorder: Some(self.usage_recorder(&resolved.connection, session, workspace)),
         })

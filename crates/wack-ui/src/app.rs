@@ -1229,6 +1229,16 @@ impl AppState {
         }
     }
 
+    /// Settings › Providers: whether transient errors are automatically retried with backoff.
+    pub fn toggle_auto_retry(&mut self, cx: &mut Context<Self>) {
+        if let Err(message) = self.store.set_auto_retry(!self.store.auto_retry()) {
+            self.form.error = Some(message.into());
+        } else {
+            self.form.error = None;
+        }
+        cx.notify();
+    }
+
     /// Settings › Integrations: the ledger's off switch.
     pub fn toggle_usage_recording(&mut self, cx: &mut Context<Self>) {
         if let Err(message) = self.store.set_usage_recording(!self.store.usage_recording()) {
@@ -3606,6 +3616,28 @@ impl AppState {
         if let Some(session) = self.sessions.get(chat) {
             session.update(cx, |session, cx| session.stop(cx));
         }
+    }
+
+    /// Skips the current auto-retry backoff wait in `chat` so the next attempt starts immediately.
+    pub fn retry_now(&mut self, chat: &str, cx: &mut Context<Self>) {
+        if let Some(session) = self.sessions.get(chat) {
+            session.update(cx, |session, cx| session.retry_now(cx));
+        }
+    }
+
+    /// Resumes the latest failed turn in `chat` without rewinding steps that already completed.
+    pub fn resume_failed(&mut self, chat: &str, cx: &mut Context<Self>) {
+        let Some(session) = self.sessions.get(chat).cloned() else {
+            return;
+        };
+        if !session.read(cx).can_resume_failed() {
+            return;
+        }
+        if let Some(problem) = self.store.chat(chat).and_then(|listed| self.store.chat_model_problem(listed)) {
+            session.update(cx, |session, cx| session.note(problem.into(), cx));
+            return;
+        }
+        self.run(chat, Job::Resume, cx);
     }
 
     pub fn compact(&mut self, chat: &str, cx: &mut Context<Self>) {

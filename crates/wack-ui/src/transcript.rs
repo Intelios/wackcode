@@ -94,6 +94,11 @@ pub enum Item {
     /// Facts about a finished turn: time, tokens.
     Footer(SharedString),
     Notice { text: SharedString, failed: bool },
+    /// An automatic retry backoff wait in progress (gateway timeout, rate limit, dropped stream).
+    Retrying(RetryBanner),
+    /// A turn that failed (after exhausting auto-retries or on a non-retryable error), offering
+    /// an inline Retry action when it is the latest turn and the chat is idle.
+    Failed { key: SharedString, message: SharedString, can_retry: bool, indented: bool },
     /// A background task reported while the chat was idle: one log row on its own.
     News(WorkRow),
     /// A compaction boundary whose summary opens in place.
@@ -126,6 +131,39 @@ pub enum Item {
     /// A rewind just made, which Undo takes back until anything runs. `files`: it put files
     /// back too.
     Rewound { files: bool, canvas: bool },
+}
+
+/// An automatic retry in progress, drawn inline in the transcript so the user knows why the
+/// response paused and can trigger the next attempt immediately if they wish.
+#[derive(Clone, Debug)]
+pub struct RetryBanner {
+    pub key: SharedString,
+    /// "Retrying in 3s" or "Retrying now…".
+    pub headline: SharedString,
+    /// "Retry 2 of 5".
+    pub attempt: SharedString,
+    /// What went wrong ("Gateway timeout", "The provider answered with HTTP 504: Gateway timeout").
+    pub reason: SharedString,
+    /// Progress through this backoff wait, `0.0..=1.0`.
+    pub progress: f32,
+    /// Still counting down (shows the "Retry now" button).
+    pub waiting: bool,
+    /// Indented to line up with Chat area bubbles.
+    pub indented: bool,
+}
+
+impl RetryBanner {
+    pub fn from_state(state: &crate::conversation::RetryState, key: &str, now: u64, indented: bool) -> Self {
+        Self {
+            key: format!("{key}-retry").into(),
+            headline: state.headline(now).into(),
+            attempt: format!("Retry {} of {}", state.retry, state.max_retries).into(),
+            reason: state.reason.clone().into(),
+            progress: state.progress(now),
+            waiting: state.remaining_secs(now) > 0,
+            indented,
+        }
+    }
 }
 
 /// A slash command as the user typed it.
@@ -728,6 +766,8 @@ pub fn item(item: &Item, previous: Option<&Item>, theme: &Theme, handlers: &Hand
             .text_color(if *failed { theme.danger } else { theme.text_dim })
             .child(text.clone())
             .into_any_element(),
+        Item::Retrying(banner) => retry_banner(banner, theme, handlers),
+        Item::Failed { key, message, can_retry, indented } => failed_banner(key, message, *can_retry, *indented, theme, handlers),
         Item::News(row) => log_row(row, false, theme, handlers),
         // Drawn above by `chat_transcript::item`.
         Item::ChatDivider(_)
@@ -1000,6 +1040,167 @@ fn live_line(work: &Work, theme: &Theme, handlers: &Handlers) -> AnyElement {
 /// The working mark, flocking while something is under way (`flock.rs`).
 fn live_dot(key: &SharedString, theme: &Theme, handlers: &Handlers) -> AnyElement {
     crate::flock::mark(SharedString::from(format!("{key}-dot")), theme.accent, handlers.still)
+}
+
+/// Inline auto-retry status card: warm warning accent, live countdown, reason, subtle progress
+/// hairline, and a "Retry now" pill to skip the remaining wait.
+fn retry_banner(banner: &RetryBanner, theme: &Theme, handlers: &Handlers) -> AnyElement {
+    let icon = Icon::Reload.view(px(13.), theme.warning);
+    let icon: AnyElement = if handlers.still {
+        icon.into_any_element()
+    } else {
+        icon.with_animation(
+            SharedString::from(format!("{}-spin", banner.key)),
+            Animation::new(Duration::from_millis(1600)).repeat(),
+            |icon, t| icon.with_transformation(Transformation::rotate(radians(t * std::f32::consts::TAU))),
+        )
+        .into_any_element()
+    };
+    let badge = div()
+        .flex_none()
+        .size(px(26.))
+        .rounded_full()
+        .bg(Hsla { a: 0.14, ..theme.warning })
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(icon);
+    let text = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap(px(6.))
+                .child(div().typography(Type::StepStrong).text_color(theme.text_soft).child(banner.headline.clone()))
+                .child(div().typography(Type::Meta).text_color(theme.text_faint).child("·"))
+                .child(div().typography(Type::Meta).text_color(theme.text_faint).child(banner.attempt.clone())),
+        )
+        .child(div().typography(Type::Small).text_color(theme.text_dim).child(banner.reason.clone()));
+    let action = banner.waiting.then(|| {
+        let hover = theme.hover;
+        let edge = theme.border_strong;
+        div()
+            .id(SharedString::from(format!("{}-now", banner.key)))
+            .flex_none()
+            .h(px(26.))
+            .px(px(10.))
+            .rounded_full()
+            .bg(theme.window)
+            .border_1()
+            .border_color(theme.border)
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .cursor_pointer()
+            .hover(move |pill| pill.bg(hover).border_color(edge))
+            .tooltip(crate::tooltip::tip("Skip the backoff wait and retry right away"))
+            .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::actions::RetryNow), cx))
+            .child(Icon::Reload.view(px(11.), theme.text_soft))
+            .child(div().typography(Type::Meta).text_color(theme.text_soft).child("Retry now"))
+            .tag("retry-now")
+    });
+    let progress = banner.progress.clamp(0., 1.);
+    let bar = div()
+        .w_full()
+        .h(px(2.5))
+        .rounded_full()
+        .bg(Hsla { a: 0.12, ..theme.warning })
+        .overflow_hidden()
+        .child(div().h_full().w(relative(progress)).rounded_full().bg(Hsla { a: 0.78, ..theme.warning }));
+    let card = div()
+        .w_full()
+        .rounded(px(12.))
+        .bg(theme.surface)
+        .border_1()
+        .border_color(Hsla { a: 0.28, ..theme.warning })
+        .overflow_hidden()
+        .child(
+            div()
+                .px(px(12.))
+                .pt(px(10.))
+                .pb(px(9.))
+                .bg(Hsla { a: 0.05, ..theme.warning })
+                .flex()
+                .flex_col()
+                .gap(px(9.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(badge)
+                        .child(text)
+                        .children(action),
+                )
+                .child(bar),
+        )
+        .tag("retry-banner");
+    let wrap = div().when(banner.indented, |row| row.pl(px(30.))).child(card);
+    crate::motion::enter(SharedString::from(format!("{}-enter", banner.key)), wrap).into_any_element()
+}
+
+/// Inline failure card for a turn that ended in error, with a one-click Retry action when idle.
+fn failed_banner(key: &SharedString, message: &SharedString, can_retry: bool, indented: bool, theme: &Theme, handlers: &Handlers) -> AnyElement {
+    let offer_retry = can_retry && (!handlers.prompts.chat || handlers.prompts.idle);
+    let hover = theme.hover;
+    let edge = theme.border_strong;
+    let retry = offer_retry.then(|| {
+        div()
+            .id(SharedString::from(format!("{key}-retry-failed")))
+            .flex_none()
+            .h(px(26.))
+            .px(px(10.))
+            .rounded_full()
+            .bg(theme.window)
+            .border_1()
+            .border_color(theme.border)
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .cursor_pointer()
+            .hover(move |pill| pill.bg(hover).border_color(edge))
+            .tooltip(crate::tooltip::tip("Try this turn again without losing earlier steps"))
+            .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::actions::RetryFailedTurn), cx))
+            .child(Icon::Reload.view(px(11.), theme.text_soft))
+            .child(div().typography(Type::Meta).text_color(theme.text_soft).child("Retry"))
+            .tag("retry-failed")
+    });
+    let badge = div()
+        .flex_none()
+        .size(px(26.))
+        .rounded_full()
+        .bg(Hsla { a: 0.14, ..theme.danger })
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(Icon::Alert.view(px(13.), theme.danger));
+    let card = div()
+        .w_full()
+        .rounded(px(12.))
+        .bg(theme.surface)
+        .border_1()
+        .border_color(Hsla { a: 0.30, ..theme.danger })
+        .overflow_hidden()
+        .child(
+            div()
+                .px(px(12.))
+                .py(px(10.))
+                .bg(Hsla { a: 0.05, ..theme.danger })
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(badge)
+                .child(div().flex_1().min_w_0().typography(Type::Step).text_color(theme.danger).child(message.clone()))
+                .children(retry),
+        )
+        .tag("failed-banner");
+    div().when(indented, |row| row.pl(px(30.))).child(card).into_any_element()
 }
 
 /// A live turn before its first step: the duck paddles and "Working" shines.

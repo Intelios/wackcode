@@ -45,6 +45,12 @@ actions!(
         RetryWorkspaceFiles,
         /// Stop the run in the current chat.
         Stop,
+        /// Skip the current auto-retry backoff wait and send the next attempt immediately.
+        RetryNow,
+        /// Resume the latest failed turn in the current chat without rewinding completed steps.
+        RetryFailedTurn,
+        /// Settings › Providers: turn automatic retrying of transient errors on or off.
+        ToggleAutoRetry,
         /// Move the command the agent is waiting on to the background (⌘B).
         MoveToBackground,
         /// Open or fold the list of background commands above the composer.

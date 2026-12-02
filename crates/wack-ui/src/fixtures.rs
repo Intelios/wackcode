@@ -603,7 +603,7 @@ pub fn chat_area_turns(open: &[&str]) -> Vec<Item> {
     let mut items = Vec::new();
     let mut cache = ReplyCache::default();
     for index in 0..conversation.entries.len() {
-        crate::chat_transcript::entry_items(&conversation, index, Path::new(SCRATCHPAD), &open, &mut cache, &mut items);
+        crate::chat_transcript::entry_items(&conversation, index, Path::new(SCRATCHPAD), &open, START, &mut cache, &mut items);
     }
     items
 }
@@ -625,7 +625,7 @@ pub fn chat_area_pictures() -> Vec<Item> {
     let mut items = Vec::new();
     let mut cache = ReplyCache::default();
     for index in 0..conversation.entries.len() {
-        crate::chat_transcript::entry_items(&conversation, index, Path::new(SCRATCHPAD), &open, &mut cache, &mut items);
+        crate::chat_transcript::entry_items(&conversation, index, Path::new(SCRATCHPAD), &open, START, &mut cache, &mut items);
     }
     items
 }
@@ -635,6 +635,41 @@ pub fn finished_turn() -> Vec<Item> {
     let mut conversation = Conversation::default();
     finished(&mut conversation);
     items(&conversation, &["turn-1", "edit-1"], START + 30_000)
+}
+
+/// A live turn paused on an automatic retry after a gateway timeout: shows the prior read step,
+/// the inline retry banner (countdown, attempt count, progress hairline, Retry now), and the
+/// compact retry status on the composer tab.
+pub fn retrying_turn() -> Vec<Item> {
+    let mut conversation = Conversation::default();
+    conversation.send("Fix the streaming timeout when a gateway drops the connection.", START);
+    call(&mut conversation, "r1", "read", json!({ "path": "crates/wack-llm/src/retry.rs" }), Some("1: //! Retrying"), START + 2_000);
+    conversation.apply(
+        &Event::Retrying(wack_core::RetryNotice {
+            attempt: 3,
+            max_attempts: 6,
+            wait: std::time::Duration::from_secs(8),
+            reason: "The provider answered with HTTP 504: Gateway timeout".into(),
+        }),
+        START + 4_000,
+    );
+    items(&conversation, &[], START + 8_500)
+}
+
+pub fn composer_retrying() -> ComposerData {
+    ComposerData {
+        activity: Some("Retrying in 4s (2/5)".into()),
+        ..composer_working()
+    }
+}
+
+/// A turn whose automatic retries all failed, showing the inline failure card with Retry.
+pub fn failed_turn() -> Vec<Item> {
+    let mut conversation = Conversation::default();
+    conversation.send("Fix the streaming timeout when a gateway drops the connection.", START);
+    call(&mut conversation, "r1", "read", json!({ "path": "crates/wack-llm/src/retry.rs" }), Some("1: //! Retrying"), START + 2_000);
+    conversation.finish(&Err("The provider answered with HTTP 504: Gateway timeout".into()), START + 55_000);
+    items(&conversation, &[], START + 56_000)
 }
 
 /// The finished chat with a short second turn after it: two messages of the user's, to edit,
@@ -2486,7 +2521,7 @@ pub fn chat_area_compaction_turns() -> Vec<Item> {
     let mut items = Vec::new();
     let mut cache = ReplyCache::default();
     for index in 0..conversation.entries.len() {
-        crate::chat_transcript::entry_items(&conversation, index, Path::new(SCRATCHPAD), &open, &mut cache, &mut items);
+        crate::chat_transcript::entry_items(&conversation, index, Path::new(SCRATCHPAD), &open, START, &mut cache, &mut items);
     }
     items
 }

@@ -696,10 +696,18 @@ impl Fit {
 fn tab(data: &ComposerData, running: usize, asking: bool, viewport: gpui::Size<Pixels>, room: Option<f32>, measure: &dyn Fn(&str) -> f32, theme: &Theme) -> Option<gpui::AnyElement> {
     let opens = !asking;
     let activity_time = |time: &SharedString, fit: Fit| -> SharedString {
-        match time.strip_prefix("Working for ") {
-            Some(short) if !fit.activity_words => short.to_string().into(),
-            _ => time.clone(),
+        if !fit.activity_words {
+            if let Some(short) = time.strip_prefix("Working for ") {
+                return short.to_string().into();
+            }
+            if let Some(short) = time.strip_prefix("Retrying in ") {
+                return short.to_string().into();
+            }
+            if let Some(short) = time.strip_prefix("Retrying… ") {
+                return short.to_string().into();
+            }
         }
+        time.clone()
     };
     let crew_words = |crew: &CrewAtWork, fit: Fit| -> String {
         let words = crew.words();
@@ -766,10 +774,17 @@ fn tab(data: &ComposerData, running: usize, asking: bool, viewport: gpui::Size<P
     let mut segments: Vec<gpui::AnyElement> = Vec::new();
 
     if let Some(time) = data.activity.clone() {
+        let retrying = time.starts_with("Retrying");
+        let icon: gpui::AnyElement = if retrying {
+            Icon::Reload.view(px(12.), theme.warning).into_any_element()
+        } else {
+            crate::motion::paddling(div().flex_none().child(Icon::Duck.view(px(13.), theme.accent_text))).into_any_element()
+        };
+        let colour = if retrying { theme.warning } else { theme.text_soft };
         segments.push(
             segment("activity")
-                .child(crate::motion::paddling(div().flex_none().child(Icon::Duck.view(px(13.), theme.accent_text))))
-                .child(words(activity_time(&time, fit), theme.text_soft))
+                .child(icon)
+                .child(words(activity_time(&time, fit), colour))
                 .tag("activity")
                 .into_any_element(),
         );

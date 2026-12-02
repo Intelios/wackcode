@@ -20,6 +20,8 @@ pub enum Step {
     Hang { text: String },
     /// Streams `text` as a delta, then fails: a reply that broke off part-way.
     FailAfter { text: String, error: LlmError },
+    /// Streams arbitrary deltas (such as thinking or a partial tool call), then fails.
+    FailAfterDeltas { deltas: Vec<Delta>, error: LlmError },
 }
 
 /// Answers each request with the next step of its script and remembers every request it was sent.
@@ -56,6 +58,12 @@ impl Provider for ScriptedProvider {
             Some(Step::Fail(error)) => Err(error),
             Some(Step::FailAfter { text, error }) => {
                 deltas(Delta::Text(text));
+                Err(error)
+            }
+            Some(Step::FailAfterDeltas { deltas: pieces, error }) => {
+                for delta in pieces {
+                    deltas(delta);
+                }
                 Err(error)
             }
             Some(Step::Hang { text }) => {

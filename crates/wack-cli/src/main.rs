@@ -411,6 +411,7 @@ async fn chat_run(store: &Store, connection: Connection, model: Model, effort: O
         model_name: None,
         commit_attribution: false,
         session_id: (!stem.is_empty()).then_some(stem.clone()),
+        auto_retry: store.auto_retry(),
     };
     let parts = wack_core::ChatParts {
         provider: Arc::new(store.provider_for(&connection, Some(&model))?),
@@ -648,6 +649,7 @@ async fn agent(args: &mut Args, folder: &Path) -> Result<ExitCode, String> {
         model_name: Some(model.label().to_string()),
         commit_attribution: store.git_config().commit_attribution,
         session_id: stem,
+        auto_retry: store.auto_retry(),
     };
     let profile = Profile::code_with(prompts.code.as_deref());
     let agent = Agent::new(Arc::new(store.provider_for(connection, Some(&model))?), registry, session, &profile, settings);

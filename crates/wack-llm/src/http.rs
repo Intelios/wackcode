@@ -566,19 +566,16 @@ fn network(error: reqwest::Error) -> LlmError {
 }
 
 /// The structured error code or type from a JSON error body, when the provider sent one
-/// (for example OpenAI's `error.code = "insufficient_quota"` or Google's `error.status`).
+/// (for example OpenAI's `error.code = "insufficient_quota"`, OpenRouter's numeric `error.code = 504`,
+/// or Google's `error.status`).
 fn error_code(body: &str) -> Option<String> {
     let json = serde_json::from_str::<Value>(body).ok()?;
     let root = json.as_array().and_then(|arr| arr.first()).unwrap_or(&json);
-    root["error"]["code"]
-        .as_str()
-        .or(root["error"]["type"].as_str())
-        .or(root["error"]["status"].as_str())
-        .or(root["code"].as_str())
-        .or(root["type"].as_str())
-        .map(str::trim)
-        .filter(|code| !code.is_empty())
-        .map(str::to_string)
+    crate::error::json_error_code(&root["error"]["code"])
+        .or_else(|| crate::error::json_error_code(&root["error"]["type"]))
+        .or_else(|| crate::error::json_error_code(&root["error"]["status"]))
+        .or_else(|| crate::error::json_error_code(&root["code"]))
+        .or_else(|| crate::error::json_error_code(&root["type"]))
 }
 
 /// The provider's own words from an error body, whichever shape it used (including Google's
@@ -962,5 +959,37 @@ mod tests {
         let proxy = HttpProvider::new(WireFormat::AnthropicMessages, "https://proxy.example/v1", "k").unwrap();
         assert!(!proxy.native_tool_search());
         assert_eq!(proxy.url("claude-opus-5-5").unwrap(), "https://proxy.example/v1/messages");
+    }
+
+    #[tokio::test]
+    async fn retries_in_stream_numeric_gateway_timeout_and_wakes_immediately() {
+        let timeout_sse = sse("data: {\"error\":{\"code\":504,\"message\":\"Gateway timeout\"}}\n\n");
+        let (address, seen) = serve(vec![timeout_sse, sse(CHAT_REPLY)]).await;
+        let provider = HttpProvider::new(WireFormat::OpenaiChat, &address, "key").unwrap();
+        let collected = testing::Collected::default();
+        let wake = std::sync::Arc::new(tokio::sync::Notify::new());
+        let wake_on_notice = wake.clone();
+        let notices = std::sync::Mutex::new(Vec::new());
+        let response = crate::stream_with_retry_opts(
+            &provider,
+            &request(),
+            &|delta| collected.push(delta),
+            &|notice| {
+                notices.lock().unwrap().push(notice);
+                wake_on_notice.notify_one();
+            },
+            crate::MAX_ATTEMPTS,
+            Some(wake.as_ref()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.stop, StopReason::EndTurn);
+        assert_eq!(collected.text(), "Hello");
+        let notices = notices.lock().unwrap();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].attempt, 2);
+        assert_eq!(notices[0].max_attempts, crate::MAX_ATTEMPTS);
+        assert_eq!(notices[0].reason, "Gateway timeout");
+        assert_eq!(seen.lock().unwrap().len(), 2);
     }
 }

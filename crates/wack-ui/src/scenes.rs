@@ -288,6 +288,68 @@ pub fn all() -> Vec<Scene> {
             },
         },
         Scene {
+            name: "chat-retrying",
+            description: "Auto-retry in progress after a 504 gateway timeout: inline countdown banner with progress hairline and Retry now button, plus compact retry status on the composer tab.",
+            size: WINDOW,
+            build: |_, cx| {
+                cx.new(|_| {
+                    Shell::showing_tabs(
+                        fixtures::sidebar(Selected::Working),
+                        Screen::Chat {
+                            title: fixtures::WORKING_TITLE.into(),
+                            project: fixtures::project(),
+                            body: Body::Items(fixtures::retrying_turn()),
+                            composer: fixtures::composer_retrying(),
+                        },
+                        fixtures::strip(Some(fixtures::WORKING_TITLE)),
+                    )
+                })
+                .into()
+            },
+        },
+        Scene {
+            name: "chat-retrying-backdrop",
+            description: "Auto-retry banner over a backdrop picture.",
+            size: WINDOW,
+            build: |_, cx| {
+                let picture = over(fixtures::backdrop(wack_core::Texture::None), cx);
+                cx.new(|_| {
+                    Shell::showing_tabs(
+                        fixtures::sidebar(Selected::Working),
+                        Screen::Chat {
+                            title: fixtures::WORKING_TITLE.into(),
+                            project: fixtures::project(),
+                            body: Body::Items(fixtures::retrying_turn()),
+                            composer: fixtures::composer_retrying(),
+                        },
+                        fixtures::strip(Some(fixtures::WORKING_TITLE)),
+                    )
+                    .with_backdrop(picture)
+                })
+                .into()
+            },
+        },
+        Scene {
+            name: "chat-failed",
+            description: "A turn whose automatic retries exhausted on a 504 gateway timeout, showing the inline failure card with one-click Retry.",
+            size: WINDOW,
+            build: |_, cx| {
+                cx.new(|_| {
+                    Shell::showing_tabs(
+                        fixtures::sidebar(Selected::Finished),
+                        Screen::Chat {
+                            title: fixtures::WORKING_TITLE.into(),
+                            project: fixtures::project(),
+                            body: Body::Items(fixtures::failed_turn()),
+                            composer: fixtures::composer_empty(false),
+                        },
+                        fixtures::strip(Some(fixtures::WORKING_TITLE)),
+                    )
+                })
+                .into()
+            },
+        },
+        Scene {
             name: "chat-groups",
             description: "A finished turn as it reads: thought and reading folded into a line, the model's words between groups, edits and checks folded, the answer and its changes.",
             size: WINDOW,

@@ -62,6 +62,7 @@ fn settings(model: &str) -> Settings {
         model_name: None,
         commit_attribution: false,
         session_id: None,
+        auto_retry: true,
     }
 }
 

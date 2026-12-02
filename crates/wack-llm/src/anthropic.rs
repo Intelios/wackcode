@@ -248,10 +248,10 @@ impl Decoder {
             }
             "error" => {
                 let error = &data["error"];
-                return Err(LlmError::from_stream(
-                    error["type"].as_str().unwrap_or_default(),
-                    error["message"].as_str().unwrap_or_default(),
-                ));
+                let code = crate::error::json_error_code(&error["type"])
+                    .or_else(|| crate::error::json_error_code(&error["code"]))
+                    .unwrap_or_default();
+                return Err(LlmError::from_stream(&code, error["message"].as_str().unwrap_or_default()));
             }
             _ => {}
         }

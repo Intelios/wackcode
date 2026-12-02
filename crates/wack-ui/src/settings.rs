@@ -40,8 +40,8 @@ use wack_core::{
 use crate::{
     actions::{
         AddModelRow, ChooseFormat, CloseConnectionForm, CloseSettings, DiscardConnection, EditConnection, OpenConnectionForm,
-        OpenSettingsSection, RemoveConnection, RemoveModelRow, SaveConnection, SetModelFormat, SwitchConnection, ToggleConnectionKey,
-        ToggleModelEffort, ToggleModelReasoning, ToggleModelRow, ToggleModelVision,
+        OpenSettingsSection, RemoveConnection, RemoveModelRow, SaveConnection, SetModelFormat, SwitchConnection, ToggleAutoRetry,
+        ToggleConnectionKey, ToggleModelEffort, ToggleModelReasoning, ToggleModelRow, ToggleModelVision,
     },
     appearance_page::{self, AppearanceData},
     actions::FetchModels as FetchModelsAction,
@@ -845,6 +845,8 @@ pub struct ProvidersData {
     pub error: Option<SharedString>,
     /// The model catalogue's card on the overview.
     pub catalog: Option<CatalogLine>,
+    /// Automatically retry transient provider errors (gateway timeouts, rate limits, dropped streams).
+    pub auto_retry: bool,
 }
 
 impl ProvidersData {
@@ -907,12 +909,19 @@ impl ProvidersData {
             editor,
             error: form.error.clone().filter(|_| !form.open),
             catalog: None,
+            auto_retry: true,
         }
     }
 
     /// The page with the model catalogue's card on its overview.
     pub fn with_catalog(mut self, line: CatalogLine) -> Self {
         self.catalog = Some(line);
+        self
+    }
+
+    /// Sets the auto-retry toggle state on the overview.
+    pub fn with_auto_retry(mut self, enabled: bool) -> Self {
+        self.auto_retry = enabled;
         self
     }
 }
@@ -1274,6 +1283,20 @@ fn overview(data: ProvidersData, theme: &Theme) -> impl IntoElement {
         }
         list = Some(connections);
     }
+    let retry_control = div()
+        .id("auto-retry")
+        .cursor_pointer()
+        .on_click(dispatch(ToggleAutoRetry))
+        .child(switch(data.auto_retry, theme))
+        .tag("auto-retry");
+    let retries_card = card(Some("Reliability"), None, None, theme).child(
+        crate::settings_kit::row(
+            "Auto-retry transient errors",
+            Some("Automatically retry gateway timeouts, rate limits and dropped connections with increasing delays (1s, 3s, 8s, 16s, 30s) so work does not stall."),
+        )
+        .control(retry_control)
+        .view(theme),
+    );
     div()
         .flex()
         .flex_col()
@@ -1287,6 +1310,7 @@ fn overview(data: ProvidersData, theme: &Theme) -> impl IntoElement {
         .when_some(data.error, |page, error| page.child(div().typography(Type::Ui).text_color(theme.danger).child(error)))
         .children(list)
         .child(add_connection(empty, theme))
+        .child(retries_card)
         .when_some(data.catalog, |page, line| page.child(catalog_card(&line, theme)))
 }
 

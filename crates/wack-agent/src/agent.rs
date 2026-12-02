@@ -33,8 +33,8 @@ use serde_json::Value;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use wack_llm::{
-    Block, Delta, Effort, ErrorKind, Image, Message, Provider, Request, RetryNotice, Role, StopReason, SystemPart, Usage,
-    stream_with_retry,
+    Block, Delta, Effort, ErrorKind, Image, MAX_ATTEMPTS, Message, Provider, Request, RetryNotice, Role, StopReason,
+    SystemPart, Usage, next_wait, stream_with_retry_opts,
 };
 
 use crate::{
@@ -58,6 +58,9 @@ const MIN_SUMMARY_BUDGET_CHARS: usize = 4_000;
 const MAX_SUMMARY_BUDGET_CHARS: usize = 400_000;
 const NOTHING_TO_COMPACT: &str = "There is nothing to compact yet.";
 const STOPPED: &str = "Stopped by the user before this tool finished.";
+/// Tag for the hidden app note injected when auto-retry or Resume continues after partial assistant text.
+const RETRY_CONTINUE_TAG: &str = "retry:continue";
+const RETRY_CONTINUE_NOTE: &str = "[WACKCODE AUTO-RETRY]\nYour previous response was cut off mid-stream by a transient provider error. Continue seamlessly from where your last message stopped without repeating what you already wrote.";
 
 /// What kind of agent this is: the coding agent, or the Chat area's assistant. Sub-agent roles
 /// are code profiles with their own core text.
@@ -118,6 +121,9 @@ pub struct Settings {
     /// Stable identifier for this conversation, forwarded on provider requests for prompt-cache
     /// routing (OpenAI `prompt_cache_key`) and gateway session affinity (OpenCode `x-opencode-session`).
     pub session_id: Option<String>,
+    /// Automatically retry transient provider errors (gateway timeouts, rate limits, dropped
+    /// connections) with progressive backoff.
+    pub auto_retry: bool,
 }
 
 pub enum Verdict {
@@ -188,6 +194,8 @@ pub struct Control {
     steering: Arc<Mutex<VecDeque<String>>>,
     /// Wakes whatever the run is waiting on when a message is steered in.
     steered: Arc<tokio::sync::Notify>,
+    /// Wakes a pending auto-retry backoff wait when the user clicks "Retry now".
+    retry_now: Arc<tokio::sync::Notify>,
     interactive: Arc<AtomicBool>,
     questions: Arc<Questions>,
 }
@@ -261,6 +269,11 @@ impl Control {
         self.cancel.clone()
     }
 
+    /// Wakes a pending auto-retry backoff timer so the next attempt starts immediately.
+    pub fn retry_now(&self) {
+        self.retry_now.notify_waiters();
+    }
+
     /// Sends a message to the model while it works, as version 2's Steer did: a reply being
     /// written is cut off and asked again with the message (what the user saw of its text
     /// stays); a command the run waits on moves to the background and `wait_for_tasks` returns,
@@ -316,6 +329,9 @@ pub enum Event {
     /// request, so the context popover fills in as soon as a message is sent.
     Context { parts: Vec<crate::context::Part>, tokens: u64 },
     Retrying(RetryNotice),
+    /// A failed attempt had emitted thinking or an incomplete tool call before any visible text,
+    /// and is being retried cleanly from scratch; discard that uncommitted partial work.
+    RetryReset,
     /// A message the user sent mid-run was handed to the model.
     Steered(String),
     /// The reply being written was cut off for a steered message: what it had started (thinking,
@@ -528,6 +544,24 @@ impl Agent {
         self.turns(control, events).await
     }
 
+    /// Resumes after a failed run without rewinding completed tool calls or edits: if the last
+    /// saved message is partial assistant text, adds a hidden continuation note so the request
+    /// ends with a user-role turn across all providers, then runs [`Self::turns`].
+    pub async fn resume(&mut self, control: &Control, events: EventSink<'_>) -> Result<Outcome, String> {
+        if self.session.messages().is_empty() {
+            return Ok(Outcome::Done);
+        }
+        self.publish_copy_source();
+        for feature in &self.features {
+            feature.on_run_start();
+        }
+        self.save_state(events)?;
+        if self.session.messages().last().is_some_and(|message| message.role == Role::Assistant) {
+            self.session.push_note(Note { tag: RETRY_CONTINUE_TAG.into(), text: RETRY_CONTINUE_NOTE.into() })?;
+        }
+        self.turns(control, events).await
+    }
+
     /// Sends `system` as the system prompt instead of the one built from the profile: for a
     /// sub-agent that must send exactly what its parent sends.
     pub fn with_system(mut self, system: Vec<SystemPart>) -> Self {
@@ -580,71 +614,161 @@ impl Agent {
                 events(Event::Steered(text));
             }
 
-            let request = self.request();
-            {
-                let measured = if self.session.counted() { self.session.context_tokens() } else { 0 };
-                let parts = crate::context::breakdown_with_notes(&request, self.session.notes(), measured);
-                let tokens = if measured > 0 { measured } else { parts.iter().map(|part| part.tokens).sum() };
-                events(Event::Context { parts, tokens });
-            }
-            let written = Mutex::new(String::new());
-            // When reasoning first came, and when the first words or call after it did.
-            let thinking = Mutex::new((None::<Instant>, None::<Instant>));
-            let sink = |delta: Delta| {
-                {
-                    let mut thinking = thinking.lock().unwrap();
-                    match &delta {
-                        Delta::Thinking(_) => {
-                            thinking.0.get_or_insert_with(Instant::now);
-                        }
-                        _ if thinking.0.is_some() && thinking.1.is_none() => thinking.1 = Some(Instant::now()),
-                        _ => {}
-                    }
-                }
-                events(match delta {
-                    Delta::Text(text) => {
-                        written.lock().unwrap().push_str(&text);
-                        Event::Text(text)
-                    }
-                    Delta::Thinking(text) => Event::Thinking(text),
-                    Delta::ToolStart { id, name } => Event::ToolStart { id, name },
-                    Delta::ToolInput { id, json } => Event::ToolInput { id, json },
-                })
-            };
-            let retrying = |notice: RetryNotice| events(Event::Retrying(notice));
+            let max_attempts = if self.settings.auto_retry { MAX_ATTEMPTS } else { 1 };
+            let mut attempt = 1u32;
             let started = Instant::now();
-            let result = tokio::select! {
-                biased;
-                () = control.cancel.cancelled() => None,
-                () = control.steering() => Some(Err(None)),
-                result = stream_with_retry(self.provider.as_ref(), &request, &sink, &retrying) => Some(result.map_err(Some)),
+            enum AttemptOutcome {
+                Response(wack_llm::Response, Option<u64>),
+                Steered,
+                Overflow,
+            }
+            let attempt_outcome = loop {
+                let request = self.request();
+                if attempt == 1 {
+                    let measured = if self.session.counted() { self.session.context_tokens() } else { 0 };
+                    let parts = crate::context::breakdown_with_notes(&request, self.session.notes(), measured);
+                    let tokens = if measured > 0 { measured } else { parts.iter().map(|part| part.tokens).sum() };
+                    events(Event::Context { parts, tokens });
+                }
+                let written = Mutex::new(String::new());
+                let had_partial = AtomicBool::new(false);
+                // When reasoning first came, and when the first words or call after it did.
+                let thinking = Mutex::new((None::<Instant>, None::<Instant>));
+                let attempt_started = Instant::now();
+                let sink = |delta: Delta| {
+                    {
+                        let mut thinking = thinking.lock().unwrap();
+                        match &delta {
+                            Delta::Thinking(_) => {
+                                thinking.0.get_or_insert_with(Instant::now);
+                            }
+                            _ if thinking.0.is_some() && thinking.1.is_none() => thinking.1 = Some(Instant::now()),
+                            _ => {}
+                        }
+                    }
+                    events(match delta {
+                        Delta::Text(text) => {
+                            written.lock().unwrap().push_str(&text);
+                            Event::Text(text)
+                        }
+                        Delta::Thinking(text) => {
+                            had_partial.store(true, Ordering::Relaxed);
+                            Event::Thinking(text)
+                        }
+                        Delta::ToolStart { id, name } => {
+                            had_partial.store(true, Ordering::Relaxed);
+                            Event::ToolStart { id, name }
+                        }
+                        Delta::ToolInput { id, json } => {
+                            had_partial.store(true, Ordering::Relaxed);
+                            Event::ToolInput { id, json }
+                        }
+                    })
+                };
+                let result = tokio::select! {
+                    biased;
+                    () = control.cancel.cancelled() => None,
+                    () = control.steering() => Some(Err(None)),
+                    result = self.provider.stream(&request, &sink) => Some(result.map_err(Some)),
+                };
+                match result {
+                    Some(Err(None)) => {
+                        // Steered: the reply is cut off and asked again with the message.
+                        self.record(Purpose::Chat, started, CallOutcome::Cancelled, None);
+                        let text = written.into_inner().unwrap();
+                        if !text.trim().is_empty() {
+                            self.session.push(Message { role: Role::Assistant, content: vec![Block::Text { text }] }, None)?;
+                        }
+                        events(Event::Interrupted);
+                        if let Some(text) = control.take_steering() {
+                            self.session.push(Message::user(text.clone()), None)?;
+                            events(Event::Steered(text));
+                        }
+                        break AttemptOutcome::Steered;
+                    }
+                    None => {
+                        self.record(Purpose::Chat, started, CallOutcome::Cancelled, None);
+                        // The user saw this text appear, so it stays in the conversation.
+                        let text = written.into_inner().unwrap();
+                        if !text.trim().is_empty() {
+                            self.session.push(Message { role: Role::Assistant, content: vec![Block::Text { text }] }, None)?;
+                        }
+                        return Ok(Outcome::Stopped);
+                    }
+                    Some(Err(Some(error))) if error.kind == ErrorKind::ContextOverflow && !compacted_for_overflow => {
+                        self.record(Purpose::Chat, started, CallOutcome::Failed, None);
+                        break AttemptOutcome::Overflow;
+                    }
+                    Some(Err(Some(error))) if error.retryable() && attempt < max_attempts => {
+                        let text = written.into_inner().unwrap();
+                        if !text.trim().is_empty() {
+                            // Partial words reached the user before the gateway/stream failed:
+                            // keep them and ask the next attempt to pick up seamlessly.
+                            self.session.push(Message { role: Role::Assistant, content: vec![Block::Text { text }] }, None)?;
+                            self.session.push_note(Note { tag: RETRY_CONTINUE_TAG.into(), text: RETRY_CONTINUE_NOTE.into() })?;
+                        } else if had_partial.load(Ordering::Relaxed) {
+                            // Only thinking or an incomplete tool call arrived: discard the
+                            // abandoned attempt cleanly before retrying the same request.
+                            events(Event::RetryReset);
+                        }
+                        let wait = next_wait(attempt, error.retry_after);
+                        attempt += 1;
+                        let woken = control.retry_now.notified();
+                        tokio::pin!(woken);
+                        woken.as_mut().enable();
+                        events(Event::Retrying(RetryNotice { attempt, max_attempts, wait, reason: error.message }));
+                        enum WaitOutcome {
+                            Retry,
+                            Cancelled,
+                            Steered,
+                        }
+                        let outcome = tokio::select! {
+                            biased;
+                            () = control.cancel.cancelled() => WaitOutcome::Cancelled,
+                            () = control.steering() => WaitOutcome::Steered,
+                            () = woken => WaitOutcome::Retry,
+                            () = tokio::time::sleep(wait) => WaitOutcome::Retry,
+                        };
+                        match outcome {
+                            WaitOutcome::Cancelled => {
+                                self.record(Purpose::Chat, started, CallOutcome::Cancelled, None);
+                                return Ok(Outcome::Stopped);
+                            }
+                            WaitOutcome::Steered => {
+                                self.record(Purpose::Chat, started, CallOutcome::Cancelled, None);
+                                events(Event::Interrupted);
+                                if let Some(text) = control.take_steering() {
+                                    self.session.push(Message::user(text.clone()), None)?;
+                                    events(Event::Steered(text));
+                                }
+                                break AttemptOutcome::Steered;
+                            }
+                            WaitOutcome::Retry => continue,
+                        }
+                    }
+                    Some(Err(Some(error))) => {
+                        self.record(Purpose::Chat, started, CallOutcome::Failed, None);
+                        // The user saw this text before the reply failed, so it stays, as when they
+                        // stop it: a retry or their next message then reads on from it.
+                        let text = written.into_inner().unwrap();
+                        if !text.trim().is_empty() {
+                            self.session.push(Message { role: Role::Assistant, content: vec![Block::Text { text }] }, None)?;
+                        }
+                        return Err(error.message);
+                    }
+                    Some(Ok(response)) => {
+                        self.record(Purpose::Chat, started, CallOutcome::Completed, response.usage);
+                        let thought_ms = {
+                            let (first, end) = *thinking.lock().unwrap();
+                            first.map(|_| end.unwrap_or_else(Instant::now).duration_since(attempt_started).as_millis() as u64)
+                        };
+                        break AttemptOutcome::Response(response, thought_ms);
+                    }
+                }
             };
-            let response = match result {
-                Some(Err(None)) => {
-                    // Steered: the reply is cut off and asked again with the message.
-                    self.record(Purpose::Chat, started, CallOutcome::Cancelled, None);
-                    let text = written.into_inner().unwrap();
-                    if !text.trim().is_empty() {
-                        self.session.push(Message { role: Role::Assistant, content: vec![Block::Text { text }] }, None)?;
-                    }
-                    events(Event::Interrupted);
-                    if let Some(text) = control.take_steering() {
-                        self.session.push(Message::user(text.clone()), None)?;
-                        events(Event::Steered(text));
-                    }
-                    continue;
-                }
-                None => {
-                    self.record(Purpose::Chat, started, CallOutcome::Cancelled, None);
-                    // The user saw this text appear, so it stays in the conversation.
-                    let text = written.into_inner().unwrap();
-                    if !text.trim().is_empty() {
-                        self.session.push(Message { role: Role::Assistant, content: vec![Block::Text { text }] }, None)?;
-                    }
-                    return Ok(Outcome::Stopped);
-                }
-                Some(Err(Some(error))) if error.kind == ErrorKind::ContextOverflow && !compacted_for_overflow => {
-                    self.record(Purpose::Chat, started, CallOutcome::Failed, None);
+            let (response, thought_ms) = match attempt_outcome {
+                AttemptOutcome::Steered => continue,
+                AttemptOutcome::Overflow => {
                     compacted_for_overflow = true;
                     match self.compact(None, true, control, events).await {
                         Ok(()) => continue,
@@ -654,28 +778,9 @@ impl Agent {
                         }
                     }
                 }
-                Some(Err(Some(error))) => {
-                    self.record(Purpose::Chat, started, CallOutcome::Failed, None);
-                    // The user saw this text before the reply failed, so it stays, as when they
-                    // stop it: a retry or their next message then reads on from it.
-                    let text = written.into_inner().unwrap();
-                    if !text.trim().is_empty() {
-                        self.session.push(Message { role: Role::Assistant, content: vec![Block::Text { text }] }, None)?;
-                    }
-                    return Err(error.message);
-                }
-                Some(Ok(response)) => {
-                    self.record(Purpose::Chat, started, CallOutcome::Completed, response.usage);
-                    response
-                }
+                AttemptOutcome::Response(response, thought_ms) => (response, thought_ms),
             };
             compacted_for_overflow = false;
-
-            // Thought from the request until the first words or call that followed its reasoning.
-            let thought_ms = {
-                let (first, end) = *thinking.lock().unwrap();
-                first.map(|_| end.unwrap_or_else(Instant::now).duration_since(started).as_millis() as u64)
-            };
             self.session.push_reply(response.message.clone(), response.usage, thought_ms)?;
             if let Some(ms) = thought_ms {
                 events(Event::Thought { ms });
@@ -1042,6 +1147,7 @@ impl Agent {
         // The summary's own cap never asks for more than the model can write.
         request.output_limit = self.settings.output_limit;
         let retrying = |notice: RetryNotice| events(Event::Retrying(notice));
+        let max_attempts = if self.settings.auto_retry { MAX_ATTEMPTS } else { 1 };
         let started = Instant::now();
         let response = tokio::select! {
             biased;
@@ -1049,7 +1155,7 @@ impl Agent {
                 self.record(Purpose::Compaction, started, CallOutcome::Cancelled, None);
                 return Err("Compaction was stopped.".to_string());
             }
-            result = stream_with_retry(self.provider.as_ref(), &request, &|_| {}, &retrying) => {
+            result = stream_with_retry_opts(self.provider.as_ref(), &request, &|_| {}, &retrying, max_attempts, Some(control.retry_now.as_ref())) => {
                 match result {
                     Ok(response) => {
                         self.record(Purpose::Compaction, started, CallOutcome::Completed, response.usage);
@@ -1136,6 +1242,7 @@ mod tests {
                 model_name: None,
                 commit_attribution: false,
                 session_id: None,
+                auto_retry: true,
             };
             let registry = Arc::new(Registry::new(kit.tools()).unwrap());
             let provider = Arc::new(ScriptedProvider::new(Vec::new()));
@@ -1268,6 +1375,7 @@ mod tests {
             model_name: None,
             commit_attribution: false,
             session_id: None,
+            auto_retry: true,
         };
         let agent = Agent::new(
             Arc::new(provider.clone()),
@@ -1698,7 +1806,91 @@ mod tests {
         let mut rig = rig(vec![Step::Fail(limited), say("Here.")], vec![]);
         assert_eq!(rig.run("go", &Control::new()).await, Ok(Outcome::Done));
         assert_eq!(rig.provider.requests().len(), 2);
-        assert!(rig.saw(|event| matches!(event, Event::Retrying(notice) if notice.reason == "Slow down.")));
+        assert!(rig.saw(|event| matches!(event, Event::Retrying(notice) if notice.reason == "Slow down." && notice.attempt == 2 && notice.max_attempts == MAX_ATTEMPTS)));
+    }
+
+    #[tokio::test]
+    async fn mid_thinking_gateway_timeout_resets_and_auto_retries() {
+        let timeout = LlmError { kind: ErrorKind::Unavailable, message: "Gateway timeout".into(), retry_after: Some(Duration::ZERO) };
+        let mut rig = rig(
+            vec![
+                Step::FailAfterDeltas {
+                    deltas: vec![
+                        Delta::Thinking("Considering options...".into()),
+                        Delta::ToolStart { id: "t1".into(), name: "read".into() },
+                        Delta::ToolInput { id: "t1".into(), json: "{\"path\":\"a".into() },
+                    ],
+                    error: timeout,
+                },
+                say("All done."),
+            ],
+            vec![],
+        );
+        assert_eq!(rig.run("go", &Control::new()).await, Ok(Outcome::Done));
+        assert_eq!(rig.provider.requests().len(), 2);
+        assert!(rig.saw(|event| *event == Event::RetryReset), "abandoned thinking/tool-input triggers RetryReset");
+        assert!(rig.saw(|event| matches!(event, Event::Retrying(notice) if notice.reason == "Gateway timeout")));
+        let messages = rig.agent.session().messages();
+        assert_eq!(messages.len(), 2, "only the user prompt and the clean reply are saved");
+        assert_eq!(messages[1].text(), "All done.");
+    }
+
+    #[tokio::test]
+    async fn mid_text_gateway_timeout_keeps_partial_text_and_continues() {
+        let timeout = LlmError { kind: ErrorKind::Unavailable, message: "Gateway timeout".into(), retry_after: Some(Duration::ZERO) };
+        let mut rig = rig(
+            vec![
+                Step::FailAfter { text: "First half ".into(), error: timeout },
+                say("second half."),
+            ],
+            vec![],
+        );
+        assert_eq!(rig.run("go", &Control::new()).await, Ok(Outcome::Done));
+        let requests = rig.provider.requests();
+        assert_eq!(requests.len(), 2);
+        // Second request sees the partial assistant reply + hidden continuation note so roles alternate cleanly.
+        assert_eq!(requests[1].messages.len(), 3);
+        assert_eq!((requests[1].messages[1].role, requests[1].messages[1].text()), (Role::Assistant, "First half ".into()));
+        assert_eq!(requests[1].messages[2].role, Role::User);
+        assert!(requests[1].messages[2].text().contains("[WACKCODE AUTO-RETRY]"));
+        assert!(!rig.saw(|event| *event == Event::RetryReset), "partial text is kept, not reset");
+        assert!(rig.saw(|event| matches!(event, Event::Retrying(notice) if notice.reason == "Gateway timeout")));
+    }
+
+    #[tokio::test]
+    async fn retry_now_wakes_a_long_backoff_wait_immediately() {
+        let slow = LlmError { kind: ErrorKind::Unavailable, message: "Gateway timeout".into(), retry_after: Some(Duration::from_secs(60)) };
+        let mut rig = rig(vec![Step::Fail(slow), say("Back.")], vec![]);
+        let control = Control::new();
+        let wake = control.clone();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(2),
+            rig.agent.run("go", &control, &move |event| {
+                if matches!(event, Event::Retrying(_)) {
+                    wake.retry_now();
+                }
+            }),
+        )
+        .await
+        .expect("retry_now woke the 60s wait immediately");
+        assert_eq!(outcome, Ok(Outcome::Done));
+        assert_eq!(rig.provider.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn disabling_auto_retry_stops_on_first_transient_failure_and_resume_recovers() {
+        let timeout = LlmError { kind: ErrorKind::Unavailable, message: "Gateway timeout".into(), retry_after: Some(Duration::ZERO) };
+        let mut rig = rig(vec![Step::FailAfter { text: "Part 1".into(), error: timeout }, say("Part 2")], vec![]);
+        rig.agent.settings.auto_retry = false;
+        assert_eq!(rig.run("go", &Control::new()).await, Err("Gateway timeout".into()));
+        assert_eq!(rig.provider.requests().len(), 1);
+        assert!(!rig.saw(|event| matches!(event, Event::Retrying(_))));
+
+        // Resuming continues cleanly after the saved partial assistant text.
+        assert_eq!(rig.agent.resume(&Control::new(), &|_| {}).await, Ok(Outcome::Done));
+        let requests = rig.provider.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].messages.last().unwrap().role, Role::User);
     }
 
     #[tokio::test]
@@ -1982,6 +2174,7 @@ mod tests {
             model_name: None,
             commit_attribution: false,
             session_id: None,
+            auto_retry: true,
         };
         let session = Session::open(&path).unwrap();
         assert_eq!(session.cwd(), cwd);
@@ -2304,6 +2497,7 @@ mod tests {
                 model_name: None,
                 commit_attribution: false,
                 session_id: None,
+                auto_retry: true,
             };
             let agent = Agent::new(Arc::new(provider.clone()), Arc::new(Registry::new(tools).unwrap()), session, &Profile::code(), settings);
             kit.attach(agent)
@@ -2525,6 +2719,7 @@ mod tests {
                 model_name: None,
                 commit_attribution: attribution,
                 session_id: None,
+                auto_retry: true,
             };
             let mut agent = Agent::new(
                 Arc::new(provider.clone()),

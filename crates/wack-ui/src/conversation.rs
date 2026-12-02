@@ -100,6 +100,66 @@ impl News {
     }
 }
 
+/// An automatic retry in progress: why the last attempt failed, which retry this is, and when
+/// the next attempt fires so the transcript and composer can tick a live countdown.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RetryState {
+    pub reason: String,
+    /// 1-based retry number (1 for the first retry, i.e. attempt 2).
+    pub retry: u32,
+    /// Total automatic retries before giving up.
+    pub max_retries: u32,
+    /// When the backoff wait began (ms since 1970).
+    pub started_at: u64,
+    /// Total wait duration in milliseconds.
+    pub wait_ms: u64,
+}
+
+impl RetryState {
+    pub fn from_notice(notice: &RetryNotice, now: u64) -> Self {
+        let retry = notice.attempt.saturating_sub(1).max(1);
+        let max_retries = notice.max_attempts.saturating_sub(1).max(retry);
+        let reason = notice.reason.trim().trim_end_matches('.').to_string();
+        Self {
+            reason: if reason.is_empty() { "Temporary provider error".into() } else { reason },
+            retry,
+            max_retries,
+            started_at: now,
+            wait_ms: notice.wait.as_millis() as u64,
+        }
+    }
+
+    /// Whole seconds remaining in this backoff wait (0 once the retry is being sent).
+    pub fn remaining_secs(&self, now: u64) -> u64 {
+        let target = self.started_at.saturating_add(self.wait_ms);
+        target.saturating_sub(now).div_ceil(1000)
+    }
+
+    /// How far through the wait we are, `0.0..=1.0`.
+    pub fn progress(&self, now: u64) -> f32 {
+        if self.wait_ms == 0 {
+            return 1.0;
+        }
+        (now.saturating_sub(self.started_at) as f32 / self.wait_ms as f32).clamp(0.0, 1.0)
+    }
+
+    /// Headline for the inline retry card ("Retrying in 3s" or "Retrying now…").
+    pub fn headline(&self, now: u64) -> String {
+        let secs = self.remaining_secs(now);
+        if secs > 0 { format!("Retrying in {secs}s") } else { "Retrying now…".into() }
+    }
+
+    /// Compact label for the composer's status tab ("Retrying in 3s (1/5)" or "Retrying… (1/5)").
+    pub fn short_status(&self, now: u64) -> String {
+        let secs = self.remaining_secs(now);
+        if secs > 0 {
+            format!("Retrying in {secs}s ({}/{})", self.retry, self.max_retries)
+        } else {
+            format!("Retrying… ({}/{})", self.retry, self.max_retries)
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Turn {
     pub steps: Vec<Step>,
@@ -111,8 +171,8 @@ pub struct Turn {
     pub usage: Usage,
     pub live: bool,
     pub end: Option<TurnEnd>,
-    /// A retry is pending: what went wrong and when it tries again.
-    pub retrying: Option<String>,
+    /// A retry is pending: why it failed, which retry it is, and when the next try fires.
+    pub retrying: Option<RetryState>,
     /// The plan this turn proposed for review.
     pub proposal: Option<Proposal>,
     /// Things the app told the user during the turn, such as a plan it could not read. Shown
@@ -120,6 +180,9 @@ pub struct Turn {
     pub notices: Vec<String>,
     /// Live thinking deltas join the last thought until anything else happens.
     thinking_open: bool,
+    /// Number of steps already committed to the session, so a pre-text retry reset can cleanly
+    /// discard an abandoned attempt's thinking or incomplete tool call without touching earlier work.
+    committed_steps: usize,
 }
 
 /// The model's reasoning, as one step of a turn.
@@ -400,6 +463,23 @@ impl Turn {
         self.steps.retain(|step| !matches!(step, Step::Tool(tool) if tool.input.is_none() && tool.result.is_none()));
         self.thinking_open = false;
         self.retrying = None;
+        self.committed_steps = self.steps.len();
+    }
+
+    /// Discards uncommitted thinking or incomplete tool calls from an attempt that failed before
+    /// producing any visible text and is about to be retried cleanly.
+    fn reset_attempt(&mut self) {
+        self.steps.truncate(self.committed_steps);
+        self.thinking_open = false;
+    }
+
+    /// Drops any incomplete tool call when entering a retry wait (keeping any visible partial text
+    /// that was already saved to the session).
+    fn begin_retry(&mut self, notice: &RetryNotice, now: u64) {
+        self.steps.retain(|step| !matches!(step, Step::Tool(tool) if tool.input.is_none() && tool.result.is_none()));
+        self.thinking_open = false;
+        self.committed_steps = self.steps.len();
+        self.retrying = Some(RetryState::from_notice(notice, now));
     }
 
     fn push_result(&mut self, id: &str, text: &str, is_error: bool, pictures: Vec<Picture>) {
@@ -408,10 +488,12 @@ impl Turn {
             tool.progress = None;
             tool.result = Some(ToolResult { text: text.to_string(), is_error, pictures });
         }
+        self.committed_steps = self.steps.len();
     }
 
     fn add_usage(&mut self, usage: Option<Usage>) {
         self.thinking_open = false;
+        self.committed_steps = self.steps.len();
         if let Some(usage) = usage {
             self.usage.input += usage.input;
             self.usage.output += usage.output;
@@ -427,12 +509,6 @@ impl Turn {
             _ => None,
         })
     }
-}
-
-/// "Rate limited: trying again in 4s (attempt 2)".
-fn retry_text(notice: &RetryNotice) -> String {
-    let reason = notice.reason.trim_end_matches('.');
-    format!("{reason}: trying again in {}s (attempt {})", notice.wait.as_secs().max(1), notice.attempt)
 }
 
 impl Conversation {
@@ -631,6 +707,7 @@ impl Conversation {
             turn.live = false;
             turn.thinking_open = false;
             turn.retrying = None;
+            turn.committed_steps = turn.steps.len();
             if at.is_some() {
                 turn.ended = at;
             }
@@ -706,6 +783,22 @@ impl Conversation {
     pub fn wake(&mut self, now: u64) {
         self.close_turn(None);
         self.entries.push(Entry::Turn(Turn::new(Some(now), true)));
+    }
+
+    /// Re-opens the latest turn to continue after a failure without losing completed steps.
+    pub fn resume(&mut self, now: u64) {
+        if let Some(Entry::Turn(turn)) = self.entries.last_mut() {
+            turn.live = true;
+            turn.end = None;
+            turn.ended = None;
+            turn.retrying = None;
+            turn.committed_steps = turn.steps.len();
+            if turn.started.is_none() {
+                turn.started = Some(now);
+            }
+        } else {
+            self.entries.push(Entry::Turn(Turn::new(Some(now), true)));
+        }
     }
 
     /// Keeps the saved pictures among `pictures` for replies to name. Live attachments know the
@@ -818,6 +911,7 @@ impl Conversation {
                     turn.thinking_open = false;
                     turn.steps.push(Step::Compacted(compaction));
                 }
+                turn.committed_steps = turn.steps.len();
             } else {
                 if matches!(self.entries.last(), Some(Entry::Notice { failed: false, .. })) {
                     self.entries.pop();
@@ -850,7 +944,8 @@ impl Conversation {
                 turn.push_result(id, content, *is_error, pictures);
             }
             Event::Reply { usage } => turn.add_usage(*usage),
-            Event::Retrying(notice) => turn.retrying = Some(retry_text(notice)),
+            Event::Retrying(notice) => turn.begin_retry(notice, now),
+            Event::RetryReset => turn.reset_attempt(),
             Event::Compacting => {
                 turn.settle_reply();
                 turn.thinking_open = false;
@@ -1170,8 +1265,16 @@ mod tests {
             assert_eq!(turn.running_tools().count(), 1);
             assert!(turn.reply.is_empty());
         }
-        conversation.apply(&Event::Retrying(RetryNotice { attempt: 2, wait: std::time::Duration::from_secs(2), reason: "Rate limited.".into() }), 250);
-        assert_eq!(conversation.last_turn().unwrap().retrying.as_deref(), Some("Rate limited: trying again in 2s (attempt 2)"));
+        conversation.apply(&Event::Retrying(RetryNotice { attempt: 2, max_attempts: 6, wait: std::time::Duration::from_secs(3), reason: "Rate limited.".into() }), 250);
+        {
+            let retry = conversation.last_turn().unwrap().retrying.as_ref().unwrap();
+            assert_eq!(retry.reason, "Rate limited");
+            assert_eq!((retry.retry, retry.max_retries), (1, 5));
+            assert_eq!(retry.headline(250), "Retrying in 3s");
+            assert_eq!(retry.headline(2_500), "Retrying in 1s");
+            assert_eq!(retry.headline(3_500), "Retrying now…");
+            assert_eq!(retry.short_status(250), "Retrying in 3s (1/5)");
+        }
         conversation.apply(&Event::ToolResult { id: "t".into(), name: "bash".into(), content: "a\nb".into(), is_error: false, images: Vec::new() }, 300);
         conversation.apply(&Event::Text("All good.".into()), 400);
         conversation.finish(&Ok(Outcome::Stopped), 500);
@@ -1188,6 +1291,18 @@ mod tests {
         conversation.send("go", 0);
         conversation.finish(&Err("The key was refused.".into()), 1);
         assert_eq!(conversation.last_turn().unwrap().end, Some(TurnEnd::Failed("The key was refused.".into())));
+
+        conversation.resume(5);
+        assert!(conversation.last_turn().unwrap().live);
+        assert_eq!(conversation.last_turn().unwrap().end, None);
+        conversation.apply(&Event::Thinking("abandoned".into()), 6);
+        conversation.apply(&Event::ToolStart { id: "t1".into(), name: "read".into() }, 7);
+        conversation.apply(&Event::RetryReset, 8);
+        assert!(conversation.last_turn().unwrap().steps.is_empty(), "RetryReset drops uncommitted partial work");
+        conversation.apply(&Event::Text("Recovered.".into()), 9);
+        conversation.finish(&Ok(Outcome::Done), 10);
+        assert_eq!(conversation.last_turn().unwrap().reply, "Recovered.");
+        assert_eq!(conversation.last_turn().unwrap().end, Some(TurnEnd::Done));
 
         let summary = wack_core::compaction::Summary { body: "## Goal\nKeep going.".into(), ..Default::default() };
         conversation.begin_compaction();

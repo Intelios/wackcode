@@ -442,6 +442,10 @@ struct State {
     /// Settings › Tools: Plan and Ultra Plan may change things. Off unless the user lifts it.
     #[serde(default)]
     planning_unrestricted: bool,
+    /// Settings › Providers: automatically retry transient errors (gateway timeouts, rate limits,
+    /// dropped connections) with progressive backoff. On by default.
+    #[serde(default)]
+    retries: RetryConfig,
     /// Settings › Memory's switches.
     #[serde(default)]
     pub(crate) memory: crate::memory::MemoryConfig,
@@ -498,6 +502,19 @@ pub struct BrowserConfig {
 impl Default for BrowserConfig {
     fn default() -> Self {
         Self { agent_opens_pane: true, default_viewport: wack_browser::Viewport::Desktop }
+    }
+}
+
+/// Settings › Providers: automatic retry policy for transient provider/gateway failures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct RetryConfig {
+    #[serde(default = "on")]
+    auto_retry: bool,
+}
+
+impl Default for RetryConfig {
+    fn default() -> Self {
+        Self { auto_retry: true }
     }
 }
 
@@ -1695,6 +1712,20 @@ impl Store {
             return Ok(());
         }
         self.state.planning_unrestricted = unrestricted;
+        self.save()
+    }
+
+    /// Whether transient provider errors (gateway timeouts, rate limits, dropped streams) are
+    /// automatically retried with progressive backoff (Settings › Providers). On by default.
+    pub fn auto_retry(&self) -> bool {
+        self.state.retries.auto_retry
+    }
+
+    pub fn set_auto_retry(&mut self, enabled: bool) -> Result<(), String> {
+        if self.state.retries.auto_retry == enabled {
+            return Ok(());
+        }
+        self.state.retries.auto_retry = enabled;
         self.save()
     }
 

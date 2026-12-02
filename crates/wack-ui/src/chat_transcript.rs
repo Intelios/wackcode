@@ -457,7 +457,7 @@ pub fn scratchpad_files(tools: &[&ToolStep], scratchpad: &Path) -> Vec<ScratchFi
 
 /// The items for entry `index` of a Chat chat, appended to `items`. `scratchpad` is the chat's
 /// folder; `open` holds the keys of opened thoughts and folds.
-pub fn entry_items(conversation: &Conversation, index: usize, scratchpad: &Path, open: &HashSet<String>, cache: &mut ReplyCache, items: &mut Vec<Item>) {
+pub fn entry_items(conversation: &Conversation, index: usize, scratchpad: &Path, open: &HashSet<String>, now: u64, cache: &mut ReplyCache, items: &mut Vec<Item>) {
     let Some(entry) = conversation.entries.get(index) else {
         return;
     };
@@ -500,11 +500,12 @@ pub fn entry_items(conversation: &Conversation, index: usize, scratchpad: &Path,
         Entry::Rewound { files, canvas } => items.push(Item::Rewound { files: *files, canvas: *canvas }),
         // A Chat chat has no background tasks or sub-agents to hear from.
         Entry::News(_) => {}
-        Entry::Turn(turn) => turn_items(conversation, index, turn, scratchpad, open, cache, items),
+        Entry::Turn(turn) => turn_items(conversation, index, turn, scratchpad, open, now, cache, items),
     }
 }
 
-fn turn_items(conversation: &Conversation, index: usize, turn: &Turn, scratchpad: &Path, open: &HashSet<String>, cache: &mut ReplyCache, items: &mut Vec<Item>) {
+#[allow(clippy::too_many_arguments)]
+fn turn_items(conversation: &Conversation, index: usize, turn: &Turn, scratchpad: &Path, open: &HashSet<String>, now: u64, cache: &mut ReplyCache, items: &mut Vec<Item>) {
     let key = format!("turn-{index}");
     let says_something = turn.live || !turn.steps.is_empty() || !turn.reply.trim().is_empty() || turn.end.is_some() || !turn.notices.is_empty();
     if !says_something {
@@ -614,10 +615,11 @@ fn turn_items(conversation: &Conversation, index: usize, turn: &Turn, scratchpad
         let images: Vec<_> = crate::pictures::referenced(&blocks).iter().map(|reference| crate::pictures::ReplyImage::resolved(reference, &conversation.pictures)).collect();
         items.push(Item::ChatBubble { key: format!("bubble-{index}-{pieces}").into(), blocks, images, copy: (!turn.live).then(|| turn.reply.trim().to_string().into()) });
     }
-    if let Some(retrying) = &turn.retrying {
-        items.push(Item::Notice { text: retrying.clone().into(), failed: false });
-    }
-    if let Some(mood) = mood(turn) {
+    if turn.live
+        && let Some(retrying) = &turn.retrying
+    {
+        items.push(Item::Retrying(crate::transcript::RetryBanner::from_state(retrying, &key, now, true)));
+    } else if let Some(mood) = mood(turn) {
         items.push(Item::ChatTyping(mood));
     }
     if !turn.live {
@@ -630,11 +632,17 @@ fn turn_items(conversation: &Conversation, index: usize, turn: &Turn, scratchpad
     for notice in &turn.notices {
         items.push(Item::Notice { text: notice.clone().into(), failed: false });
     }
+    let is_last = index + 1 == conversation.entries.len();
     match &turn.end {
         Some(TurnEnd::Stopped) => items.push(Item::Notice { text: "Stopped.".into(), failed: false }),
         Some(TurnEnd::CutOff) => items.push(Item::Notice { text: "The reply reached its length limit before it was finished.".into(), failed: true }),
         Some(TurnEnd::Refused) => items.push(Item::Notice { text: "The model declined to continue.".into(), failed: true }),
-        Some(TurnEnd::Failed(message)) => items.push(Item::Notice { text: message.clone().into(), failed: true }),
+        Some(TurnEnd::Failed(message)) => items.push(Item::Failed {
+            key: format!("{key}-failed").into(),
+            message: message.clone().into(),
+            can_retry: is_last && !turn.live,
+            indented: true,
+        }),
         Some(TurnEnd::Done) | None => {}
     }
 }
@@ -1012,7 +1020,7 @@ mod tests {
             let mut cache = ReplyCache::default();
             let mut items = Vec::new();
             for index in 0..conversation.entries.len() {
-                entry_items(conversation, index, root, &open, &mut cache, &mut items);
+                entry_items(conversation, index, root, &open, 3_000, &mut cache, &mut items);
             }
             format!("{items:?}")
         };
@@ -1033,7 +1041,7 @@ mod tests {
             spans.truncate(from);
             for index in from..conversation.entries.len() {
                 let mut fresh = Vec::new();
-                entry_items(conversation, index, root, &open, cache, &mut fresh);
+                entry_items(conversation, index, root, &open, 3_000, cache, &mut fresh);
                 spans.push(fresh);
             }
         };
@@ -1070,7 +1078,7 @@ mod tests {
             let mut cache = ReplyCache::default();
             let mut items = Vec::new();
             for index in 0..conversation.entries.len() {
-                entry_items(&conversation, index, Path::new("/s"), open, &mut cache, &mut items);
+                entry_items(&conversation, index, Path::new("/s"), open, 5_000, &mut cache, &mut items);
             }
             items
         };

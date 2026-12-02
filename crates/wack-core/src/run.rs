@@ -118,6 +118,8 @@ pub enum Job {
     /// Tell the model what its background tasks reported while the chat was idle, and let it
     /// carry on. No request is sent when there is nothing to tell.
     Wake,
+    /// Resume after a failed run without rewinding steps that already completed.
+    Resume,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -175,6 +177,7 @@ impl Store {
                 model_name: Some(resolved.model.label().to_string()),
                 commit_attribution: self.git_config().commit_attribution,
                 session_id: Some(chat.id.clone()),
+                auto_retry: self.auto_retry(),
             },
             prompts,
             mode: chat.mode,
@@ -227,6 +230,7 @@ impl Store {
                 model_name: None,
                 commit_attribution: false,
                 session_id: Some(chat.id.clone()),
+                auto_retry: self.auto_retry(),
             },
             prompts,
             mode: AgentMode::Build,
@@ -493,6 +497,7 @@ async fn drive(mut agent: Agent, job: Job, control: Control, events: Arc<dyn Fn(
         Job::Command { text, command } => agent.run_as(&text, Some(command), &control, &sink).await,
         Job::Attached { text, command, images } => agent.run_with(&text, images, command, &control, &sink).await,
         Job::Wake => agent.wake(&control, &sink).await,
+        Job::Resume => agent.resume(&control, &sink).await,
         Job::Compact(focus) => agent
             .compact(focus.as_deref().filter(|focus| !focus.trim().is_empty()), false, &control, &sink)
             .await
@@ -560,6 +565,7 @@ mod tests {
                 model_name: None,
                 commit_attribution: false,
                 session_id: None,
+                auto_retry: true,
             },
             prompts: PromptOverrides::default(),
             mode: AgentMode::Build,

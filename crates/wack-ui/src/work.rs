@@ -233,9 +233,15 @@ pub fn entry_items(
                         items.push(Item::Suggestions(crate::suggestion::Tray { cards }));
                     }
                 }
+                if turn.live
+                    && let Some(retry) = &turn.retrying
+                {
+                    items.push(Item::Retrying(crate::transcript::RetryBanner::from_state(retry, &key, now, false)));
+                }
                 for notice in &turn.notices {
                     items.push(Item::Notice { text: notice.clone().into(), failed: false });
                 }
+                let is_last = index + 1 == conversation.entries.len();
                 match &turn.end {
                     Some(TurnEnd::Stopped) => items.push(Item::Notice { text: "Stopped.".into(), failed: false }),
                     Some(TurnEnd::CutOff) => items.push(Item::Notice {
@@ -245,7 +251,12 @@ pub fn entry_items(
                     Some(TurnEnd::Refused) => {
                         items.push(Item::Notice { text: "The model declined to continue.".into(), failed: true })
                     }
-                    Some(TurnEnd::Failed(message)) => items.push(Item::Notice { text: message.clone().into(), failed: true }),
+                    Some(TurnEnd::Failed(message)) => items.push(Item::Failed {
+                        key: format!("{key}-failed").into(),
+                        message: message.clone().into(),
+                        can_retry: is_last && !turn.live,
+                        indented: false,
+                    }),
                     Some(TurnEnd::Done) | None => {}
                 }
 
@@ -272,7 +283,7 @@ fn turn_work_items(
     let key = format!("turn-{index}");
     let agents = &conversation.agents;
     if turn.steps.is_empty() {
-        if turn.live {
+        if turn.live && turn.retrying.is_none() {
             items.push(Item::Work(Work {
                 open: true,
                 summary: summary(turn, now).into(),
@@ -534,11 +545,11 @@ fn earlier_label(turn: &Turn) -> String {
     }
 }
 
-/// "Working · 8s", "Worked for 19s", or "Worked" when the times were not saved.
+/// "Working for 8s", "Retrying in 3s (1/5)", "Worked for 19s", or "Worked" when times were not saved.
 pub fn summary(turn: &Turn, now: u64) -> String {
     if turn.live {
         if let Some(retrying) = &turn.retrying {
-            return retrying.clone();
+            return retrying.short_status(now);
         }
         // Never "Working for 0s": the time shows once there is a second of it.
         return match turn.started.filter(|started| now.saturating_sub(*started) >= 1000) {

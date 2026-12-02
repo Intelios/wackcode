@@ -338,10 +338,10 @@ impl Decoder {
             .filter(|e| !e.is_null())
             .or_else(|| data.as_array().and_then(|arr| arr.first()).and_then(|v| v.get("error")).filter(|e| !e.is_null()));
         if let Some(error) = error {
-            return Err(LlmError::from_stream(
-                error["status"].as_str().or(error["code"].as_str()).unwrap_or_default(),
-                error["message"].as_str().unwrap_or_default(),
-            ));
+            let code = crate::error::json_error_code(&error["status"])
+                .or_else(|| crate::error::json_error_code(&error["code"]))
+                .unwrap_or_default();
+            return Err(LlmError::from_stream(&code, error["message"].as_str().unwrap_or_default()));
         }
 
         if let Some(usage) = data.get("usageMetadata").filter(|usage| usage.is_object()) {

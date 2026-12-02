@@ -285,10 +285,10 @@ pub struct Decoder {
 impl Decoder {
     pub fn event(&mut self, data: &Value, deltas: DeltaSink<'_>) -> Result<(), LlmError> {
         if let Some(error) = data.get("error").filter(|error| !error.is_null()) {
-            return Err(LlmError::from_stream(
-                error["type"].as_str().or(error["code"].as_str()).unwrap_or_default(),
-                error["message"].as_str().unwrap_or_default(),
-            ));
+            let code = crate::error::json_error_code(&error["type"])
+                .or_else(|| crate::error::json_error_code(&error["code"]))
+                .unwrap_or_default();
+            return Err(LlmError::from_stream(&code, error["message"].as_str().unwrap_or_default()));
         }
         if let Some(usage) = data.get("usage").filter(|usage| usage.is_object()) {
             let prompt = usage["prompt_tokens"].as_u64().unwrap_or(0);

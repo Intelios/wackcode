@@ -534,7 +534,10 @@ impl ChatSession {
         self.editing = None;
         self.rewind_card = None;
         self.resend = None;
-        let from = self.conversation.entries.len();
+        let from = match &job {
+            Job::Resume => self.conversation.entries.len().saturating_sub(1),
+            _ => self.conversation.entries.len(),
+        };
         let compacting = matches!(job, Job::Compact(_));
         let started_before = self.conversation.started.len();
         match &job {
@@ -546,6 +549,7 @@ impl ChatSession {
             }
             Job::Compact(_) => self.conversation.begin_compaction(),
             Job::Wake => self.conversation.wake(now_millis()),
+            Job::Resume => self.conversation.resume(now_millis()),
         }
         if self.conversation.started.len() != started_before {
             // The message just sent started a suggested task: its card on the earlier turn
@@ -720,6 +724,30 @@ impl ChatSession {
             self.close_question(cx);
         }
         cx.notify();
+    }
+
+    /// Skips the current auto-retry backoff wait so the next attempt fires right away.
+    pub fn retry_now(&mut self, cx: &mut Context<Self>) {
+        if let Some(run) = &self.run {
+            run.control.retry_now();
+            if let Some(Entry::Turn(turn)) = self.conversation.entries.last_mut()
+                && let Some(retry) = &mut turn.retrying
+            {
+                retry.wait_ms = 0;
+            }
+            self.refresh_from(self.conversation.entries.len().saturating_sub(1));
+            cx.notify();
+        }
+    }
+
+    /// Whether the latest turn ended with a failure and can be resumed in place.
+    pub fn can_resume_failed(&self) -> bool {
+        !self.running()
+            && !self.rewinding
+            && matches!(
+                self.conversation.entries.last(),
+                Some(Entry::Turn(turn)) if matches!(turn.end, Some(crate::conversation::TurnEnd::Failed(_)))
+            )
     }
 
     /// The agent asked: shows the card, and gives it focus.
@@ -1316,17 +1344,22 @@ impl ChatSession {
     }
 
     /// A beat of the run's clock: each second the live turn is rebuilt, so its times move;
-    /// between, only a live thought's clock (drawn from the time itself) needs a redraw.
+    /// between, a live thought's clock or an active retry progress bar redraws cleanly.
     fn tick(&mut self, second: bool, cx: &mut Context<Self>) {
         if self.run.is_none() || self.compacting() {
             return;
         }
-        if second {
+        if second || (self.retrying_now() && !cx.reduce_motion()) {
             self.refresh_from(self.conversation.entries.len().saturating_sub(1));
             cx.notify();
         } else if self.thinking_now() {
             cx.notify();
         }
+    }
+
+    /// The live turn is currently counting down an automatic retry backoff wait.
+    fn retrying_now(&self) -> bool {
+        matches!(self.conversation.entries.last(), Some(Entry::Turn(turn)) if turn.live && turn.retrying.is_some())
     }
 
     /// The model is having a thought, whose clock counts tenths.
@@ -1356,7 +1389,7 @@ impl ChatSession {
     /// Entry `index`'s items, appended to `items`.
     fn build_entry(&mut self, index: usize, now: u64, items: &mut Vec<Item>) {
         if self.chat_area {
-            crate::chat_transcript::entry_items(&self.conversation, index, &self.cwd, &self.open, &mut self.cache, items);
+            crate::chat_transcript::entry_items(&self.conversation, index, &self.cwd, &self.open, now, &mut self.cache, items);
         } else {
             work::entry_items(&self.conversation, index, &self.cwd, &self.open, now, &mut self.cache, items);
         }

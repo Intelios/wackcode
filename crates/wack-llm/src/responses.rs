@@ -173,16 +173,16 @@ impl Decoder {
             "response.completed" | "response.incomplete" => self.finished = Some(data["response"].clone()),
             "response.failed" => {
                 let error = &data["response"]["error"];
-                return Err(LlmError::from_stream(
-                    error["code"].as_str().unwrap_or_default(),
-                    error["message"].as_str().unwrap_or_default(),
-                ));
+                let code = crate::error::json_error_code(&error["code"])
+                    .or_else(|| crate::error::json_error_code(&error["type"]))
+                    .unwrap_or_default();
+                return Err(LlmError::from_stream(&code, error["message"].as_str().unwrap_or_default()));
             }
             "error" => {
-                return Err(LlmError::from_stream(
-                    data["code"].as_str().unwrap_or_default(),
-                    data["message"].as_str().unwrap_or_default(),
-                ));
+                let code = crate::error::json_error_code(&data["code"])
+                    .or_else(|| crate::error::json_error_code(&data["type"]))
+                    .unwrap_or_default();
+                return Err(LlmError::from_stream(&code, data["message"].as_str().unwrap_or_default()));
             }
             _ => {}
         }

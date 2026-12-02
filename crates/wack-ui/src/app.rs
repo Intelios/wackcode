@@ -2132,14 +2132,23 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn add_project(&mut self, path: &Path, cx: &mut Context<Self>) {
-        match self.store.add_project(path) {
-            Ok(project) => self.select(Selection::NewChat(project.id), cx),
+    /// Folders picked in the "Add" panel: each becomes a project (or is the one it already is),
+    /// saved in one go, and the first picked folder's project takes the New Chat screen. Folders
+    /// that could not be opened are named in a notice and never spoil the rest.
+    pub fn add_projects(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        match self.store.add_projects(paths) {
+            Ok(summary) => {
+                let (lands, notice) = added_outcome(&summary.projects, &summary.failures);
+                if let Some(project) = lands {
+                    self.select(Selection::NewChat(project), cx);
+                }
+                self.notice = notice;
+            }
             Err(message) => {
                 self.notice = Some(message.into());
-                cx.notify();
             }
         }
+        cx.notify();
     }
 
     pub fn toggle_project(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -5316,6 +5325,19 @@ pub fn shown_path(path: &Path) -> String {
     }
 }
 
+/// What adding folders comes to on screen: the New Chat screen moves to the first picked
+/// folder's project, and folders that could not open are named in a notice — one as it was
+/// told, several as a summary of the first.
+fn added_outcome(projects: &[Project], failures: &[String]) -> (Option<String>, Option<SharedString>) {
+    let lands = projects.first().map(|project| project.id.clone());
+    let notice = match failures {
+        [] => None,
+        [one] => Some(one.clone().into()),
+        [first, ..] => Some(format!("Some folders could not be added: {} (and {} more).", first, failures.len() - 1).into()),
+    };
+    (lands, notice)
+}
+
 // -------------------------------------------------------------------------------------------------
 // Rewinding, editing and retrying the user's messages (`rewind.rs` draws them; the engine's
 // `wack_core::rewind` does the work, off the UI thread)
@@ -6954,5 +6976,34 @@ mod tests {
         assert_eq!(shown_path(&home.join("Documents/x")), "~/Documents/x");
         assert_eq!(shown_path(&home), "~");
         assert_eq!(shown_path(Path::new("/opt/elsewhere")), "/opt/elsewhere");
+    }
+
+    #[test]
+    fn adding_folders_lands_on_the_first_and_names_what_failed() {
+        let project = |id: &str| Project {
+            id: id.into(),
+            path: PathBuf::from(format!("/{id}")),
+            name: id.into(),
+            pinned: false,
+            build_command: None,
+            run_command: None,
+        };
+
+        let (lands, notice) = added_outcome(&[project("alpha"), project("beta")], &[]);
+        assert_eq!(lands.as_deref(), Some("alpha"), "the first picked folder's project");
+        assert!(notice.is_none(), "nothing failed, nothing said");
+
+        let (lands, notice) = added_outcome(&[], &["Could not open /gone: missing.".into()]);
+        assert_eq!(lands, None);
+        assert_eq!(notice.unwrap().to_string(), "Could not open /gone: missing.", "one failure is named as it was told");
+
+        let (lands, notice) =
+            added_outcome(&[project("alpha")], &["first is not a folder.".into(), "second is not a folder.".into()]);
+        assert_eq!(lands.as_deref(), Some("alpha"), "the good folder still takes the screen");
+        assert_eq!(
+            notice.unwrap().to_string(),
+            "Some folders could not be added: first is not a folder. (and 1 more).",
+            "several failures are summarised"
+        );
     }
 }

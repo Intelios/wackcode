@@ -705,6 +705,15 @@ pub struct RecoverySummary {
     pub projects: usize,
 }
 
+/// What [`Store::add_projects`] made of the picked folders: the project each openable folder
+/// came to (new or already listed), in pick order, and a sentence for each folder that could not
+/// be opened.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AddProjectsSummary {
+    pub projects: Vec<Project>,
+    pub failures: Vec<String>,
+}
+
 enum StateRead {
     Ok(Box<State>, Vec<u8>),
     ParseError(String),
@@ -1342,6 +1351,36 @@ impl Store {
 
     /// Adds a folder as a project, or returns the project it already is.
     pub fn add_project(&mut self, path: &Path) -> Result<Project, String> {
+        let (project, new) = self.resolve_project(path)?;
+        if new {
+            self.save()?;
+        }
+        Ok(project)
+    }
+
+    /// Adds every folder in one go and saves once. A folder that cannot be opened lands in the
+    /// summary's failures and never stops the rest; `Err` is the save refusing to write.
+    pub fn add_projects(&mut self, paths: &[PathBuf]) -> Result<AddProjectsSummary, String> {
+        let mut summary = AddProjectsSummary { projects: Vec::new(), failures: Vec::new() };
+        let mut changed = false;
+        for path in paths {
+            match self.resolve_project(path) {
+                Ok((project, new)) => {
+                    changed |= new;
+                    summary.projects.push(project);
+                }
+                Err(message) => summary.failures.push(message),
+            }
+        }
+        if changed {
+            self.save()?;
+        }
+        Ok(summary)
+    }
+
+    /// Canonicalizes and checks one folder and takes on its project, new or already listed.
+    /// Nothing is saved; the flag tells whether the list grew.
+    fn resolve_project(&mut self, path: &Path) -> Result<(Project, bool), String> {
         let path = path
             .canonicalize()
             .map_err(|error| format!("Could not open {}: {error}", path.display()))?;
@@ -1354,7 +1393,7 @@ impl Store {
             .iter()
             .find(|project| project.path == path)
         {
-            return Ok(existing.clone());
+            return Ok((existing.clone(), false));
         }
         let name = path
             .file_name()
@@ -1369,8 +1408,7 @@ impl Store {
             run_command: None,
         };
         self.state.projects.push(project.clone());
-        self.save()?;
-        Ok(project)
+        Ok((project, true))
     }
 
     /// Takes a project and its chats off the list. Their session files stay on disk.
@@ -2426,6 +2464,86 @@ mod tests {
         store.remove_project(&project.id).unwrap();
         assert!(store.projects().is_empty());
         assert!(store.chat(&first.id).is_none());
+    }
+
+    #[test]
+    fn folders_picked_together_are_added_and_persisted() {
+        let folder = tempfile::tempdir().unwrap();
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let third = tempfile::tempdir().unwrap();
+        let mut store = Store::open(folder.path()).unwrap();
+        let picked = [first.path(), second.path(), third.path()].map(PathBuf::from);
+
+        let summary = store.add_projects(&picked).unwrap();
+        assert!(summary.failures.is_empty());
+        assert_eq!(
+            summary.projects.iter().map(|project| project.path.clone()).collect::<Vec<_>>(),
+            picked.iter().map(|path| path.canonicalize().unwrap()).collect::<Vec<_>>(),
+            "one project per folder, in pick order"
+        );
+        assert_eq!(store.projects().len(), 3);
+
+        let reopened = Store::open(folder.path()).unwrap();
+        assert_eq!(reopened.projects().len(), 3, "the batch is saved");
+    }
+
+    #[test]
+    fn a_batch_adds_a_folder_it_already_has_only_once() {
+        let folder = tempfile::tempdir().unwrap();
+        let known = tempfile::tempdir().unwrap();
+        let fresh = tempfile::tempdir().unwrap();
+        let mut store = Store::open(folder.path()).unwrap();
+        let existing = store.add_project(known.path()).unwrap();
+
+        let summary = store
+            .add_projects(&[known.path().into(), fresh.path().into(), fresh.path().join(".")])
+            .unwrap();
+        assert!(summary.failures.is_empty());
+        assert_eq!(summary.projects.len(), 3, "one entry per picked folder");
+        assert_eq!(summary.projects[0].id, existing.id, "the known folder keeps its project");
+        assert_eq!(summary.projects[1].id, summary.projects[2].id, "both spellings are one project");
+        assert_eq!(store.projects().len(), 2, "only the fresh folder is new");
+
+        let reopened = Store::open(folder.path()).unwrap();
+        assert_eq!(reopened.projects().len(), 2);
+    }
+
+    #[test]
+    fn one_bad_folder_does_not_spoil_the_batch() {
+        let folder = tempfile::tempdir().unwrap();
+        let good = tempfile::tempdir().unwrap();
+        let file = tempfile::tempdir().unwrap();
+        let plain = file.path().join("plain.txt");
+        fs::write(&plain, "not a folder").unwrap();
+        let mut store = Store::open(folder.path()).unwrap();
+
+        let summary = store
+            .add_projects(&[good.path().into(), file.path().join("missing"), plain])
+            .unwrap();
+        assert_eq!(summary.projects.len(), 1, "the good folder is added all the same");
+        assert_eq!(summary.projects[0].path, good.path().canonicalize().unwrap());
+        assert_eq!(summary.failures.len(), 2, "both bad folders are named");
+        assert!(summary.failures[0].contains("Could not open"), "{}", summary.failures[0]);
+        assert!(summary.failures[1].contains("is not a folder"), "{}", summary.failures[1]);
+
+        let reopened = Store::open(folder.path()).unwrap();
+        assert_eq!(reopened.projects().len(), 1, "the good folder is saved");
+    }
+
+    #[test]
+    fn a_batch_of_only_bad_folders_reports_them_without_failing() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut store = Store::open(folder.path()).unwrap();
+
+        let summary = store
+            .add_projects(&[folder.path().join("missing-a"), folder.path().join("missing-b")])
+            .unwrap();
+        assert!(summary.projects.is_empty());
+        assert_eq!(summary.failures.len(), 2, "each bad folder is named");
+
+        let reopened = Store::open(folder.path()).unwrap();
+        assert!(reopened.projects().is_empty(), "nothing new, nothing saved");
     }
 
     #[test]

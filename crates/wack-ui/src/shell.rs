@@ -544,14 +544,14 @@ impl Shell {
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
-            multiple: false,
+            multiple: true,
             prompt: Some("Add".into()),
         });
         cx.spawn(async move |_, cx| {
             if let Ok(Ok(Some(paths))) = paths.await
-                && let Some(path) = paths.into_iter().next()
+                && !paths.is_empty()
             {
-                app.update(cx, |app, cx| app.add_project(&path, cx));
+                app.update(cx, |app, cx| app.add_projects(&paths, cx));
             }
         })
         .detach();

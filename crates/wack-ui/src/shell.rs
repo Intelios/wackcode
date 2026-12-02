@@ -50,7 +50,7 @@ use crate::{
         ClosePaneId, CloseSettings, CloseTab, Compact, DeleteChat, DiscardConnection, EditConnection, ToggleConnectionKey, EqualizeSplit, FocusNext, FocusPrevious, MovePane, AddModelRow, RemoveModelRow, SaveCommandEditor, SaveConnection,
         CloseModelSuggestions, RefreshCatalog, FetchModels, TickAllFetched, AddFetchedModels, CloseFetchedModels, PickModelSuggestion, ToggleFetchedModel,
         NewChat, NewChatIn, SelectDraft, CloseDraft, NewTerminal, NewTerminalWith, TogglePaneMenu, ClosePaneMenu, HideSidePanel, ToggleSidePanel, RevealProject, OpenPaneKind, NextTab, OpenEffortMenu, OpenModelMenu, OpenSettings,
-        OpenSettingsSection, PinProject, PreviousTab, RemoveConnection, RemovePicture, ShowCommandOutput, ShowPicture, ShuffleBackdrop, ToggleBackdropShuffle, ToggleModelLogos, RemoveProject, ResetDockSize,
+        OpenSettingsSection, PinProject, PreviousTab, RecoverFresh, RemoveConnection, RemovePicture, ShowCommandOutput, ShowPicture, ShuffleBackdrop, ToggleBackdropShuffle, ToggleModelLogos, RemoveProject, ResetDockSize,
         PickCommand, RetryWorkspaceFiles, SelectChat, Send, Stop, StopCommand, MoveToBackground, ToggleTasks, ToggleTasksPane, StopTask, ShowTask, ToggleAgentsPane, ShowTeam, ToggleBrowserPane, ToggleCanvasPane, ShowCanvas, WriteInComposer, ShowAgent, StopAgent, ShowChanges, ToggleChanges, ToggleProject, ToggleSidebar, ToggleTerminal, TriggerProjectCommand, Unqueue,
         ToggleAutoTitles, ToggleTitleModels, ChooseTitleModel, ToggleStepSummaries, ToggleSummaryModels, ChooseSummaryModel, RenameChat, RenameChatAt, CancelRename, ToggleProjectPicker, CloseProjectPicker, ChooseNewChatProject, OpenChatMenu, CloseChatMenu, ChatMenuPick, ChatPick, OpenPromptMenu, ClosePromptMenu, CopyPrompt, EditPrompt, CancelEdit, SendEdit, RewindPrompt, RetryPrompt, CancelRewind, ToggleRewindFile, ToggleRewindFiles, ConfirmRewind, UndoRewind, ToggleModelReasoning, ToggleModelRow, ToggleModelVision, AttachPictures, AttachFiles, AttachTerminalSelection, RemoveAttachment, InsertFile, RemoveFile, SteerQueued, RemoveQueued, OpenPicture, ClosePicture, StepPicture,
         StartSuggestion, DismissSuggestion, CopySuggestion, OpenChat,
@@ -159,6 +159,12 @@ pub enum Body {
     Live(Entity<ChatSession>, ListState),
 }
 
+#[derive(Clone, Debug)]
+pub struct FailedData {
+    pub message: SharedString,
+    pub damage: Option<wack_core::StoreDamage>,
+}
+
 #[derive(Clone)]
 pub enum Screen {
     /// No project yet: the first launch.
@@ -171,13 +177,13 @@ pub enum Screen {
     /// Boxed: the page's data is far larger than any other screen's.
     Settings(Box<SettingsData>),
     /// The data folder could not be opened.
-    Failed(SharedString),
+    Failed(FailedData),
 }
 
 enum Source {
     Live(Entity<AppState>),
     Fixed(Box<(SidebarData, Screen, StripData)>),
-    Failed(SharedString),
+    Failed(FailedData),
 }
 
 pub struct Shell {
@@ -295,7 +301,10 @@ impl Shell {
                 cx.observe(&app, |_, _, cx| cx.notify()).detach();
                 Source::Live(app)
             }
-            Err(message) => Source::Failed(message.into()),
+            Err(message) => Source::Failed(FailedData {
+                message: message.into(),
+                damage: AppState::inspect_store_damage(),
+            }),
         };
         motion::follow_system(cx);
         crate::browser::attach(window, cx);
@@ -479,6 +488,33 @@ impl Shell {
         match self.app()?.read(cx).selection() {
             Selection::Chat(id) => Some(id.clone()),
             _ => None,
+        }
+    }
+
+    fn recover_fresh(&mut self, _: &RecoverFresh, _: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.source, Source::Failed(_)) {
+            return;
+        }
+        match AppState::recover_store() {
+            Ok((store, summary)) => {
+                let notice = recovery_notice(summary);
+                let app = cx.new(|cx| {
+                    let mut app = AppState::new(store, cx);
+                    app.notice = Some(notice.into());
+                    app
+                });
+                cx.observe(&app, |_, _, cx| cx.notify()).detach();
+                self.source = Source::Live(app);
+                self.focused = None;
+                cx.notify();
+            }
+            Err(message) => {
+                self.source = Source::Failed(FailedData {
+                    message: message.into(),
+                    damage: AppState::inspect_store_damage(),
+                });
+                cx.notify();
+            }
         }
     }
 
@@ -1051,7 +1087,7 @@ impl Render for Shell {
         let (sidebar_data, screen, strip) = match &self.source {
             Source::Live(app) => live_view(app.read(cx), cx),
             Source::Fixed(fixed) => fixed.as_ref().clone(),
-            Source::Failed(message) => (SidebarData::default(), Screen::Failed(message.clone()), StripData::default()),
+            Source::Failed(data) => (SidebarData::default(), Screen::Failed(data.clone()), StripData::default()),
         };
         self.paddle(&sidebar_data, cx);
         // A chat's right-click menu, over everything.
@@ -1419,7 +1455,7 @@ impl Render for Shell {
                         .into_any_element(),
                 )
             }
-            Screen::Failed(message) => (div(), failed(message, &theme).into_any_element()),
+            Screen::Failed(data) => (div(), failed(data, &theme).into_any_element()),
         };
         let body = if droppable { drop_zone(body, &theme).into_any_element() } else { body };
         // With the sidebar away, the strip makes room for the traffic lights and offers it back,
@@ -1560,6 +1596,7 @@ impl Render for Shell {
                     shell.with_app(cx, |app, cx| app.new_chat(Some(project), cx));
                 }))
                 .on_action(cx.listener(Self::add_folder))
+                .on_action(cx.listener(Self::recover_fresh))
                 .on_action(cx.listener(|shell, _: &OpenSettings, _, cx| {
                     shell.with_app(cx, |app, cx| app.select(Selection::Settings, cx))
                 }))
@@ -4538,7 +4575,75 @@ impl RenderOnce for JumpPill {
     }
 }
 
-fn failed(message: SharedString, theme: &Theme) -> impl IntoElement {
+fn recovery_notice(summary: wack_core::RecoverySummary) -> String {
+    let chat_word = if summary.chats == 1 { "chat" } else { "chats" };
+    let project_word = if summary.projects == 1 { "project" } else { "projects" };
+    match (summary.state_reset, summary.secrets_reset) {
+        (true, true) if summary.chats > 0 => format!(
+            "Started fresh and re-adopted {} {chat_word} across {} {project_word}. Damaged files were kept aside; re-add your providers in Settings › Providers.",
+            summary.chats, summary.projects
+        ),
+        (true, true) => {
+            "Started fresh with new settings and credentials. Damaged files were kept aside in your data folder.".to_string()
+        }
+        (true, false) if summary.chats > 0 && summary.projects > 0 => format!(
+            "Started fresh and re-adopted {} {chat_word} across {} {project_word}. A copy of the damaged settings file was kept aside.",
+            summary.chats, summary.projects
+        ),
+        (true, false) if summary.chats > 0 => format!(
+            "Started fresh and re-adopted {} {chat_word}. A copy of the damaged settings file was kept aside.",
+            summary.chats
+        ),
+        (true, false) => "Started fresh with new settings. A copy of the damaged settings file was kept aside.".to_string(),
+        (false, true) => {
+            "Started fresh with a new credentials file; your projects, chats and settings are intact. Re-enter your API keys in Settings › Providers."
+                .to_string()
+        }
+        (false, false) => "WackCode recovered your data folder.".to_string(),
+    }
+}
+
+fn failed(data: FailedData, theme: &Theme) -> impl IntoElement {
+    let Some(damage) = data.damage else {
+        return centred(
+            div()
+                .max_w(px(WELCOME_WIDTH))
+                .flex()
+                .flex_col()
+                .items_center()
+                .child(kicker("WackCode could not start", theme))
+                .child(div().pt(px(10.)).text_center().typography(Type::Body).text_color(theme.text_soft).child(data.message)),
+        );
+    };
+    let headline = match (damage.state, damage.secrets) {
+        (true, true) => "Your settings and credentials are damaged.",
+        (true, false) => "Your settings file is damaged.",
+        (false, true) => "Your credentials file is damaged.",
+        (false, false) => "Your data folder could not be read.",
+    };
+    let explanation: SharedString = match (damage.state, damage.secrets) {
+        (true, _) if damage.sessions > 0 => {
+            let noun = if damage.sessions == 1 { "chat" } else { "chats" };
+            format!(
+                "Start fresh to keep the damaged file aside and re-adopt your {} saved {noun} from disk. \
+                 You will need to re-add your provider connections and preferences.",
+                damage.sessions
+            )
+            .into()
+        }
+        (true, _) => "Start fresh to keep the damaged file aside and open WackCode with default settings.".into(),
+        (false, true) => {
+            "Your projects, chats and settings are intact. Start fresh to keep the damaged credentials file \
+             aside, then re-enter your API keys in Settings › Providers."
+                .into()
+        }
+        (false, false) => "Start fresh to reset the damaged file and open WackCode.".into(),
+    };
+    let button_label = if damage.state && damage.sessions > 0 {
+        "Start fresh & recover chats"
+    } else {
+        "Start fresh"
+    };
     centred(
         div()
             .max_w(px(WELCOME_WIDTH))
@@ -4546,7 +4651,42 @@ fn failed(message: SharedString, theme: &Theme) -> impl IntoElement {
             .flex_col()
             .items_center()
             .child(kicker("WackCode could not start", theme))
-            .child(div().pt(px(10.)).text_center().typography(Type::Body).text_color(theme.text_soft).child(message)),
+            .child(div().pt(px(10.)).child(display_line(headline.into(), false, theme)))
+            .child(
+                div()
+                    .pt(px(14.))
+                    .text_center()
+                    .typography(Type::Body)
+                    .text_color(theme.text_soft)
+                    .child(explanation),
+            )
+            .child(
+                div().pt(px(28.)).child(
+                    div()
+                        .id("recover-fresh-button")
+                        .h(px(34.))
+                        .px(px(16.))
+                        .rounded(px(9.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .bg(theme.accent_fill())
+                        .hover(|button| button.bg(theme.accent_fill_hover()))
+                        .cursor_pointer()
+                        .on_click(|_, window, cx| window.dispatch_action(Box::new(RecoverFresh), cx))
+                        .child(Icon::Reload.view(px(15.), theme.on_accent))
+                        .child(div().typography(Type::UiStrong).text_color(theme.on_accent).child(button_label))
+                        .tag("recover-fresh-button"),
+                ),
+            )
+            .child(
+                div()
+                    .pt(px(18.))
+                    .text_center()
+                    .typography(Type::Small)
+                    .text_color(theme.text_faint)
+                    .child(data.message),
+            ),
     )
 }
 

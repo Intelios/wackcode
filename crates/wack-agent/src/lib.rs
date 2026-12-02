@@ -39,7 +39,10 @@ pub use commands::CommandUse;
 pub use plan::AgentMode;
 pub use prompt::PromptOverrides;
 pub use registry::{Registry, TOOL_SEARCH};
-pub use session::{FilesUndo, HistoryEntry, Note, PromptCheckpoint, RewindUndo, Session, history, history_with_spend, prompt_checkpoint, rewind, unrewind};
+pub use session::{
+    FilesUndo, HistoryEntry, Note, PromptCheckpoint, RewindUndo, Session, SessionSummary, history, history_with_spend,
+    prompt_checkpoint, rewind, summarize, unrewind,
+};
 pub use tasks::{Tasks, SECRET_ENV};
 pub use tool::{Loading, Seen, Tool, ToolContext, ToolOutput, ToolSpec, User};
 pub use usage::{CallOutcome, ModelCall, Purpose, Recorder};

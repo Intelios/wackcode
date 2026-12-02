@@ -413,6 +413,19 @@ impl AppState {
         Ok(store)
     }
 
+    /// Inspects whether the default data folder failed to open due to damaged JSON files.
+    pub fn inspect_store_damage() -> Option<wack_core::StoreDamage> {
+        Store::default_folder().ok().and_then(|folder| Store::inspect_damage(&folder))
+    }
+
+    /// Recovers the default data folder by quarantining damaged settings/credentials files and
+    /// re-adopting saved chat sessions, then claims the folder for the app.
+    pub fn recover_store() -> Result<(Store, wack_core::RecoverySummary), String> {
+        let (mut store, summary) = Store::recover_fresh(&Store::default_folder()?)?;
+        store.claim_for_app();
+        Ok((store, summary))
+    }
+
     pub fn new(mut store: Store, cx: &mut Context<Self>) -> Self {
         // Shuffle-on-open: rotate the backdrop before applying the theme so the window's first
         // frame already wears the picture and theme this launch picked.

@@ -657,6 +657,61 @@ pub fn history_with_spend(path: &Path) -> Result<(Vec<HistoryEntry>, Usage), Str
     Ok((entries, spend))
 }
 
+/// What a session file alone knows about its chat: where it worked, when it started and was last
+/// touched, and its first user message. Read-only, used when re-adopting `sessions/*.jsonl` after
+/// `state.json` recovery.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionSummary {
+    pub cwd: PathBuf,
+    pub created_ms: u64,
+    pub updated_ms: u64,
+    pub first_prompt: Option<String>,
+}
+
+/// Reads a session file's header, timestamps and first user prompt without modifying the file.
+pub fn summarize(path: &Path) -> Result<SessionSummary, String> {
+    let (lines, _) = read_lines(path)?;
+    let mut iter = lines.into_iter();
+    let Some(Entry::Meta { version, cwd, created }) = iter.next() else {
+        return Err("This file is not a WackCode session.".to_string());
+    };
+    if version > VERSION {
+        return Err("This session was written by a newer version of WackCode.".to_string());
+    }
+    let rest: Vec<Entry> = iter.collect();
+    let latest_at = rest
+        .iter()
+        .filter_map(|entry| match entry {
+            Entry::Message { at, .. } => *at,
+            _ => None,
+        })
+        .max();
+    let standing_entries = standing(rest).entries;
+    let first_prompt = standing_entries.iter().find_map(|entry| {
+        if !is_prompt(entry) {
+            return None;
+        }
+        let Entry::Message { message, command, .. } = entry else {
+            return None;
+        };
+        let text = match command {
+            Some(cmd) if cmd.args.trim().is_empty() => format!("/{}", cmd.name),
+            Some(cmd) => format!("/{} {}", cmd.name, cmd.args.trim()),
+            None => message.text(),
+        };
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    });
+    let created_ms = created.saturating_mul(1000);
+    let mtime_ms = std::fs::metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis() as u64);
+    let updated_ms = latest_at.or(mtime_ms).unwrap_or(created_ms).max(created_ms);
+    Ok(SessionSummary { cwd, created_ms, updated_ms, first_prompt })
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -688,6 +743,12 @@ mod tests {
         assert_eq!(session.context_tokens(), 115);
         assert_eq!(session.cwd(), folder.path());
         assert!(Session::create(&path, folder.path()).is_err(), "an existing session is never overwritten");
+
+        let summary = summarize(&path).unwrap();
+        assert_eq!(summary.cwd, folder.path());
+        assert_eq!(summary.first_prompt.as_deref(), Some("hello"));
+        assert!(summary.created_ms > 0);
+        assert!(summary.updated_ms >= summary.created_ms);
     }
 
     #[test]

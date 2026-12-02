@@ -32,6 +32,8 @@ actions!(
         ArchiveCurrentChat,
         /// Pick a folder to add as a project.
         AddFolder,
+        /// Start fresh after a damaged settings or credentials file refused to open, re-adopting saved sessions.
+        RecoverFresh,
         /// The New Chat screen's project name: opens or closes the list of projects under it.
         ToggleProjectPicker,
         CloseProjectPicker,

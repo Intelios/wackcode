@@ -46,6 +46,23 @@ pub fn all() -> Vec<Scene> {
             },
         },
         Scene {
+            name: "startup-recovery",
+            description: "Startup failure when state.json is damaged with saved chat sessions on disk, offering a fresh start that re-adopts them.",
+            size: WINDOW,
+            build: |_, cx| {
+                cx.new(|_| {
+                    Shell::showing(
+                        Default::default(),
+                        Screen::Failed(crate::shell::FailedData {
+                            message: "WackCode's settings file is damaged: EOF while parsing a value at line 1 column 0".into(),
+                            damage: Some(wack_core::StoreDamage { state: true, secrets: false, sessions: 14 }),
+                        }),
+                    )
+                })
+                .into()
+            },
+        },
+        Scene {
             name: "new-chat-project-picker",
             description: "The new-chat screen with its project list open under the project's name: pinned first, the current one ticked, Add project… at the foot.",
             size: WINDOW,

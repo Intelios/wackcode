@@ -5,12 +5,14 @@
 //! when the user asks to see it in Settings › Providers, by `Store::reveal_connection_key`.
 //!
 //! A chat's conversation is its session file (`sessions/<file>`); `state.json` holds only what
-//! the sidebar needs to list it. Every change is saved at once, written whole and renamed into
-//! place, so a crash leaves the old file or the new one, never half of either.
+//! the sidebar needs to list it. Every change is saved at once, written whole to a temp file,
+//! fsynced, backed up as `state.json.bak`, renamed into place, and its directory fsynced, so a
+//! crash or power loss leaves a valid file (or its backup), never a half-written one.
 
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
+    io::Write,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -580,6 +582,308 @@ fn lock_file(folder: &Path, kind: libc::c_int) -> Result<Option<fs::File>, std::
     if error.raw_os_error() == Some(libc::EWOULDBLOCK) { Ok(None) } else { Err(error) }
 }
 
+/// Writes `bytes` to a sibling temp file, fsyncs it, optionally keeps the existing file as
+/// `<name>.bak`, atomically renames the temp file into place, and fsyncs the parent directory.
+pub(crate) fn write_durable(path: &Path, bytes: &[u8], mode: Option<u32>, keep_backup: bool) -> std::io::Result<()> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing file name"))?;
+    let temporary = path.with_file_name(format!("{name}.tmp"));
+    let _ = fs::remove_file(&temporary);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    if let Some(mode) = mode {
+        options.mode(mode);
+    }
+    let write_result = options.open(&temporary).and_then(|mut file| {
+        file.write_all(bytes)?;
+        file.sync_all()
+    });
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    if keep_backup && path.exists() {
+        let backup = path.with_file_name(format!("{name}.bak"));
+        let backup_tmp = path.with_file_name(format!("{name}.bak.tmp"));
+        let _ = fs::remove_file(&backup_tmp);
+        if fs::hard_link(path, &backup_tmp).is_err() {
+            let previous = fs::read(path)?;
+            let mut bak_options = fs::OpenOptions::new();
+            bak_options.write(true).create_new(true);
+            if let Some(mode) = mode {
+                bak_options.mode(mode);
+            }
+            let copy_result = bak_options.open(&backup_tmp).and_then(|mut file| {
+                file.write_all(&previous)?;
+                file.sync_all()
+            });
+            if let Err(error) = copy_result {
+                let _ = fs::remove_file(&backup_tmp);
+                let _ = fs::remove_file(&temporary);
+                return Err(error);
+            }
+        }
+        if let Err(error) = fs::rename(&backup_tmp, &backup) {
+            let _ = fs::remove_file(&backup_tmp);
+            let _ = fs::remove_file(&temporary);
+            return Err(error);
+        }
+        if let Some(mode) = mode {
+            let _ = fs::set_permissions(&backup, fs::Permissions::from_mode(mode));
+        }
+    }
+    if let Err(error) = fs::rename(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    if let Some(parent) = path.parent() {
+        sync_dir(parent)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    fs::File::open(dir)?.sync_all()
+}
+
+/// Moves a damaged file aside to `<name>.damaged-<stamp>`, preserving permissions if requested.
+pub(crate) fn quarantine_file(path: &Path, stamp: u64, mode: Option<u32>) -> std::io::Result<PathBuf> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing file name"))?;
+    let mut dest = path.with_file_name(format!("{name}.damaged-{stamp}"));
+    let mut suffix = 1u32;
+    while dest.exists() {
+        dest = path.with_file_name(format!("{name}.damaged-{stamp}-{suffix}"));
+        suffix += 1;
+    }
+    if let Some(mode) = mode {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    }
+    fs::rename(path, &dest)?;
+    if let Some(mode) = mode {
+        let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(mode));
+    }
+    Ok(dest)
+}
+
+/// What failed to parse when [`Store::open`] refused a data folder, and how many saved chat
+/// sessions on disk can be re-adopted by [`Store::recover_fresh`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoreDamage {
+    pub state: bool,
+    pub secrets: bool,
+    pub sessions: usize,
+}
+
+/// What [`Store::recover_fresh`] reset and re-adopted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecoverySummary {
+    pub state_reset: bool,
+    pub secrets_reset: bool,
+    pub chats: usize,
+    pub projects: usize,
+}
+
+enum StateRead {
+    Ok(Box<State>, Vec<u8>),
+    ParseError(String),
+    IoError(String),
+}
+
+fn read_state_file(path: &Path) -> StateRead {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => return StateRead::IoError(format!("Could not read WackCode's settings: {error}")),
+    };
+    match serde_json::from_slice::<State>(&bytes) {
+        Ok(state) => StateRead::Ok(Box::new(state), bytes),
+        Err(error) => StateRead::ParseError(format!("WackCode's settings file is damaged: {error}")),
+    }
+}
+
+fn load_state_with_backup(folder: &Path) -> Result<State, String> {
+    let path = folder.join("state.json");
+    let backup = folder.join("state.json.bak");
+    if path.exists() {
+        match read_state_file(&path) {
+            StateRead::Ok(state, _) => Ok(*state),
+            StateRead::IoError(error) => Err(error),
+            StateRead::ParseError(error) => {
+                if backup.exists() {
+                    match read_state_file(&backup) {
+                        StateRead::Ok(state, raw) => {
+                            // Heal the primary file without overwriting the valid backup.
+                            let _ = write_durable(&path, &raw, None, false);
+                            Ok(*state)
+                        }
+                        StateRead::IoError(bak_error) => Err(bak_error),
+                        StateRead::ParseError(_) => Err(error),
+                    }
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    } else if backup.exists() {
+        match read_state_file(&backup) {
+            StateRead::Ok(state, raw) => {
+                let _ = write_durable(&path, &raw, None, false);
+                Ok(*state)
+            }
+            StateRead::IoError(error) => Err(error),
+            StateRead::ParseError(error) => Err(error),
+        }
+    } else {
+        Ok(State::default())
+    }
+}
+
+fn is_state_damaged(folder: &Path) -> bool {
+    let path = folder.join("state.json");
+    let backup = folder.join("state.json.bak");
+    if path.exists() {
+        match read_state_file(&path) {
+            StateRead::Ok(_, _) | StateRead::IoError(_) => false,
+            StateRead::ParseError(_) => {
+                !backup.exists() || matches!(read_state_file(&backup), StateRead::ParseError(_))
+            }
+        }
+    } else if backup.exists() {
+        matches!(read_state_file(&backup), StateRead::ParseError(_))
+    } else {
+        false
+    }
+}
+
+fn session_files(folder: &Path) -> Vec<(String, String, PathBuf)> {
+    let sessions_dir = folder.join("sessions");
+    let Ok(entries) = fs::read_dir(&sessions_dir) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let (Some(stem), Some(file_name)) = (
+            path.file_stem().and_then(|s| s.to_str()),
+            path.file_name().and_then(|s| s.to_str()),
+        ) else {
+            continue;
+        };
+        if stem.is_empty() {
+            continue;
+        }
+        found.push((stem.to_string(), file_name.to_string(), path));
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found
+}
+
+fn is_in_scratch(folder: &Path, cwd: &Path) -> bool {
+    let scratch = folder.join("scratch");
+    if cwd.starts_with(&scratch) {
+        return true;
+    }
+    if let (Ok(canon_scratch), Ok(canon_cwd)) = (scratch.canonicalize(), cwd.canonicalize())
+        && canon_cwd.starts_with(&canon_scratch)
+    {
+        return true;
+    }
+    // If the scratchpad directory was removed, canonicalizing `folder` still catches macOS
+    // `/var` vs `/private/var` prefixes.
+    if let Ok(canon_folder) = folder.canonicalize()
+        && cwd.starts_with(canon_folder.join("scratch"))
+    {
+        return true;
+    }
+    false
+}
+
+fn readopt_sessions(folder: &Path, state: &mut State) -> (usize, usize) {
+    let mut adopted = Vec::new();
+    for (id, file_name, path) in session_files(folder) {
+        let Ok(summary) = wack_agent::session::summarize(&path) else {
+            continue;
+        };
+        let (kind, project) = if is_in_scratch(folder, &summary.cwd) {
+            (ChatKind::Chat, None)
+        } else {
+            let project_path = summary.cwd.canonicalize().unwrap_or_else(|_| summary.cwd.clone());
+            let project_id = match state.projects.iter().find(|project| project.path == project_path) {
+                Some(existing) => existing.id.clone(),
+                None => {
+                    let name = project_path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or_else(|| project_path.display().to_string());
+                    let project = Project {
+                        id: new_id("project"),
+                        path: project_path,
+                        name,
+                        pinned: false,
+                        build_command: None,
+                        run_command: None,
+                    };
+                    let id = project.id.clone();
+                    state.projects.push(project);
+                    id
+                }
+            };
+            (ChatKind::Code, Some(project_id))
+        };
+        let title = summary
+            .first_prompt
+            .as_deref()
+            .map(title_from)
+            .unwrap_or_else(|| "Recovered chat".to_string());
+        let created = if summary.created_ms > 0 { summary.created_ms } else { now_millis() };
+        let updated = summary.updated_ms.max(created);
+        adopted.push(Chat {
+            id,
+            kind,
+            project,
+            title,
+            session: file_name,
+            created,
+            updated,
+            choice: ModelChoice::default(),
+            mode: AgentMode::Build,
+            team: None,
+            layout: None,
+            browser_tabs: None,
+            dismissed_suggestions: Vec::new(),
+            origin: None,
+            archived: None,
+        });
+    }
+    adopted.sort_by(|a, b| a.created.cmp(&b.created).then_with(|| a.id.cmp(&b.id)));
+    let chats = adopted.len();
+    state.chats = adopted;
+    // Order projects by their most recently updated chat, then name, so the sidebar is predictable.
+    state.projects.sort_by(|a, b| {
+        let a_latest = state.chats.iter().filter(|c| c.project.as_deref() == Some(&a.id)).map(|c| c.updated).max().unwrap_or(0);
+        let b_latest = state.chats.iter().filter(|c| c.project.as_deref() == Some(&b.id)).map(|c| c.updated).max().unwrap_or(0);
+        b_latest.cmp(&a_latest).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    let projects = state.projects.len();
+    if let Some(first) = state.projects.first() {
+        state.ui.last_project = Some(first.id.clone());
+    } else if state.chats.iter().any(|chat| chat.is_chat_area()) {
+        state.ui.area = ChatKind::Chat;
+    }
+    (chats, projects)
+}
+
 pub struct Store {
     folder: PathBuf,
     state: State,
@@ -613,15 +917,7 @@ impl Store {
         fs::create_dir_all(folder)
             .map_err(|error| format!("Could not create WackCode's data folder: {error}"))?;
         let _ = fs::set_permissions(folder, fs::Permissions::from_mode(0o700));
-        let path = folder.join("state.json");
-        let state = if path.exists() {
-            let content = fs::read_to_string(&path)
-                .map_err(|error| format!("Could not read WackCode's settings: {error}"))?;
-            serde_json::from_str(&content)
-                .map_err(|error| format!("WackCode's settings file is damaged: {error}"))?
-        } else {
-            State::default()
-        };
+        let state = load_state_with_backup(folder)?;
         let mut store = Self {
             folder: folder.to_path_buf(),
             usage: std::sync::Arc::new(UsageWriter::new(&root_for(folder), state.record_usage)),
@@ -633,6 +929,77 @@ impl Store {
         };
         store.tend_pictures();
         Ok(store)
+    }
+
+    /// Reports whether `folder` failed to open because `state.json` and/or `secrets.json` (and
+    /// their backups) could not be parsed, along with how many `sessions/*.jsonl` files can be
+    /// re-adopted if `state.json` is reset. Returns `None` when neither file has a parse error.
+    pub fn inspect_damage(folder: &Path) -> Option<StoreDamage> {
+        let state = is_state_damaged(folder);
+        let secrets = SecretStore::is_damaged(folder);
+        if !state && !secrets {
+            return None;
+        }
+        let sessions = if state {
+            session_files(folder)
+                .into_iter()
+                .filter(|(_, _, path)| wack_agent::session::summarize(path).is_ok())
+                .count()
+        } else {
+            0
+        };
+        Some(StoreDamage { state, secrets, sessions })
+    }
+
+    /// Recovers a data folder whose `state.json` and/or `secrets.json` could not be parsed:
+    /// moves the damaged file(s) aside as `*.damaged-<timestamp>`, keeps any intact file as-is,
+    /// re-adopts every valid `sessions/*.jsonl` when `state.json` is reset, and saves durably.
+    pub fn recover_fresh(folder: &Path) -> Result<(Self, RecoverySummary), String> {
+        fs::create_dir_all(folder)
+            .map_err(|error| format!("Could not create WackCode's data folder: {error}"))?;
+        let _ = fs::set_permissions(folder, fs::Permissions::from_mode(0o700));
+        let state_reset = is_state_damaged(folder);
+        let secrets_reset = SecretStore::is_damaged(folder);
+        let stamp = now_millis();
+
+        let (state, chats, projects) = if state_reset {
+            let failed = |error: std::io::Error| format!("Could not reset WackCode's settings: {error}");
+            let path = folder.join("state.json");
+            let backup = folder.join("state.json.bak");
+            if path.exists() {
+                quarantine_file(&path, stamp, None).map_err(failed)?;
+            }
+            if backup.exists() {
+                quarantine_file(&backup, stamp, None).map_err(failed)?;
+            }
+            sync_dir(folder).map_err(failed)?;
+            let mut fresh = State::default();
+            let (chats, projects) = readopt_sessions(folder, &mut fresh);
+            (fresh, chats, projects)
+        } else {
+            (load_state_with_backup(folder)?, 0, 0)
+        };
+
+        let secrets = if secrets_reset {
+            SecretStore::quarantine_and_reset(folder, stamp)?
+        } else {
+            SecretStore::load(folder)?
+        };
+
+        let mut store = Self {
+            folder: folder.to_path_buf(),
+            usage: std::sync::Arc::new(UsageWriter::new(&root_for(folder), state.record_usage)),
+            state,
+            secrets,
+            web_usage: std::sync::Arc::new(crate::web_usage::WebUsage::load(folder)),
+            home: None,
+            app_lock: None,
+        };
+        if state_reset {
+            store.save()?;
+        }
+        store.tend_pictures();
+        Ok((store, RecoverySummary { state_reset, secrets_reset, chats, projects }))
     }
 
     /// Pictures whose copy has gone are let go of; one imported before thumbnails were made gets
@@ -693,11 +1060,9 @@ impl Store {
     fn save(&self) -> Result<(), String> {
         let failed = |error: std::io::Error| format!("Could not save WackCode's settings: {error}");
         let path = self.folder.join("state.json");
-        let temporary = path.with_extension("json.tmp");
         let json = serde_json::to_vec_pretty(&self.state)
             .map_err(|error| format!("Could not save WackCode's settings: {error}"))?;
-        fs::write(&temporary, json).map_err(failed)?;
-        fs::rename(&temporary, &path).map_err(failed)
+        write_durable(&path, &json, None, true).map_err(failed)
     }
 
     pub(crate) fn folder(&self) -> &Path {
@@ -2861,5 +3226,139 @@ mod tests {
         let mistral = reopened.provider_for(saved, Some(&saved.models[3])).unwrap();
         assert_eq!(mistral.format(), WireFormat::MistralConversations);
         assert_eq!(mistral.base_url(), "https://opencode.ai/zen/go");
+    }
+
+    #[test]
+    fn damaged_state_falls_back_to_backup_without_clobbering_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let proj = tempfile::tempdir().unwrap();
+        let mut store = Store::open(folder.path()).unwrap();
+        let project = store.add_project(proj.path()).unwrap();
+        let _chat = store.create_chat(&project.id, "First chat", ModelChoice::default(), AgentMode::Build, None).unwrap();
+        // A second save rotates the first state into state.json.bak.
+        assert!(folder.path().join("state.json.bak").exists());
+
+        // Simulate power loss leaving state.json empty.
+        fs::write(folder.path().join("state.json"), "").unwrap();
+
+        let reopened = Store::open(folder.path()).unwrap();
+        assert_eq!(reopened.projects().len(), 1);
+        assert_eq!(reopened.projects()[0].id, project.id);
+        // Primary state.json was healed on disk, and backup stayed valid JSON.
+        assert!(serde_json::from_str::<serde_json::Value>(&fs::read_to_string(folder.path().join("state.json")).unwrap()).is_ok());
+        assert!(serde_json::from_str::<serde_json::Value>(&fs::read_to_string(folder.path().join("state.json.bak")).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn recover_fresh_quarantines_damaged_state_and_readopts_code_and_chat_sessions() {
+        let folder = tempfile::tempdir().unwrap();
+        let repo_a = tempfile::tempdir().unwrap();
+        let repo_b = tempfile::tempdir().unwrap();
+
+        let mut store = Store::open(folder.path()).unwrap();
+        let project_a = store.add_project(repo_a.path()).unwrap();
+        let project_b = store.add_project(repo_b.path()).unwrap();
+        let chat_a = store.create_chat(&project_a.id, "Original title", ModelChoice::default(), AgentMode::Build, None).unwrap();
+        let chat_b = store.create_chat(&project_b.id, "Second title", ModelChoice::default(), AgentMode::Build, None).unwrap();
+        let area_chat = store.create_area_chat("Area chat", ModelChoice::default()).unwrap();
+        store
+            .add_connection(
+                NewConnection {
+                    name: "KeepKey".into(),
+                    format: WireFormat::OpenaiChat,
+                    base_url: "https://api.example.com/v1".into(),
+                    models: vec![Model::new("m1", None)],
+                },
+                "sk-intact",
+            )
+            .unwrap();
+
+        // Write real session JSONL files for all three chats, plus one corrupt file to ignore.
+        let mut s_a = wack_agent::Session::create(&store.session_path(&chat_a), &project_a.path).unwrap();
+        s_a.push(wack_llm::Message::user("Fix the parser bug in alpha"), None).unwrap();
+        drop(s_a);
+
+        let mut s_b = wack_agent::Session::create(&store.session_path(&chat_b), &project_b.path).unwrap();
+        s_b.push(wack_llm::Message::user("Add dark mode support"), None).unwrap();
+        drop(s_b);
+
+        let scratch = store.scratch_folder(&area_chat);
+        let mut s_area = wack_agent::Session::create(&store.session_path(&area_chat), &scratch).unwrap();
+        s_area.push(wack_llm::Message::user("Brainstorm weekend trips"), None).unwrap();
+        drop(s_area);
+
+        fs::write(store.sessions_folder().join("broken.jsonl"), "not valid json\n").unwrap();
+        drop(store);
+
+        // Corrupt both state.json and state.json.bak so automatic backup fallback cannot help.
+        fs::write(folder.path().join("state.json"), "{truncated").unwrap();
+        fs::write(folder.path().join("state.json.bak"), "{also broken").unwrap();
+
+        assert!(Store::open(folder.path()).is_err());
+        let damage = Store::inspect_damage(folder.path()).unwrap();
+        assert_eq!(damage, StoreDamage { state: true, secrets: false, sessions: 3 });
+
+        let (recovered, summary) = Store::recover_fresh(folder.path()).unwrap();
+        assert_eq!(summary, RecoverySummary { state_reset: true, secrets_reset: false, chats: 3, projects: 2 });
+        assert_eq!(recovered.projects().len(), 2);
+        assert_eq!(recovered.all_chats().count(), 3);
+
+        // Code chats are grouped under their original project paths with titles from their first prompts.
+        let recovered_a = recovered.chat(&chat_a.id).unwrap();
+        assert_eq!(recovered_a.kind, ChatKind::Code);
+        assert_eq!(recovered_a.title, "Fix the parser bug in alpha");
+        assert_eq!(recovered.chat_folder(recovered_a).unwrap(), repo_a.path().canonicalize().unwrap());
+
+        let recovered_b = recovered.chat(&chat_b.id).unwrap();
+        assert_eq!(recovered_b.kind, ChatKind::Code);
+        assert_eq!(recovered_b.title, "Add dark mode support");
+        assert_eq!(recovered.chat_folder(recovered_b).unwrap(), repo_b.path().canonicalize().unwrap());
+
+        // Chat-area session is recognized from its scratchpad cwd.
+        let recovered_area = recovered.chat(&area_chat.id).unwrap();
+        assert_eq!(recovered_area.kind, ChatKind::Chat);
+        assert_eq!(recovered_area.project, None);
+        assert_eq!(recovered_area.title, "Brainstorm weekend trips");
+
+        // The damaged files were moved aside, and the fresh state reopens cleanly.
+        let quarantined: Vec<_> = fs::read_dir(folder.path())
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".damaged-"))
+            .collect();
+        assert_eq!(quarantined.len(), 2);
+        assert!(Store::open(folder.path()).is_ok());
+        assert!(Store::inspect_damage(folder.path()).is_none());
+    }
+
+    #[test]
+    fn recover_fresh_preserves_intact_state_when_only_secrets_is_damaged() {
+        let folder = tempfile::tempdir().unwrap();
+        let proj = tempfile::tempdir().unwrap();
+        let mut store = Store::open(folder.path()).unwrap();
+        let project = store.add_project(proj.path()).unwrap();
+        let chat = store.create_chat(&project.id, "Keep me", ModelChoice::default(), AgentMode::Build, None).unwrap();
+        drop(store);
+
+        // Corrupt secrets.json (with no valid backup).
+        fs::write(folder.path().join("secrets.json"), "{\"conn\": \"sk-secret").unwrap();
+        assert!(Store::open(folder.path()).is_err());
+
+        let damage = Store::inspect_damage(folder.path()).unwrap();
+        assert_eq!(damage, StoreDamage { state: false, secrets: true, sessions: 0 });
+
+        let (recovered, summary) = Store::recover_fresh(folder.path()).unwrap();
+        assert_eq!(summary, RecoverySummary { state_reset: false, secrets_reset: true, chats: 0, projects: 0 });
+        assert_eq!(recovered.projects().len(), 1);
+        assert_eq!(recovered.chat(&chat.id).unwrap().title, "Keep me");
+
+        // Quarantined secrets file kept private mode 0600.
+        let quarantined = fs::read_dir(folder.path())
+            .unwrap()
+            .flatten()
+            .find(|entry| entry.file_name().to_string_lossy().starts_with("secrets.json.damaged-"))
+            .unwrap();
+        assert_eq!(fs::metadata(quarantined.path()).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(Store::open(folder.path()).is_ok());
     }
 }

@@ -144,8 +144,10 @@ impl Tool for Edit {
     }
 }
 
-/// Applies every edit to `original`, or explains why none can apply. A UTF-8 BOM and Windows line
-/// endings are stripped for matching and restored on write, since models write `\n`.
+/// Applies every edit to `original`, or explains why none can apply. A UTF-8 BOM is preserved,
+/// and `\r\n` line endings are normalized only for matching while mapping matched spans back to
+/// their exact byte offsets in `original`, so bytes outside each matched span (including mixed
+/// `\n` and `\r\n` line endings) are never mutated.
 fn apply(original: &str, edits: &[Change]) -> Result<Applied, String> {
     if edits.is_empty() {
         return Err("There are no edits to make.".to_string());
@@ -154,9 +156,7 @@ fn apply(original: &str, edits: &[Change]) -> Result<Applied, String> {
         Some(rest) => (true, rest),
         None => (false, original),
     };
-    let windows = body.contains("\r\n");
-    let unix = |text: &str| if windows { text.replace("\r\n", "\n") } else { text.to_string() };
-    let text = unix(body);
+    let (text, lf_to_body) = normalize_crlf(body);
 
     let mut norm_ws: Option<Normalized> = None;
     let mut norm_fuzzy: Option<Normalized> = None;
@@ -165,13 +165,13 @@ fn apply(original: &str, edits: &[Change]) -> Result<Applied, String> {
 
     for (index, edit) in edits.iter().enumerate() {
         let number = index + 1;
-        let old = unix(&edit.old_text);
+        let old = edit.old_text.replace("\r\n", "\n");
         if old.is_empty() {
             return Err(format!("Edit {number} has an empty old_text. To create a file, use write."));
         }
         let (start, end, kind) = find_match(&text, &old, number, &mut norm_ws, &mut norm_fuzzy)?;
         worst_match = worst_match.max(kind);
-        spans.push((start, end, unix(&edit.new_text), number));
+        spans.push((start, end, edit.new_text.replace("\r\n", "\n"), number));
     }
     spans.sort_by_key(|span| span.0);
     for pair in spans.windows(2) {
@@ -180,28 +180,89 @@ fn apply(original: &str, edits: &[Change]) -> Result<Applied, String> {
         }
     }
 
-    let mut result = String::with_capacity(text.len());
+    let mut lf_result = String::with_capacity(text.len());
+    let mut body_result = String::with_capacity(body.len());
     let mut applied_spans = Vec::with_capacity(spans.len());
-    let mut at = 0;
+    let mut lf_at = 0;
+    let mut body_at = 0;
     for (start, end, new, _) in &spans {
-        result.push_str(&text[at..*start]);
-        let new_start = result.len();
-        result.push_str(new);
-        let new_end = result.len();
+        lf_result.push_str(&text[lf_at..*start]);
+        let new_start = lf_result.len();
+        lf_result.push_str(new);
+        let new_end = lf_result.len();
         applied_spans.push(AppliedSpan { old_start: *start, old_end: *end, new_start, new_end });
-        at = *end;
+        lf_at = *end;
+
+        let body_start = lf_to_body[*start];
+        let body_end = lf_to_body[*end];
+        body_result.push_str(&body[body_at..body_start]);
+        if span_uses_crlf(body, body_start, body_end) {
+            body_result.push_str(&new.replace('\n', "\r\n"));
+        } else {
+            body_result.push_str(new);
+        }
+        body_at = body_end;
     }
-    result.push_str(&text[at..]);
-    if result == text {
+    lf_result.push_str(&text[lf_at..]);
+    body_result.push_str(&body[body_at..]);
+    if lf_result == text && body_result == body {
         return Err("The edits change nothing: each new_text is the same as its old_text.".to_string());
     }
 
-    let diff = unified_diff(&text, &result, &applied_spans);
-    let mut content = if windows { result.replace('\n', "\r\n") } else { result };
+    let diff = unified_diff(&text, &lf_result, &applied_spans);
+    let mut content = body_result;
     if has_bom {
         content.insert(0, BOM);
     }
     Ok(Applied { content, diff, match_kind: worst_match })
+}
+
+/// Builds an LF-normalized copy of `body` together with `lf_to_body`, mapping every byte offset
+/// `0..=lf.len()` back to its exact byte offset in `body` (collapsing `\r\n` to `\n` without
+/// touching lone `\r`).
+fn normalize_crlf(body: &str) -> (String, Vec<usize>) {
+    let mut lf = String::with_capacity(body.len());
+    let mut lf_to_body = Vec::with_capacity(body.len() + 1);
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+            lf_to_body.push(i);
+            lf.push('\n');
+            i += 2;
+        } else {
+            let ch = body[i..].chars().next().unwrap();
+            let len = ch.len_utf8();
+            for offset in 0..len {
+                lf_to_body.push(i + offset);
+            }
+            lf.push(ch);
+            i += len;
+        }
+    }
+    lf_to_body.push(body.len());
+    (lf, lf_to_body)
+}
+
+/// Decides whether newlines inserted inside `body[start..end]` should be `\r\n` or `\n` based on
+/// the matched span's own line endings (or, for single-line spans, the ending of the line they
+/// sit on). Never inspects unrelated parts of the file.
+fn span_uses_crlf(body: &str, start: usize, end: usize) -> bool {
+    let span = &body[start..end];
+    let total_nl = span.bytes().filter(|&b| b == b'\n').count();
+    if total_nl > 0 {
+        let crlf = span.matches("\r\n").count();
+        return crlf > total_nl - crlf;
+    }
+    let bytes = body.as_bytes();
+    if let Some(rel) = bytes[end..].iter().position(|&b| b == b'\n') {
+        let nl = end + rel;
+        return nl > 0 && bytes[nl - 1] == b'\r';
+    }
+    if let Some(nl) = bytes[..start].iter().rposition(|&b| b == b'\n') {
+        return nl > 0 && bytes[nl - 1] == b'\r';
+    }
+    false
 }
 
 /// 3-tier match: exact → trailing horizontal whitespace stripped → typographic punctuation +
@@ -424,6 +485,32 @@ mod tests {
         let original = "\u{FEFF}one\r\ntwo\r\nthree\r\n";
         let applied = apply(original, &[change("one\ntwo", "1\n2")]).unwrap();
         assert_eq!(applied.content, "\u{FEFF}1\r\n2\r\nthree\r\n");
+
+        // Single-line edits inside a CRLF file also keep CRLF when inserting newlines.
+        let inserted = apply(original, &[change("one", "1a\n1b")]).unwrap();
+        assert_eq!(inserted.content, "\u{FEFF}1a\r\n1b\r\ntwo\r\nthree\r\n");
+    }
+
+    #[test]
+    fn mixed_line_endings_never_mutate_bytes_outside_the_matched_span() {
+        let original = "alpha\nbeta\ngamma\r\ndelta\nepsilon\n";
+
+        // Editing an LF region leaves the stray CRLF line and all other LF lines untouched.
+        let lf_edit = apply(original, &[change("alpha\nbeta", "ALPHA\nBETA")]).unwrap();
+        assert_eq!(lf_edit.content, "ALPHA\nBETA\ngamma\r\ndelta\nepsilon\n");
+
+        // Inserting a newline on an LF line uses LF and leaves gamma's CRLF untouched.
+        let lf_insert = apply(original, &[change("delta", "DELTA1\nDELTA2")]).unwrap();
+        assert_eq!(lf_insert.content, "alpha\nbeta\ngamma\r\nDELTA1\nDELTA2\nepsilon\n");
+
+        // Editing the CRLF line itself preserves its CRLF without converting the LF lines.
+        let crlf_edit = apply(original, &[change("gamma", "GAMMA1\nGAMMA2")]).unwrap();
+        assert_eq!(crlf_edit.content, "alpha\nbeta\nGAMMA1\r\nGAMMA2\r\ndelta\nepsilon\n");
+
+        // Multi-byte UTF-8 characters before and after mixed line endings map cleanly.
+        let unicode = "café\nnaïve\r\n🦀\n";
+        let uni_edit = apply(unicode, &[change("🦀", "🦆")]).unwrap();
+        assert_eq!(uni_edit.content, "café\nnaïve\r\n🦆\n");
     }
 
     #[test]

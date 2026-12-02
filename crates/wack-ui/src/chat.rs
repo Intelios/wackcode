@@ -36,7 +36,7 @@ use std::{
 };
 
 use futures::{StreamExt, channel::mpsc};
-use gpui::{AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, ListAlignment, ListState, SharedString, Subscription, Task, px};
+use gpui::{AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, FollowMode, ListAlignment, ListState, SharedString, Subscription, Task, px};
 use gpui_tokio::Tokio;
 use wack_core::{
     Control, Event, HistoryEntry, Job, Outcome, RunEvent, RunSetup, Runner,
@@ -295,6 +295,14 @@ pub fn now_millis() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|time| time.as_millis() as u64).unwrap_or(0)
 }
 
+/// Jumps a transcript list to its latest content and re-engages tail-following.
+/// While the conversation is shorter than the viewport, `ListAlignment::Top` keeps the first item
+/// anchored at the top; once it overflows, GPUI follows new output until the reader scrolls up.
+pub fn follow_tail(list: &ListState) {
+    list.scroll_to_end();
+    list.set_follow_mode(FollowMode::Tail);
+}
+
 impl ChatSession {
     /// A chat as saved in `session_path`, or an empty one when it has never run.
     // Each is a separate thing the app owns and hands over once; a struct would only rename them.
@@ -349,6 +357,8 @@ impl ChatSession {
         panes.set_browser(tabs.clone());
         let canvases_watch = watch_canvases(&canvases, cx);
         panes.set_canvases(canvases.clone());
+        let list = ListState::new(0, ListAlignment::Top, px(800.));
+        list.set_follow_mode(FollowMode::Tail);
         let mut chat = Self {
             id: id.to_string(),
             cwd,
@@ -364,7 +374,7 @@ impl ChatSession {
             cache: ReplyCache::default(),
             items: Vec::new(),
             spans: Vec::new(),
-            list: ListState::new(0, ListAlignment::Bottom, px(800.)),
+            list,
             composer,
             panes,
             queue: Vec::new(),
@@ -539,6 +549,7 @@ impl ChatSession {
             _ => self.conversation.entries.len(),
         };
         let compacting = matches!(job, Job::Compact(_));
+        let wake = matches!(job, Job::Wake);
         let started_before = self.conversation.started.len();
         match &job {
             Job::Prompt(text) => self.conversation.send(text, now_millis()),
@@ -625,6 +636,9 @@ impl ChatSession {
         // From the turn before the message, which folds now it has been answered.
         let answered = self.conversation.entries[..from.min(self.conversation.entries.len())].iter().rposition(|entry| matches!(entry, Entry::Turn(_)));
         self.refresh_from(answered.unwrap_or(from).min(from.saturating_sub(1)));
+        if !wake {
+            follow_tail(&self.list);
+        }
         cx.notify();
     }
 
@@ -961,6 +975,7 @@ impl ChatSession {
         self.canvas_faces.clear();
         self.cache = ReplyCache::default();
         self.refresh_from(0);
+        follow_tail(&self.list);
         self.count_changes(cx);
         cx.notify();
     }
@@ -970,6 +985,7 @@ impl ChatSession {
         let from = self.conversation.entries.len();
         self.conversation.entries.push(Entry::Notice { text: message, failed: true });
         self.refresh_from(from);
+        follow_tail(&self.list);
         cx.notify();
     }
 
@@ -1377,8 +1393,8 @@ impl ChatSession {
         self.changes = None;
         self.refresh_from(0);
         // No scroll handler for the jump pill: GPUI calls one with the list's state borrowed (so it
-        // can't ask `is_scrolled_to_end`), and already redraws the view that draws the list, which
-        // is the one that decides the pill.
+        // can't inspect scroll status), and already redraws the view that draws the list, which is
+        // the one that decides the pill.
         cx.notify();
     }
 
@@ -1788,5 +1804,23 @@ mod tests {
         assert_eq!(rest.len(), 25);
         assert_eq!(rest[0], MAX_EVENT_BATCH);
         assert_eq!(*rest.last().unwrap(), total - 1);
+    }
+
+    #[test]
+    fn follow_tail_reengages_after_scrolling_away() {
+        let list = ListState::new(5, ListAlignment::Top, px(800.));
+        list.set_follow_mode(FollowMode::Tail);
+        assert!(list.is_following_tail());
+        assert_eq!(list.logical_scroll_top().item_ix, 5);
+
+        // Jumping to an earlier item suspends tail-following.
+        list.scroll_to(gpui::ListOffset { item_ix: 1, offset_in_item: px(0.) });
+        assert!(!list.is_following_tail());
+        assert_eq!(list.logical_scroll_top().item_ix, 1);
+
+        // Sending a follow-up or clicking Jump re-engages tail-following at the end.
+        follow_tail(&list);
+        assert!(list.is_following_tail());
+        assert_eq!(list.logical_scroll_top().item_ix, 5);
     }
 }

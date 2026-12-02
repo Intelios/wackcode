@@ -38,7 +38,7 @@ use std::{cell::RefCell, rc::Rc};
 
 use wack_core::{AgentMode, ChatKind};
 use gpui::{AnimationExt as _, 
-    App, Context, DragMoveEvent, ElementId, Entity, FocusHandle, Focusable, Hsla, ListState, MouseButton, PathPromptOptions, Pixels,
+    App, Context, DragMoveEvent, ElementId, Entity, FocusHandle, Focusable, FollowMode, Hsla, ListAlignment, ListState, MouseButton, PathPromptOptions, Pixels,
     PromptLevel, SharedString, Size, Subscription, Window, WindowControlArea, div, list,
     point, prelude::*, px, relative,
 };
@@ -86,7 +86,7 @@ use crate::{
     },
     tags::{self, Tag},
     theme::Theme,
-    transcript::{self, Handlers, Item, Transcript},
+    transcript::{self, Handlers, Item},
     typography::{Type, Typography},
 };
 
@@ -248,6 +248,9 @@ pub struct Shell {
     launch: Option<(std::time::Instant, f32)>,
     /// Window-wide click-and-drag text selection across the transcript and panes.
     text_selection: crate::select::Selection,
+    /// Static scene transcript list state, so gallery renders share the same top-aligned,
+    /// tail-following layout and overflow-driven scroll rail as live chats.
+    scene_list: Option<(usize, ListState, Rc<crate::rail::Memory>)>,
 }
 
 /// How long a first send takes to land in its chat ([`Launch`]).
@@ -355,6 +358,7 @@ impl Shell {
             was_hero: false,
             launch: None,
             text_selection,
+            scene_list: None,
         }
     }
 
@@ -409,6 +413,7 @@ impl Shell {
             was_hero: false,
             launch: None,
             text_selection: crate::select::Selection::new(),
+            scene_list: None,
         }
     }
 
@@ -1434,31 +1439,53 @@ impl Render for Shell {
                 tab_strip(&strip, &tray, &theme),
                 {
                     let header = chat_header(title, &project, &strip, &words.unwrap_or_default(), compact_commands, viewport, &theme).into_any_element();
+                    let list_padding = TOP_FADE + DOCK_FADE;
                     // A Chat chat scrolled up from its end offers the way back.
                     let jump = match &body {
-                        Body::Live(session, list) if session.read(cx).is_chat_area() && list.is_scrolled_to_end() == Some(false) => {
-                            Some((list.clone(), session.read(cx).running()))
+                        Body::Live(session, list) => {
+                            let chat = session.read(cx);
+                            let status = crate::rail::scroll_status(list, chat.items().len(), list_padding);
+                            (chat.is_chat_area() && !status.at_end).then(|| (list.clone(), chat.running()))
                         }
                         _ => None,
                     };
                     let veil = over_picture.then_some(theme.reading_veil);
-                    // The rail down the chat's right edge: where the reader is, the user's messages.
-                    let rail = match &body {
-                        Body::Live(session, list) => {
-                            let chat = session.read(cx);
-                            crate::rail::read(list, chat.items(), &chat.rail()).map(|reading| crate::rail::view(reading, Some(list.clone()), chat.items().len(), chat.rail(), &theme))
+                    let static_list = match &body {
+                        Body::Items(items) | Body::Prompted(items, _) => {
+                            let count = items.len();
+                            let (list, memory) = match &self.scene_list {
+                                Some((kept, list, memory)) if *kept == count => (list.clone(), memory.clone()),
+                                _ => {
+                                    let list = ListState::new(count, ListAlignment::Top, px(800.));
+                                    list.set_follow_mode(FollowMode::Tail);
+                                    let memory: Rc<crate::rail::Memory> = Default::default();
+                                    self.scene_list = Some((count, list.clone(), memory.clone()));
+                                    (list, memory)
+                                }
+                            };
+                            Some((list, memory))
                         }
-                        // A scene: drawn as at the end of the chat.
-                        Body::Items(items) | Body::Prompted(items, _) if items.len() > 3 => Some(crate::rail::view(
-                            crate::rail::reading_at(None, items.len().saturating_sub(2) as f32, &crate::rail::prompts(items)),
-                            None,
-                            items.len(),
-                            Default::default(),
-                            &theme,
-                        )),
+                        Body::Live(_, _) => None,
+                    };
+                    // The rail down the chat's right edge: where the reader is, the user's messages.
+                    let rail = match (&body, &static_list) {
+                        (Body::Live(session, list), _) => {
+                            let chat = session.read(cx);
+                            crate::rail::read(list, chat.items(), list_padding, &chat.rail())
+                                .map(|reading| crate::rail::view(reading, Some(list.clone()), chat.items().len(), chat.rail(), &theme))
+                        }
+                        (Body::Items(items) | Body::Prompted(items, _), Some((list, memory))) => {
+                            let rail = crate::rail::read(list, items, list_padding, memory)
+                                .map(|reading| crate::rail::view(reading, None, items.len(), memory.clone(), &theme));
+                            // Re-measure on redraws so gallery Draw 2 picks up images that finished decoding.
+                            list.remeasure();
+                            crate::chat::follow_tail(list);
+                            rail
+                        }
                         _ => None,
                     };
-                    chat(body, composer, header, narrow, transcript_height, cx.reduce_motion(), jump, veil, launch, rail, self.text_selection.clone()).into_any_element()
+                    let scene_list = static_list.map(|(list, _)| list);
+                    chat(body, scene_list, composer, header, narrow, transcript_height, cx.reduce_motion(), jump, veil, launch, rail, self.text_selection.clone()).into_any_element()
                 },
             ),
             Screen::Settings(data) => {
@@ -4402,6 +4429,38 @@ fn column(child: impl IntoElement, narrow: bool) -> impl IntoElement {
         .child(div().w_full().max_w(TRANSCRIPT_MAX_WIDTH).child(child))
 }
 
+/// Renders fixed scene items through the same top-aligned, tail-following virtual `List` as live
+/// chats, so short scenes start at the top and long scenes end at their latest item.
+fn static_transcript(
+    items: Vec<Item>,
+    prompts: crate::rewind::Prompts,
+    scene_list: Option<ListState>,
+    narrow: bool,
+    still: bool,
+    text_selection: crate::select::Selection,
+) -> gpui::AnyElement {
+    let list_state = scene_list.unwrap_or_else(|| {
+        let list = ListState::new(items.len(), ListAlignment::Top, px(800.));
+        list.set_follow_mode(FollowMode::Tail);
+        list
+    });
+    let handlers = Handlers { still, prompts, ..Handlers::inert() }
+        .with_selection(text_selection.clone(), crate::select::Scope::Transcript);
+    let static_list = list(list_state, move |index, _, cx| {
+        let theme = Theme::get(cx);
+        let Some(current) = items.get(index) else {
+            return div().into_any_element();
+        };
+        let previous = index.checked_sub(1).and_then(|index| items.get(index));
+        let item_handlers = handlers.for_item(index);
+        column(transcript::item(current, previous, theme, &item_handlers), narrow).into_any_element()
+    })
+    .size_full()
+    .pt(TOP_FADE)
+    .pb(DOCK_FADE);
+    crate::select::SelectScope::new(crate::select::Scope::Transcript, text_selection, static_list).into_any_element()
+}
+
 /// How much of the transcript stays in view however much the composer column holds.
 const TRANSCRIPT_KEPT: f32 = 72.;
 
@@ -4410,6 +4469,7 @@ const TRANSCRIPT_KEPT: f32 = 72.;
 #[allow(clippy::too_many_arguments)]
 fn chat(
     body: Body,
+    scene_list: Option<ListState>,
     composer: ComposerData,
     header: gpui::AnyElement,
     narrow: bool,
@@ -4424,24 +4484,8 @@ fn chat(
     // An open question may take more of the chat: answering it is what the chat waits on.
     let kept = if composer.question.is_some() { TRANSCRIPT_KEPT / 3. } else { TRANSCRIPT_KEPT };
     let transcript = match body {
-        Body::Items(items) => div()
-            .size_full()
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .justify_end()
-            .pb(DOCK_FADE)
-            .child(column(Transcript::new(items).selection(text_selection), narrow))
-            .into_any_element(),
-        Body::Prompted(items, prompts) => div()
-            .size_full()
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .justify_end()
-            .pb(DOCK_FADE)
-            .child(column(Transcript::new(items).prompts(*prompts).selection(text_selection), narrow))
-            .into_any_element(),
+        Body::Items(items) => static_transcript(items, Default::default(), scene_list, narrow, still, text_selection),
+        Body::Prompted(items, prompts) => static_transcript(items, *prompts, scene_list, narrow, still, text_selection),
         Body::Live(session, list_state) => {
             let state = session.clone();
             let handlers = Handlers {
@@ -4479,7 +4523,7 @@ fn chat(
                 column(transcript::item(current, previous, theme, &handlers), narrow).into_any_element()
             })
             .size_full()
-            .pt(px(24.))
+            .pt(TOP_FADE)
             .pb(DOCK_FADE);
             crate::select::SelectScope::new(crate::select::Scope::Transcript, text_selection, live_list).into_any_element()
         }
@@ -4615,7 +4659,7 @@ impl RenderOnce for JumpPill {
             .cursor_pointer()
             .hover(|pill| pill.border_color(theme.accent_line))
             .on_click(move |_, window, _| {
-                list.scroll_to_end();
+                crate::chat::follow_tail(&list);
                 window.refresh();
             })
             .child(Icon::ChevronDown.view(px(12.), theme.accent_text))

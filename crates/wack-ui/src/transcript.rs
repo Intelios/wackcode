@@ -57,7 +57,7 @@ use gpui::{
 use crate::{
     icon::Icon,
     markdown::{self, Span},
-    select::{BlockId, Join, Scope, SelectScope, SelectableText, Selection},
+    select::{BlockId, Join, Scope, SelectableText, Selection},
     tags::Tag,
     theme::Theme,
     typography::{MONO_FONT, Type, Typography, UI_FONT},
@@ -2263,47 +2263,6 @@ fn code_block(language: &str, text: &str, key: &str, theme: &Theme, handlers: &H
                         .child(code),
                 ),
         )
-}
-
-/// Every item, stacked: for scenes and other places that draw a whole transcript at once.
-#[derive(IntoElement)]
-pub struct Transcript {
-    items: Vec<Item>,
-    prompts: crate::rewind::Prompts,
-    selection: Selection,
-}
-
-impl Transcript {
-    pub fn new(items: Vec<Item>) -> Self {
-        Self { items, prompts: Default::default(), selection: Selection::new() }
-    }
-
-    /// What the user's messages offer, as a chat's do.
-    pub fn prompts(mut self, prompts: crate::rewind::Prompts) -> Self {
-        self.prompts = prompts;
-        self
-    }
-
-    /// Shared selection state (e.g. a scene fixture highlighting part of the transcript).
-    pub fn selection(mut self, selection: Selection) -> Self {
-        self.selection = selection;
-        self
-    }
-}
-
-impl RenderOnce for Transcript {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let theme = Theme::get(cx).clone();
-        let base = Handlers { still: cx.reduce_motion(), prompts: self.prompts, ..Handlers::inert() }
-            .with_selection(self.selection.clone(), Scope::Transcript);
-        let mut column = div().w_full().flex().flex_col();
-        for (index, current) in self.items.iter().enumerate() {
-            let previous = index.checked_sub(1).map(|index| &self.items[index]);
-            let handlers = base.for_item(index);
-            column = column.child(item(current, previous, &theme, &handlers));
-        }
-        SelectScope::new(Scope::Transcript, self.selection, column)
-    }
 }
 
 const ATTACHED_FILE_MAX: f32 = 260.;

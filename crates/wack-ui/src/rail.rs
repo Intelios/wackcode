@@ -93,17 +93,62 @@ pub fn reading_at(top: Option<f32>, end: f32, prompts: &[(usize, SharedString)])
     Reading { fraction, at_end, ticks }
 }
 
+/// Where a top-aligned, tail-following transcript list stands relative to its viewport, accounting
+/// for vertical list padding (`pt + pb`) that GPUI's `max_offset_for_scrollbar` omits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollStatus {
+    /// Maximum scroll offset in points (`> 1.0` when the list overflows).
+    pub max: f32,
+    /// Current scroll offset in points, clamped to `0.0..=max`.
+    pub scrolled: f32,
+    /// Whether the list is at its end (or fits entirely in the viewport).
+    pub at_end: bool,
+}
+
+/// Computes scroll status for a transcript list with total vertical `padding` (`pt + pb`).
+pub fn scroll_status(list: &ListState, count: usize, padding: Pixels) -> ScrollStatus {
+    let viewport = f32::from(list.viewport_bounds().size.height);
+    let content = f32::from(list.offset_for_item(count));
+    let raw_scrolled = -f32::from(list.scroll_px_offset_for_scrollbar().y);
+    let item_ix = list.logical_scroll_top().item_ix;
+    scroll_status_from(count, viewport, content, f32::from(padding), raw_scrolled, item_ix, list.is_following_tail())
+}
+
+fn scroll_status_from(
+    count: usize,
+    viewport: f32,
+    content: f32,
+    padding: f32,
+    raw_scrolled: f32,
+    item_ix: usize,
+    following_tail: bool,
+) -> ScrollStatus {
+    if count == 0 || viewport <= 0. {
+        return ScrollStatus { max: 0., scrolled: 0., at_end: true };
+    }
+    let max = (content + padding - viewport).max(0.);
+    if max <= 1. {
+        return ScrollStatus { max: 0., scrolled: 0., at_end: true };
+    }
+    // Staying within 1pt of `max` handles the single frame after a wheel scroll lands on the foot
+    // before `layout_items` re-engages `FollowMode::Tail`, while rejecting `raw_scrolled > max + 1`
+    // avoids a false positive if a trailing splice temporarily shrank measured content height.
+    let reached_end = raw_scrolled >= max - 1. && raw_scrolled <= max + 1.;
+    let at_end = following_tail || item_ix >= count || reached_end;
+    let scrolled = if at_end { max } else { raw_scrolled.clamp(0., max) };
+    ScrollStatus { max, scrolled, at_end }
+}
+
 /// The reading of a live chat from its list, or `None` while the whole chat fits the window.
-pub fn read(list: &ListState, items: &[Item], memory: &Memory) -> Option<Reading> {
+/// `padding` is the list's total vertical padding (`pt + pb`).
+pub fn read(list: &ListState, items: &[Item], padding: Pixels, memory: &Memory) -> Option<Reading> {
     let count = items.len();
-    if count == 0 || f32::from(list.max_offset_for_scrollbar().y) <= 1. {
+    let status = scroll_status(list, count, padding);
+    if status.max <= 1. {
         return None;
     }
-    let scrolled = -f32::from(list.scroll_px_offset_for_scrollbar().y);
-    let max = f32::from(list.max_offset_for_scrollbar().y);
-    let at_end = list.logical_scroll_top().item_ix >= count || scrolled >= max - 1.;
-    let top = top_in_items(list, count, scrolled);
-    if at_end {
+    let top = top_in_items(list, count, status.scrolled);
+    if status.at_end && (list.is_following_tail() || list.logical_scroll_top().item_ix < count) {
         memory.end.set(Some((top, count)));
     }
     // Away from the end, the end has moved on by however many items came since.
@@ -111,7 +156,7 @@ pub fn read(list: &ListState, items: &[Item], memory: &Memory) -> Option<Reading
         Some((end, then)) => end + count.saturating_sub(then) as f32,
         None => (count.saturating_sub(1)) as f32,
     };
-    Some(reading_at((!at_end).then_some(top), end, &prompts(items)))
+    Some(reading_at((!status.at_end).then_some(top), end, &prompts(items)))
 }
 
 /// Where `scrolled` points down the list's measured content falls, in items.
@@ -135,7 +180,7 @@ fn top_in_items(list: &ListState, count: usize, scrolled: f32) -> f32 {
 /// Takes the chat to `fraction` of the way through it.
 fn scrub_to(list: &ListState, memory: &Memory, count: usize, fraction: f32) {
     if fraction >= 0.995 {
-        list.scroll_to_end();
+        crate::chat::follow_tail(list);
         return;
     }
     let end = match memory.end.get() {
@@ -212,7 +257,7 @@ pub fn view(reading: Reading, list: Option<ListState>, count: usize, memory: Rc<
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |_, window, _| {
             if let Some(list) = &end_list {
-                list.scroll_to_end();
+                crate::chat::follow_tail(list);
                 window.refresh();
             }
         })
@@ -322,5 +367,37 @@ mod tests {
         // The end is the top of the last screen, so a message below it pins to the foot.
         let reading = reading_at(Some(0.), 8., &[prompt_at(10)]);
         assert_eq!(reading.ticks[0].at, 1.);
+    }
+
+    #[test]
+    fn scroll_status_accounts_for_padding_and_tail_follow() {
+        // Unmeasured viewport or empty list never overflows.
+        assert_eq!(scroll_status_from(0, 600., 0., 60., 0., 0, true), ScrollStatus { max: 0., scrolled: 0., at_end: true });
+        assert_eq!(scroll_status_from(3, 0., 200., 60., 0., 0, true), ScrollStatus { max: 0., scrolled: 0., at_end: true });
+
+        // Short chat fitting inside viewport (including padding): top-aligned, no overflow.
+        assert_eq!(scroll_status_from(2, 700., 200., 60., 0., 0, true), ScrollStatus { max: 0., scrolled: 0., at_end: true });
+
+        // Barely overflowing because of padding (660 + 60 - 700 = 20): recognized as scrollable.
+        let barely = scroll_status_from(4, 700., 660., 60., 20., 0, true);
+        assert_eq!(barely, ScrollStatus { max: 20., scrolled: 20., at_end: true });
+
+        // Active tail-following ignores sub-pixel float rounding and clamps pre-layout `item_ix == count`.
+        let rounded = scroll_status_from(10, 600., 1000., 60., 459.9, 4, true);
+        assert_eq!(rounded, ScrollStatus { max: 460., scrolled: 460., at_end: true });
+        let pre_layout = scroll_status_from(10, 600., 1000., 60., 1000., 10, true);
+        assert_eq!(pre_layout, ScrollStatus { max: 460., scrolled: 460., at_end: true });
+
+        // Scrolled up 20px (inside the old 60px padding blind spot): detected as away from end.
+        let up = scroll_status_from(10, 600., 1000., 60., 440., 4, false);
+        assert_eq!(up, ScrollStatus { max: 460., scrolled: 440., at_end: false });
+
+        // Scrolling back down to the exact bottom reports at_end immediately before prepaint re-engages follow.
+        let returned = scroll_status_from(10, 600., 1000., 60., 460., 4, false);
+        assert_eq!(returned, ScrollStatus { max: 460., scrolled: 460., at_end: true });
+
+        // A trailing splice shrinking measured height while detached does not falsely flip at_end.
+        let spliced = scroll_status_from(10, 600., 900., 60., 410., 4, false);
+        assert_eq!(spliced, ScrollStatus { max: 360., scrolled: 360., at_end: false });
     }
 }

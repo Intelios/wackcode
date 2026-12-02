@@ -630,6 +630,30 @@ pub fn chat_area_pictures() -> Vec<Item> {
     items
 }
 
+/// A freshly started Chat chat right after its first message: time divider, user bubble, speaker
+/// and typing bubble, starting at the top of the viewport.
+pub fn chat_area_start() -> Vec<Item> {
+    let open: HashSet<String> = HashSet::new();
+    let mut conversation = Conversation::default();
+    conversation.send("Help me compare three weekend train routes from Edinburgh.", START - 4_000);
+    conversation.apply(&Event::Thinking("Checking scenic coastal and highland lines reachable in under four hours.".into()), START - 2_000);
+    let mut items = Vec::new();
+    let mut cache = ReplyCache::default();
+    for index in 0..conversation.entries.len() {
+        crate::chat_transcript::entry_items(&conversation, index, Path::new(SCRATCHPAD), &open, START, &mut cache, &mut items);
+    }
+    items
+}
+
+/// A freshly started Code chat right after its first message: one prompt and the agent's live
+/// opening step, starting at the top of the viewport.
+pub fn chat_start_turn() -> Vec<Item> {
+    let mut conversation = Conversation::default();
+    conversation.send("Add a timeout flag to the CLI runner so long commands fail cleanly instead of hanging.", START - 4_000);
+    started_call(&mut conversation, "start-read-1", "read", json!({ "path": "crates/wack-cli/src/main.rs" }), None, START - 2_000);
+    items(&conversation, &[], START)
+}
+
 /// A finished turn with its work log open on the edit's diff.
 pub fn finished_turn() -> Vec<Item> {
     let mut conversation = Conversation::default();

@@ -142,6 +142,26 @@ pub fn all() -> Vec<Scene> {
             },
         },
         Scene {
+            name: "chat-area-start",
+            description: "A brand-new Chat chat right after its first message: time divider, user bubble and typing bubble starting cleanly at the top.",
+            size: WINDOW,
+            build: |_, cx| {
+                let screen = Screen::Chat {
+                    title: "Weekend train routes from Edinburgh".into(),
+                    project: crate::shell::ProjectInfo { name: "".into(), path: "".into(), branch: None },
+                    body: crate::shell::Body::Items(fixtures::chat_area_start()),
+                    composer: ComposerData {
+                        chat_area: true,
+                        input: Input::Drawn { text: None, placeholder: crate::app::CHAT_FOLLOW_UP_PLACEHOLDER.into() },
+                        activity: Some("Working for 4s".into()),
+                        waiting: Vec::new(),
+                        ..fixtures::composer_working()
+                    },
+                };
+                cx.new(|_| Shell::showing_tabs(fixtures::chat_sidebar(true, false), screen, fixtures::chat_strip(Some("Weekend train routes from Edinburgh")))).into()
+            },
+        },
+        Scene {
             name: "chat-area-transcript",
             description: "A Chat chat as a messenger reads: a time divider, the duck and name over each reply, a folded run of calls, the answer in a bubble with Copy, the note it wrote, and a reply still coming (a live chip, the typing bubble).",
             size: WINDOW,
@@ -197,6 +217,30 @@ pub fn all() -> Vec<Scene> {
                             composer: fixtures::composer_empty(true),
                             notice: Some("Add a connection in Settings › Providers to start chatting.".into()),
                         },
+                    )
+                })
+                .into()
+            },
+        },
+        Scene {
+            name: "chat-start",
+            description: "A brand-new Code chat right after its first message: user prompt and live opening step anchored cleanly at the top.",
+            size: WINDOW,
+            build: |_, cx| {
+                cx.new(|_| {
+                    Shell::showing_tabs(
+                        fixtures::sidebar(Selected::Working),
+                        Screen::Chat {
+                            title: "Add timeout flag to CLI runner".into(),
+                            project: fixtures::project(),
+                            body: Body::Items(fixtures::chat_start_turn()),
+                            composer: ComposerData {
+                                waiting: Vec::new(),
+                                activity: Some("Working for 4s".into()),
+                                ..fixtures::composer_working()
+                            },
+                        },
+                        fixtures::strip(Some("Add timeout flag to CLI runner")),
                     )
                 })
                 .into()

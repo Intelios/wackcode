@@ -343,6 +343,10 @@ pub enum Detail {
     Thought { text: SharedString, blocks: Rc<Vec<markdown::Block>>, live: bool },
     /// What the agent asked, with the user's picks.
     Asked(Vec<crate::question::Asked>),
+    /// Results returned by `web_search`: monograms, clickable titles, domains, dates, and snippets.
+    WebSearch(Rc<crate::web_detail::WebSearchDetail>),
+    /// Preview snippet of a page read by `web_fetch`.
+    Fetched(Rc<crate::web_detail::WebFetchDetail>),
 }
 
 #[derive(Clone, Debug)]
@@ -966,6 +970,8 @@ fn detail_height(detail: &Detail) -> f32 {
         Detail::Text(text) => wrapped(text) * 18.,
         Detail::Markdown(blocks) => (blocks.len() as f32 * 30.).min(MARKDOWN_SHEET + 24.),
         Detail::Asked(asked) => asked.len() as f32 * 64.,
+        Detail::WebSearch(search) => crate::web_detail::search_height(search),
+        Detail::Fetched(fetched) => crate::web_detail::fetch_height(fetched),
     }
 }
 
@@ -1733,6 +1739,8 @@ fn detail_view(detail: &Detail, key: &SharedString, theme: &Theme, handlers: &Ha
             .text_color(theme.text_dim)
             .child(handlers.selectable_plain(text.clone(), Join::Paragraph, theme))
             .into_any_element(),
+        Detail::WebSearch(search) => crate::web_detail::search_view(search, key, theme, handlers),
+        Detail::Fetched(fetched) => crate::web_detail::fetch_view(fetched, key, theme, handlers),
     }
 }
 
@@ -1778,7 +1786,7 @@ fn thought_body(blocks: &Rc<Vec<markdown::Block>>, live: bool, key: &SharedStrin
 
 /// A scroll area inside the transcript that keeps the wheel to itself (`nested_scroll`). `area`
 /// carries its id and `overflow_y_scroll`; the chat keeps its scroll under `key`.
-fn nested(area: gpui::Stateful<gpui::Div>, key: String, handlers: &Handlers) -> gpui::Div {
+pub(crate) fn nested(area: gpui::Stateful<gpui::Div>, key: String, handlers: &Handlers) -> gpui::Div {
     let key = SharedString::from(key);
     let (scroll, _) = handlers.follows.of(&key);
     div().relative().child(area.track_scroll(&scroll)).child(crate::nested_scroll::capture(&key, scroll, None))
@@ -1796,12 +1804,12 @@ fn file_sheet(lines: &[DiffLine], key: &SharedString, theme: &Theme, handlers: &
 
 /// A sheet: code, a diff or output, on the code's ground inside a hairline. No band, no seam:
 /// the row above it already says what it holds.
-fn sheet(theme: &Theme) -> gpui::Div {
+pub(crate) fn sheet(theme: &Theme) -> gpui::Div {
     div().rounded(px(10.)).border_1().border_color(theme.border).bg(theme.code_ground).overflow_hidden().flex().flex_col()
 }
 
 /// A reply's code block head: what it holds and its copy button, over a hairline.
-fn head_band(theme: &Theme) -> gpui::Div {
+pub(crate) fn head_band(theme: &Theme) -> gpui::Div {
     div().flex_none().h(px(30.)).px(px(12.)).flex().items_center().gap(px(8.)).border_b_1().border_color(theme.border)
 }
 
@@ -1901,7 +1909,7 @@ fn reply_inked(key: &str, blocks: &[markdown::Block], images: &[crate::pictures:
 }
 
 /// Blocks of Markdown, one under another, in `prose`'s type and inks.
-fn prose_column(
+pub(crate) fn prose_column(
     key: &str,
     blocks: &[markdown::Block],
     images: &[crate::pictures::ReplyImage],

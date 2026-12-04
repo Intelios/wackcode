@@ -703,29 +703,6 @@ pub fn present(verb: &str) -> &str {
     }
 }
 
-/// A web search's results as "Title — site" lines, read back from the tool's text.
-fn search_results(text: &str) -> Vec<String> {
-    let mut results = Vec::new();
-    let mut lines = text.lines().peekable();
-    while let Some(line) = lines.next() {
-        let Some((number, title)) = line.split_once(". ") else { continue };
-        if number.is_empty() || !number.chars().all(|c| c.is_ascii_digit()) {
-            continue;
-        }
-        let host = lines
-            .peek()
-            .map(|next| next.trim())
-            .filter(|next| next.starts_with("http"))
-            .and_then(|url| url.split('/').nth(2))
-            .map(|host| host.trim_start_matches("www.").to_string());
-        results.push(match host {
-            Some(host) => format!("{title} — {host}"),
-            None => title.to_string(),
-        });
-    }
-    results
-}
-
 /// "8s", "1m 5s", "10m", "1h 2m", "2h": a whole minute or hour says no zeros, and no part is
 /// padded, so the clock reads 9m 59s, 10m, 10m 1s.
 pub fn duration(millis: u64) -> String {
@@ -1536,27 +1513,33 @@ pub fn tool_row(tool: &ToolStep, cwd: &Path, live: bool) -> WorkRow {
             ok.map(|text| if text.starts_with("(The folder is empty") { "empty".into() } else { plural(result_lines(text), "entry", "entries") }),
             ok.map(|text| Detail::Output(tail(text, DETAIL_LINES).into())),
         ),
-        // A page is named by where it is, without the scheme; the result's title says what it was.
+        // A page is named by where it is, without the scheme; the result's title says what it was,
+        // and opening the row shows a snippet of what the model read.
         wack_core::WEB_FETCH => {
             let url = text_field(input, "url").unwrap_or("").trim();
             let shown = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).unwrap_or(url).trim_end_matches('/');
+            let fetched = ok.and_then(|text| crate::web_detail::parse_fetch(text, input.as_ref()));
+            let meta = fetched.as_ref().and_then(|page| {
+                page.title.as_ref().map(ToString::to_string).or_else(|| page.short_meta())
+            });
             (
                 "Fetched",
                 Target::Code(shown.to_string().into()),
-                ok.and_then(|text| text.lines().find_map(|line| line.strip_prefix("Title: ")).map(|title| title.trim().to_string())),
-                None,
+                meta,
+                fetched.map(|page| Detail::Fetched(Rc::new(page))),
             )
         }
-        // A search is named by its words; its detail is what came back, by title and site.
+        // A search is named by its words; its detail opens into a styled list of search hits.
         wack_core::WEB_SEARCH => {
             let query = text_field(input, "query").unwrap_or("").trim();
             let within = text_field(input, "site").filter(|site| !site.trim().is_empty()).map(|site| format!(" on {}", site.trim())).unwrap_or_default();
-            let results = ok.map(search_results).unwrap_or_default();
+            let search = ok.and_then(|text| crate::web_detail::parse_search(text, input.as_ref()));
+            let count = search.as_ref().map_or(0, |s| s.hits.len());
             (
                 "Searched the web",
                 Target::Words(format!("“{query}”{within}").into()),
-                ok.map(|_| if results.is_empty() { "no results".into() } else { plural(results.len(), "result", "results") }),
-                (!results.is_empty()).then(|| Detail::Text(results.join("\n").into())),
+                ok.map(|_| if count == 0 { "no results".into() } else { plural(count, "result", "results") }),
+                search.map(|results| Detail::WebSearch(Rc::new(results))),
             )
         }
         wack_core::TOOL_SEARCH => (
@@ -2607,10 +2590,13 @@ mod tests {
     fn a_fetched_page_is_named_by_where_it_is_and_what_it_was() {
         let cwd = Path::new("/w");
         let input = json!({ "url": "https://docs.rs/tokio/latest/" });
-        let page = tool_row(&tool("web_fetch", input.clone(), Some(("URL: https://docs.rs/tokio/latest/\nTitle: tokio - Rust\n\nBody", false))), cwd, false);
+        let page = tool_row(&tool("web_fetch", input.clone(), Some(("URL: https://docs.rs/tokio/latest/\nTitle: tokio - Rust\nContent-Type: text/html\n\n# Tokio\n\nAsync runtime.", false))), cwd, false);
         assert_eq!(page.verb.as_ref(), "Fetched");
         assert!(matches!(&page.target, Target::Code(url) if url.as_ref() == "docs.rs/tokio/latest"));
         assert!(matches!(&page.meta, Meta::Note(note) if note.as_ref() == "tokio - Rust"));
+        let Some(Detail::Fetched(fetched)) = &page.detail else { panic!("expected fetched detail: {:?}", page.detail) };
+        assert_eq!(fetched.url.as_ref(), "https://docs.rs/tokio/latest/");
+        assert!(matches!(&fetched.body, crate::web_detail::FetchedBody::Markdown(blocks) if blocks.len() == 2));
         assert_eq!(tally(std::slice::from_ref(&page)), "1 page");
         let running = tool_row(&tool("web_fetch", input, None), cwd, true);
         assert_eq!(activity(std::slice::from_ref(&running)).as_deref(), Some("Fetching docs.rs"));
@@ -2641,7 +2627,12 @@ mod tests {
         assert_eq!(row.verb.as_ref(), "Searched the web");
         assert!(matches!(&row.target, Target::Words(words) if words.as_ref() == "“tokio select” on docs.rs"));
         assert!(matches!(&row.meta, Meta::Note(note) if note.as_ref() == "2 results"));
-        assert!(matches!(&row.detail, Some(Detail::Text(list)) if list.as_ref() == "select in tokio - Rust — docs.rs\nSelect · Tokio tutorial — tokio.rs"));
+        let Some(Detail::WebSearch(search)) = &row.detail else { panic!("expected structured search detail: {:?}", row.detail) };
+        assert_eq!(search.provider.as_deref(), Some("DeepSeek"));
+        assert_eq!(search.hits.len(), 2);
+        assert_eq!((search.hits[0].title.as_ref(), search.hits[0].host.as_ref(), search.hits[0].date.as_deref()), ("select in tokio - Rust", "docs.rs", Some("1 Jan 2026")));
+        assert_eq!(search.hits[0].snippet.as_ref(), "Waits on multiple futures.");
+        assert_eq!((search.hits[1].title.as_ref(), search.hits[1].host.as_ref()), ("Select · Tokio tutorial", "tokio.rs"));
         assert_eq!(tally(std::slice::from_ref(&row)), "1 search");
         let running = tool_row(&tool("web_search", input, None), cwd, true);
         assert_eq!(activity(std::slice::from_ref(&running)).as_deref(), Some("Searching the web for “tokio select” on docs.rs"));

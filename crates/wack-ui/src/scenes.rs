@@ -476,6 +476,39 @@ pub fn all() -> Vec<Scene> {
             build: |_, cx| chat_scene(fixtures::reads_turn(&["turn-1", "r-1", "r-2"]), cx),
         },
         Scene {
+            name: "transcript-web",
+            description: "Web search and page fetch details opened in the work log: styled search results with site monograms and snippets, a Markdown page snippet, a JSON fetch snippet, and a collapsed fetched page.",
+            size: size(px(1180.), px(1480.)),
+            build: |_, cx| chat_scene(fixtures::web_turn(&["turn-1", "ws-1", "wf-1", "wf-2"]), cx),
+        },
+        Scene {
+            name: "transcript-web-backdrop",
+            description: "Expanded web search results and fetched page snippets over an image backdrop.",
+            size: size(px(1180.), px(1480.)),
+            build: |_, cx| {
+                let picture = over(fixtures::backdrop(wack_core::Texture::None), cx);
+                let items = fixtures::web_turn(&["turn-1", "ws-1", "wf-1", "wf-2"]);
+                let composer = fixtures::composer_after_turn(crate::composer::Input::Drawn {
+                    text: None,
+                    placeholder: crate::chat::FOLLOW_UP_PLACEHOLDER.into(),
+                });
+                cx.new(|_| {
+                    Shell::showing_tabs(
+                        fixtures::sidebar(Selected::Finished),
+                        Screen::Chat {
+                            title: fixtures::WORKING_TITLE.into(),
+                            project: fixtures::project(),
+                            body: Body::Items(items),
+                            composer,
+                        },
+                        fixtures::strip(Some(fixtures::WORKING_TITLE)),
+                    )
+                    .with_backdrop(picture)
+                })
+                .into()
+            },
+        },
+        Scene {
             name: "chat-groups-backdrop",
             description: "The grouped turn over a backdrop, with a live thought below.",
             size: WINDOW,

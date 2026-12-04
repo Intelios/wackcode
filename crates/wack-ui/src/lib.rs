@@ -79,6 +79,7 @@ pub mod tooltip;
 pub mod transcript;
 pub mod typography;
 pub mod ultra;
+pub mod web_detail;
 pub mod web_page;
 pub mod window_state;
 pub mod work;

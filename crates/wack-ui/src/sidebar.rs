@@ -16,13 +16,15 @@
 //! Under New chat, a search field filters the area on screen: every typed word must appear in a
 //! chat's title (or, in Code, its project's name), as version 2 searched ([`search_terms`],
 //! [`matches_search`]). A row's control is Archive, which asks once in place ("Archive?"); chats
-//! are deleted only from the Archived view, which the foot opens while the area has any. There
-//! each row offers Unarchive and Delete, each asking once, and the header Delete all.
+//! are deleted only from the Archived view, which the foot opens while the area has any. Opening
+//! or closing Archived slides the header and list horizontally while the search field and foot
+//! stay anchored ([`ARCHIVED_SLIDE`]). There each row offers Unarchive and Delete, each asking
+//! once, and the header Delete all.
 //!
 //! Renders from plain data ([`SidebarData`]) and reports clicks as actions (`crate::actions`); it
 //! holds no state of its own.
 
-use gpui::{AnimationExt, App, Entity, FontWeight, Hsla, MouseButton, SharedString, Window, div, prelude::*, px};
+use gpui::{AnimationExt, App, Entity, FontWeight, Hsla, MouseButton, SharedString, Window, div, prelude::*, px, relative};
 use wack_core::ChatKind;
 
 use crate::{
@@ -39,6 +41,8 @@ use crate::{
 };
 
 pub const SIDEBAR_WIDTH: gpui::Pixels = px(252.);
+/// How long the sidebar takes to slide between its normal list and the Archived view.
+pub const ARCHIVED_SLIDE: std::time::Duration = crate::motion::ARRIVE;
 /// A project's monogram, and the padding before it: its chats' rail drops from its middle.
 const MONOGRAM: f32 = 20.;
 const ROW_INSET: f32 = 4.;
@@ -185,14 +189,51 @@ pub enum ChatState {
     Unread,
 }
 
+/// One frame of the sidebar's slide between its normal list (`0`) and the Archived view (`1`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ArchivedFrame {
+    /// Horizontal offset for each panel, as a share of the sidebar's width.
+    normal_left: f32,
+    archived_left: f32,
+    /// Opacity for each panel: solid at rest, fading softly towards the edges while sliding.
+    normal_opacity: f32,
+    archived_opacity: f32,
+}
+
+impl ArchivedFrame {
+    /// Returns both panels' positions and opacities while the slide is in flight, or `None` at
+    /// either settled end.
+    fn at(progress: f32) -> Option<Self> {
+        let p = progress.clamp(0., 1.);
+        (p > 0.001 && p < 0.999).then(|| Self {
+            normal_left: -p,
+            archived_left: 1. - p,
+            normal_opacity: (1. - p).powf(0.6),
+            archived_opacity: p.powf(0.6),
+        })
+    }
+}
+
 #[derive(IntoElement)]
 pub struct Sidebar {
     data: SidebarData,
+    /// How far open the Archived view is (0 = normal list, 1 = archived list).
+    archived_shown: f32,
+    /// The last Archived view data, kept while it slides shut after `data.archived` turns `None`.
+    outgoing_archived: Option<ArchivedData>,
 }
 
 impl Sidebar {
     pub fn new(data: SidebarData) -> Self {
-        Self { data }
+        let archived_shown = if data.archived.is_some() { 1. } else { 0. };
+        Self { data, archived_shown, outgoing_archived: None }
+    }
+
+    /// Draws the sidebar partway between its normal list (`0`) and its Archived view (`1`).
+    pub fn transitioning(mut self, archived_shown: f32, outgoing_archived: Option<ArchivedData>) -> Self {
+        self.archived_shown = archived_shown.clamp(0., 1.);
+        self.outgoing_archived = outgoing_archived;
+        self
     }
 }
 
@@ -204,65 +245,183 @@ fn dispatch(action: impl gpui::Action) -> impl Fn(&gpui::ClickEvent, &mut Window
     }
 }
 
+fn normal_list(
+    area: ChatKind,
+    pinned: Vec<ProjectRow>,
+    projects: Vec<ProjectRow>,
+    groups: Vec<ChatGroup>,
+    searching: bool,
+    theme: &Theme,
+) -> gpui::Div {
+    let empty = pinned.is_empty() && projects.is_empty();
+    let mut list = div().flex().flex_col().px(px(10.)).pt(px(10.)).pb(px(16.)).gap(px(2.));
+    if searching && groups.is_empty() && pinned.is_empty() && projects.is_empty() {
+        list = list.child(div().px(px(10.)).pt(px(8.)).typography(Type::Ui).text_color(theme.text_dim).child(NO_MATCHES));
+    } else if area == ChatKind::Chat {
+        if groups.is_empty() {
+            list = list.child(
+                div().px(px(10.)).pt(px(8.)).typography(Type::Ui).text_color(theme.text_dim).child(CHAT_AREA_EMPTY),
+            );
+        }
+        for group in groups {
+            list = list.child(label_text(group.label, theme));
+            list = list.child(
+                div().flex().flex_col().gap(px(1.)).children(group.chats.into_iter().map(|chat| chat_row(chat, theme))),
+            );
+        }
+    } else if !pinned.is_empty() {
+        list = list.child(label("Pinned", theme));
+        for project in pinned {
+            list = list.child(project_rows(project, theme));
+        }
+    }
+    if area == ChatKind::Code && (!projects.is_empty() || (empty && !searching)) {
+        list = list.child(label("Projects", theme));
+        for project in projects {
+            list = list.child(project_rows(project, theme));
+        }
+    }
+    if !searching && empty && area == ChatKind::Code {
+        list = list.child(
+            div()
+                .px(px(10.))
+                .pt(px(4.))
+                .typography(Type::Ui)
+                .text_color(theme.text_dim)
+                .child("Add a folder to start a chat in it."),
+        );
+    }
+    if !searching && area == ChatKind::Code {
+        list = list.child(add_project_row(theme));
+    }
+    list
+}
+
+fn archived_list(archived: ArchivedData, searching: bool, theme: &Theme) -> gpui::Div {
+    let mut list = div().flex().flex_col().px(px(10.)).pt(px(10.)).pb(px(16.)).gap(px(2.));
+    if archived.rows.is_empty() {
+        let words = if searching { "No archived chats match your search." } else { "No archived chats." };
+        list = list.child(div().px(px(10.)).pt(px(8.)).typography(Type::Ui).text_color(theme.text_dim).child(words));
+    }
+    list.children(archived.rows.into_iter().map(|row| archived_row(row, theme)))
+}
+
 impl RenderOnce for Sidebar {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
-        let empty = self.data.pinned.is_empty() && self.data.projects.is_empty();
         let searching = self.data.searching;
         let has_archived = self.data.has_archived;
         let search = self.data.search.clone().map(|field| search_field(field, searching, &theme));
         let archive_open = self.data.archived.is_some();
-        let top = match &self.data.archived {
-            Some(archived) => archived_header(archived.total, archived.confirming_all, &theme).into_any_element(),
-            None => new_chat_pill(&theme).into_any_element(),
+        let archived = self.data.archived.or(self.outgoing_archived);
+        let p = if archived.is_some() { self.archived_shown.clamp(0., 1.) } else { 0. };
+        let frame = ArchivedFrame::at(p);
+
+        let top = match (frame, &archived) {
+            (Some(frame), Some(archived)) => div()
+                .relative()
+                .w_full()
+                .h(px(34.))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(relative(frame.normal_left))
+                        .w_full()
+                        .px(px(10.))
+                        .opacity(frame.normal_opacity)
+                        .child(new_chat_pill(&theme)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(relative(frame.archived_left))
+                        .w_full()
+                        .px(px(10.))
+                        .opacity(frame.archived_opacity)
+                        .child(archived_header(archived.total, archived.confirming_all, &theme)),
+                ),
+            (None, Some(archived)) if p >= 0.5 => div()
+                .relative()
+                .w_full()
+                .h(px(34.))
+                .overflow_hidden()
+                .child(div().w_full().px(px(10.)).child(archived_header(archived.total, archived.confirming_all, &theme))),
+            _ => div()
+                .relative()
+                .w_full()
+                .h(px(34.))
+                .overflow_hidden()
+                .child(div().w_full().px(px(10.)).child(new_chat_pill(&theme))),
         };
 
-        let mut list = div().flex().flex_col().px(px(10.)).pt(px(10.)).pb(px(16.)).gap(px(2.));
-        if let Some(archived) = self.data.archived {
-            if archived.rows.is_empty() {
-                let words = if searching { "No archived chats match your search." } else { "No archived chats." };
-                list = list.child(div().px(px(10.)).pt(px(8.)).typography(Type::Ui).text_color(theme.text_dim).child(words));
-            }
-            list = list.children(archived.rows.into_iter().map(|row| archived_row(row, &theme)));
-        } else if searching && self.data.groups.is_empty() && self.data.pinned.is_empty() && self.data.projects.is_empty() {
-            list = list.child(div().px(px(10.)).pt(px(8.)).typography(Type::Ui).text_color(theme.text_dim).child(NO_MATCHES));
-        } else if self.data.area == ChatKind::Chat {
-            if self.data.groups.is_empty() {
-                list = list.child(
-                    div().px(px(10.)).pt(px(8.)).typography(Type::Ui).text_color(theme.text_dim).child(CHAT_AREA_EMPTY),
-                );
-            }
-            for group in self.data.groups {
-                list = list.child(label_text(group.label, &theme));
-                list = list.child(
-                    div().flex().flex_col().gap(px(1.)).children(group.chats.into_iter().map(|chat| chat_row(chat, &theme))),
-                );
-            }
-        } else if !self.data.pinned.is_empty() {
-            list = list.child(label("Pinned", &theme));
-            for project in self.data.pinned {
-                list = list.child(project_rows(project, &theme));
-            }
-        }
-        if !archive_open && self.data.area == ChatKind::Code && (!self.data.projects.is_empty() || (empty && !searching)) {
-            list = list.child(label("Projects", &theme));
-            for project in self.data.projects {
-                list = list.child(project_rows(project, &theme));
-            }
-        }
-        if !archive_open && !searching && empty && self.data.area == ChatKind::Code {
-            list = list.child(
+        let scroll_list = |id: &'static str, body: gpui::Div| div().id(id).flex_1().min_h_0().w_full().overflow_y_scroll().child(body);
+        let lists = match (frame, archived) {
+            (Some(frame), Some(archived)) => {
+                let normal = normal_list(self.data.area, self.data.pinned, self.data.projects, self.data.groups, searching, &theme);
+                let archived = archived_list(archived, searching, &theme);
                 div()
-                    .px(px(10.))
-                    .pt(px(4.))
-                    .typography(Type::Ui)
-                    .text_color(theme.text_dim)
-                    .child("Add a folder to start a chat in it."),
-            );
-        }
-        if !archive_open && !searching && self.data.area == ChatKind::Code {
-            list = list.child(add_project_row(&theme));
-        }
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(relative(frame.normal_left))
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .opacity(frame.normal_opacity)
+                            .child(scroll_list("sidebar-list", normal)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(relative(frame.archived_left))
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .opacity(frame.archived_opacity)
+                            .child(scroll_list("sidebar-archived-list", archived)),
+                    )
+            }
+            (None, Some(archived)) if p >= 0.5 => {
+                let archived = archived_list(archived, searching, &theme);
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(scroll_list("sidebar-archived-list", archived))
+            }
+            _ => {
+                let normal = normal_list(self.data.area, self.data.pinned, self.data.projects, self.data.groups, searching, &theme);
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(scroll_list("sidebar-list", normal))
+            }
+        };
 
         div()
             .flex_none()
@@ -274,15 +433,16 @@ impl RenderOnce for Sidebar {
             // No ground of its own: the shell lays the sidebar's, a tint when a picture is behind.
             .child(
                 div()
+                    .flex_none()
+                    .w_full()
                     .flex()
                     .flex_col()
-                    .px(px(10.))
                     .gap(px(1.))
                     .pt(px(4.))
                     .child(top)
-                    .when_some(search, |top, search| top.child(div().pt(px(8.)).child(search))),
+                    .when_some(search, |top, search| top.child(div().w_full().px(px(10.)).pt(px(8.)).child(search))),
             )
-            .child(div().id("sidebar-list").flex_1().min_h_0().overflow_y_scroll().child(list))
+            .child(lists)
             .child(
                 div()
                     .flex_none()
@@ -292,7 +452,14 @@ impl RenderOnce for Sidebar {
                     .items_center()
                     .gap(px(4.))
                     .child(div().flex_1().child(settings_row(&theme)))
-                    .when(has_archived || archive_open, |foot| foot.child(archived_button(archive_open, &theme))),
+                    .when(has_archived || archive_open || p > 0.001, |foot| {
+                        let button = archived_button(archive_open, p, &theme);
+                        if !has_archived && !archive_open {
+                            foot.child(div().opacity(frame.map_or(p, |frame| frame.archived_opacity)).child(button))
+                        } else {
+                            foot.child(button)
+                        }
+                    }),
             )
     }
 }
@@ -695,8 +862,16 @@ fn search_field(field: Entity<TextField>, searching: bool, theme: &Theme) -> imp
         .tag("sidebar-search")
 }
 
-/// The foot's way into the Archived view, lit while it is open.
-fn archived_button(open: bool, theme: &Theme) -> impl IntoElement {
+/// The foot's way into the Archived view, lit as it slides open.
+fn archived_button(open: bool, lit: f32, theme: &Theme) -> impl IntoElement {
+    let lit = lit.clamp(0., 1.);
+    let icon = if lit <= 0.001 {
+        theme.text_dim
+    } else if lit >= 0.999 {
+        theme.accent_text
+    } else {
+        theme.text_dim.blend(Hsla { a: theme.accent_text.a * lit, ..theme.accent_text })
+    };
     div()
         .id("show-archived")
         .flex_none()
@@ -705,11 +880,19 @@ fn archived_button(open: bool, theme: &Theme) -> impl IntoElement {
         .flex()
         .items_center()
         .justify_center()
-        .when(open, |button| button.bg(theme.accent_wash))
-        .when(!open, |button| button.hover(|button| button.bg(theme.hover)))
+        .map(|button| {
+            if lit <= 0.001 {
+                button.hover(|button| button.bg(theme.hover))
+            } else if lit >= 0.999 {
+                button.bg(theme.accent_wash)
+            } else {
+                let wash = Hsla { a: theme.accent_wash.a * lit, ..theme.accent_wash };
+                button.bg(wash).hover(move |button| button.bg(theme.hover.blend(wash)))
+            }
+        })
         .tooltip(tip(if open { "Back to chats" } else { "Archived chats" }))
         .cursor_pointer().on_click(dispatch(ToggleArchived))
-        .child(Icon::Archive.view(px(15.), if open { theme.accent_text } else { theme.text_dim }))
+        .child(Icon::Archive.view(px(15.), icon))
         .tag("show-archived")
 }
 
@@ -912,5 +1095,30 @@ mod tests {
         assert!(matches_search("Fix the decoder wackcode", &search_terms("deco wack")), "a project's name counts in Code");
         assert!(search_terms(" \t ").is_empty());
         assert!(matches_search("anything", &[]), "nothing typed hides nothing");
+    }
+
+    #[test]
+    fn archived_slide_separates_panels_and_settles_at_both_ends() {
+        assert_eq!(ArchivedFrame::at(0.), None, "settled on normal chats");
+        assert_eq!(ArchivedFrame::at(1.), None, "settled on archived chats");
+        assert_eq!(ArchivedFrame::at(-0.5), None, "clamped below zero");
+        assert_eq!(ArchivedFrame::at(1.5), None, "clamped above one");
+
+        let mid = ArchivedFrame::at(0.5).expect("halfway draws both panels");
+        assert!((mid.normal_left + 0.5).abs() < 1e-6);
+        assert!((mid.archived_left - 0.5).abs() < 1e-6);
+        assert!((mid.normal_opacity - mid.archived_opacity).abs() < 1e-6, "symmetric opacity at midpoint");
+        assert!(mid.normal_opacity > 0.6 && mid.normal_opacity < 0.75);
+
+        let mut last_normal = 0.;
+        let mut last_archived = 1.;
+        for step in 1..100 {
+            let p = step as f32 / 100.;
+            let frame = ArchivedFrame::at(p).expect("in flight");
+            assert!((frame.archived_left - frame.normal_left - 1.).abs() < 1e-5, "panels stay one width apart");
+            assert!(frame.normal_left < last_normal && frame.archived_left < last_archived, "both panels move left together");
+            last_normal = frame.normal_left;
+            last_archived = frame.archived_left;
+        }
     }
 }

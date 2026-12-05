@@ -142,6 +142,27 @@ pub fn all() -> Vec<Scene> {
             },
         },
         Scene {
+            name: "sidebar-archived-slide",
+            description: "The sidebar partway between its normal list and the Archived view: header and list sliding side by side while search and foot stay anchored.",
+            size: WINDOW,
+            build: |_, cx| {
+                let sidebar = fixtures::sidebar_archived_transition(cx);
+                let screen = Screen::NewChat { project: fixtures::project(), composer: fixtures::composer_empty(true), notice: None };
+                cx.new(|_| Shell::showing_tabs(sidebar, screen, fixtures::strip(None)).with_archived_shown(0.45)).into()
+            },
+        },
+        Scene {
+            name: "sidebar-archived-slide-backdrop",
+            description: "The sidebar's Archived slide over a frosted-glass backdrop.",
+            size: WINDOW,
+            build: |_, cx| {
+                let sidebar = fixtures::sidebar_archived_transition(cx);
+                let picture = over(fixtures::backdrop(wack_core::Texture::None), cx);
+                let screen = Screen::NewChat { project: fixtures::project(), composer: fixtures::composer_empty(true), notice: None };
+                cx.new(|_| Shell::showing_tabs(sidebar, screen, fixtures::strip(None)).with_backdrop(picture).with_archived_shown(0.45)).into()
+            },
+        },
+        Scene {
             name: "chat-area-start",
             description: "A brand-new Chat chat right after its first message: time divider, user bubble and typing bubble starting cleanly at the top.",
             size: WINDOW,

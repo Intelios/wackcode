@@ -198,6 +198,13 @@ pub struct Shell {
     pane_menu: bool,
     /// How open the sidebar is (0–1), easing as it opens and closes; unset until the first frame.
     sidebar_open: Option<motion::Ease>,
+    /// How far open the sidebar's Archived view is (0 = normal list, 1 = archived list), easing as
+    /// it opens and closes; unset until the first frame.
+    archived_view: Option<motion::Ease>,
+    /// The Archived view's last data, kept while it slides back out after closing.
+    outgoing_archived: Option<ArchivedData>,
+    /// A scene's fixed Archived view transition progress (0–1).
+    scene_archived_shown: Option<f32>,
     /// A scene's panes and sidebar preference; the app's come from the chat and the store.
     scene_panes: Option<ChatPanes>,
     scene_sidebar_hidden: bool,
@@ -334,6 +341,9 @@ impl Shell {
             dragging: None,
             pane_menu: false,
             sidebar_open: None,
+            archived_view: None,
+            outgoing_archived: None,
+            scene_archived_shown: None,
             scene_panes: None,
             scene_sidebar_hidden: false,
             scene_chat_menu: None,
@@ -389,6 +399,9 @@ impl Shell {
             dragging: None,
             pane_menu: false,
             sidebar_open: None,
+            archived_view: None,
+            outgoing_archived: None,
+            scene_archived_shown: None,
             scene_panes: None,
             scene_sidebar_hidden: false,
             scene_chat_menu: None,
@@ -459,6 +472,12 @@ impl Shell {
     /// A scene with a pre-settled text selection highlight and Copy pill.
     pub fn with_selection(mut self, selection: crate::select::Selection) -> Self {
         self.text_selection = selection;
+        self
+    }
+
+    /// A scene caught partway between the sidebar's normal list (`0`) and Archived view (`1`).
+    pub fn with_archived_shown(mut self, shown: f32) -> Self {
+        self.scene_archived_shown = Some(shown.clamp(0., 1.));
         self
     }
 
@@ -1057,6 +1076,20 @@ impl Shell {
         .detach();
     }
 
+    /// Starts the sidebar's Archived view slide from the click's instant, so the first drawn frame
+    /// is already moving.
+    fn sync_archived_ease(&mut self, cx: &App) {
+        let Some(app) = self.app() else { return };
+        let app = app.read(cx);
+        if app.selection() == &Selection::Settings {
+            return;
+        }
+        let target = if app.archived_open { 1. } else { 0. };
+        if let Some(ease) = &mut self.archived_view {
+            ease.toward(target, cx.reduce_motion());
+        }
+    }
+
     /// Changes the backdrop's settings, when there is one.
     fn change_backdrop(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut wack_core::Backdrop)) {
         self.with_app(cx, |app, cx| {
@@ -1069,6 +1102,14 @@ impl Shell {
                 cx,
             )
         });
+    }
+}
+
+/// Clears row/header confirmation pills on an outgoing Archived snapshot while it slides shut.
+fn clear_archived_confirming(archived: &mut ArchivedData) {
+    archived.confirming_all = false;
+    for row in &mut archived.rows {
+        row.confirming = None;
     }
 }
 
@@ -1137,16 +1178,52 @@ impl Render for Shell {
         });
         // An area hop: Chat sits to the right of Code on the switch, so its page comes in from the
         // right and Code's from the left. Nothing moves at launch.
-        if self.area.is_some_and(|last| last != sidebar_data.area) {
+        let area_changed = self.area.is_some_and(|last| last != sidebar_data.area);
+        if area_changed {
             self.hops += 1;
         }
         self.area = Some(sidebar_data.area);
         // Opening or closing Settings rebuilds the window, as version 2 did.
         let in_settings = matches!(screen, Screen::Settings(_));
-        if self.was_settings.is_some_and(|was| was != in_settings) {
+        let settings_changed = self.was_settings.is_some_and(|was| was != in_settings);
+        if settings_changed {
             self.rebuilds += 1;
         }
         self.was_settings = Some(in_settings);
+        let still = cx.reduce_motion();
+        let archive_open = sidebar_data.archived.is_some();
+        let archived_target = if archive_open { 1. } else { 0. };
+        if let Some(archived) = &sidebar_data.archived {
+            self.outgoing_archived = Some(archived.clone());
+        } else if let Some(outgoing) = &mut self.outgoing_archived {
+            clear_archived_confirming(outgoing);
+        }
+        let archived_shown = if let Some(shown) = self.scene_archived_shown {
+            shown.clamp(0., 1.)
+        } else if area_changed || settings_changed {
+            // Switching areas hops the whole sidebar, and opening or closing Settings rebuilds
+            // the window, so the Archived view lands straight at its new state without sliding.
+            self.archived_view = Some(motion::Ease::at(archived_target).lasting(crate::sidebar::ARCHIVED_SLIDE));
+            if !archive_open {
+                self.outgoing_archived = None;
+            }
+            archived_target
+        } else {
+            let ease = self
+                .archived_view
+                .get_or_insert_with(|| motion::Ease::at(archived_target).lasting(crate::sidebar::ARCHIVED_SLIDE));
+            ease.toward(archived_target, still);
+            if ease.moving() {
+                window.request_animation_frame();
+                ease.value()
+            } else {
+                if !archive_open {
+                    self.outgoing_archived = None;
+                }
+                archived_target
+            }
+        };
+        let outgoing_archived = (!archive_open && archived_shown > 0.001).then(|| self.outgoing_archived.clone()).flatten();
         let hop = (self.hops > 0).then(|| {
             let from = if sidebar_data.area == ChatKind::Chat { motion::HOP } else { -motion::HOP };
             (self.hops, from)
@@ -1370,7 +1447,10 @@ impl Render for Shell {
                         "rebuild-sidebar-rows",
                         div().w_full().flex_1().min_h_0().flex().flex_col().child(match settings_nav {
                             Some((section, connections, prompt_count)) => settings::nav(section, connections, prompt_count, &theme).into_any_element(),
-                            None => hop_in("hop-sidebar", Sidebar::new(sidebar_data).into_any_element()),
+                            None => hop_in(
+                                "hop-sidebar",
+                                Sidebar::new(sidebar_data).transitioning(archived_shown, outgoing_archived).into_any_element(),
+                            ),
                         }),
                         ms(100),
                         0.,
@@ -1612,13 +1692,19 @@ impl Render for Shell {
                 }))
                 .on_action(cx.listener(|shell, _: &RevealScratchpad, _, cx| shell.with_app(cx, |app, _| app.reveal_scratchpad())))
                 .on_action(cx.listener(|shell, _: &CopyScratchpadPath, _, cx| shell.with_app(cx, |app, cx| app.copy_scratchpad_path(cx))))
-                .on_action(cx.listener(|shell, _: &ToggleArchived, _, cx| shell.with_app(cx, |app, cx| app.toggle_archived(cx))))
+                .on_action(cx.listener(|shell, _: &ToggleArchived, _, cx| {
+                    shell.with_app(cx, |app, cx| app.toggle_archived(cx));
+                    shell.sync_archived_ease(cx);
+                }))
                 .on_action(cx.listener(|shell, action: &RevealScratchpadFile, _, cx| {
                     let path = action.path.clone();
                     shell.with_app(cx, |app, _| app.reveal_scratchpad_file(&path));
                 }))
                 .on_action(cx.listener(|shell, _: &ClearSearch, _, cx| shell.with_app(cx, |app, cx| app.clear_search(cx))))
-                .on_action(cx.listener(|shell, _: &DeleteAllArchived, _, cx| shell.with_app(cx, |app, cx| app.delete_all_archived(cx))))
+                .on_action(cx.listener(|shell, _: &DeleteAllArchived, _, cx| {
+                    shell.with_app(cx, |app, cx| app.delete_all_archived(cx));
+                    shell.sync_archived_ease(cx);
+                }))
                 .on_action(cx.listener(|shell, action: &ArchiveChat, _, cx| {
                     let id = action.id.clone();
                     shell.with_app(cx, |app, cx| app.archive_chat(&id, true, cx));
@@ -1633,10 +1719,12 @@ impl Render for Shell {
                 .on_action(cx.listener(|shell, action: &UnarchiveChat, _, cx| {
                     let (id, ask) = (action.id.clone(), action.ask);
                     shell.with_app(cx, |app, cx| app.unarchive_chat(&id, ask, cx));
+                    shell.sync_archived_ease(cx);
                 }))
                 .on_action(cx.listener(|shell, action: &DeleteArchivedChat, _, cx| {
                     let id = action.id.clone();
                     shell.with_app(cx, |app, cx| app.delete_archived_chat(&id, cx));
+                    shell.sync_archived_ease(cx);
                 }))
                 .on_action(cx.listener(|shell, _: &ToggleProjectPicker, _, cx| shell.with_app(cx, |app, cx| app.toggle_project_picker(cx))))
                 .on_action(cx.listener(|shell, _: &CloseProjectPicker, _, cx| shell.with_app(cx, |app, cx| app.close_project_picker(cx))))
@@ -4817,5 +4905,34 @@ mod tests {
     fn model_names_drop_the_organisation() {
         assert_eq!(model_name("zai-org/GLM-5.3-Flash"), "GLM-5.3-Flash");
         assert_eq!(model_name("claude-opus-5-5"), "claude-opus-5-5");
+    }
+
+    #[test]
+    fn outgoing_archived_snapshot_drops_confirmation_pills() {
+        let mut archived = ArchivedData {
+            total: 2,
+            confirming_all: true,
+            rows: vec![
+                ArchivedRow {
+                    id: "a".into(),
+                    title: "First".into(),
+                    age: "now".into(),
+                    place: "Chat".into(),
+                    selected: false,
+                    confirming: Some(RowConfirm::Delete),
+                },
+                ArchivedRow {
+                    id: "b".into(),
+                    title: "Second".into(),
+                    age: "2d".into(),
+                    place: "wackcode".into(),
+                    selected: true,
+                    confirming: Some(RowConfirm::Unarchive),
+                },
+            ],
+        };
+        clear_archived_confirming(&mut archived);
+        assert!(!archived.confirming_all);
+        assert!(archived.rows.iter().all(|row| row.confirming.is_none()));
     }
 }

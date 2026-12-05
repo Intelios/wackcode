@@ -2389,6 +2389,34 @@ pub fn chat_archived_sidebar(cx: &mut gpui::App) -> SidebarData {
     }
 }
 
+/// The Code sidebar with both its normal projects and its Archived chats loaded, for mid-slide
+/// transition scenes.
+pub fn sidebar_archived_transition(cx: &mut gpui::App) -> SidebarData {
+    use crate::sidebar::{ArchivedData, ArchivedRow};
+    let row = |title: &'static str, age: &'static str, place: &'static str| ArchivedRow {
+        id: title.into(),
+        title: title.into(),
+        age: age.into(),
+        place: place.into(),
+        selected: false,
+        confirming: None,
+    };
+    SidebarData {
+        search: Some(search_field("", cx)),
+        has_archived: true,
+        archived: Some(ArchivedData {
+            total: 3,
+            confirming_all: false,
+            rows: vec![
+                row("Audit the token cache", "2h", "wackcode"),
+                row("Export usage ledger CSV", "3d", "TokenTrail"),
+                row("Rewrite the shelf shader", "2w", "Media-Logger"),
+            ],
+        }),
+        ..sidebar(Selected::Finished)
+    }
+}
+
 /// An archived Chat chat on screen: its transcript, and in the composer's place the line that
 /// says so with Unarchive.
 pub fn archived_chat() -> crate::shell::Screen {

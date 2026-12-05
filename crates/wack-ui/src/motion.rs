@@ -10,7 +10,8 @@
 //! - **Between areas** ([`slide_in`], [`HOP`]): switching between Code and Chat, the sidebar's
 //!   page and the stage arrive from the side of the switch's segment while its pill glides.
 //! - **Between states** ([`Ease`]): the picture clears on a new chat and frosts over once the
-//!   first message is sent.
+//!   first message is sent; the sidebar's header and list slide horizontally between the normal
+//!   list and the Archived view while the search field and foot stay put (`sidebar::ARCHIVED_SLIDE`).
 //! - **At work** ([`paddling`], [`sheen_band`], [`shining_text`], [`sweeping_text`],
 //!   [`breathing`]): the duck paddles while the agent works, a light crosses its chat's tab and
 //!   runs along what a live group is doing, a running commit breathes, and a running command

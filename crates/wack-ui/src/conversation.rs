@@ -349,6 +349,22 @@ pub struct Conversation {
     pub summaries: std::collections::HashMap<String, String>,
     /// When each summary that arrived this session did, so its line shows it coming in.
     pub named: std::collections::HashMap<String, std::time::Instant>,
+    /// The step-summary model's words for live groups' work so far, by group id, as each burst
+    /// of calls settles: what a live group's line says between steps. Never saved: the group's
+    /// own summary replaces it once it settles.
+    pub live_summaries: std::collections::HashMap<String, LiveSummary>,
+}
+
+/// The step-summary model's words for a live group's latest burst of calls.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveSummary {
+    /// The newest call they cover: the line shows them while it is still the group's newest.
+    pub through: String,
+    /// They cover the group from its first call, so they can name the group when it settles.
+    pub whole: bool,
+    pub text: String,
+    /// When they arrived, so the line shows them coming in.
+    pub at: std::time::Instant,
 }
 
 impl Turn {

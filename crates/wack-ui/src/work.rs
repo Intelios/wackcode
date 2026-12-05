@@ -1,7 +1,8 @@
 //! Turns a [`Conversation`] into the rows the transcript draws: what each tool call says in the
-//! work log, the diff an edit opens into, how long a turn took, and which groups of steps have
-//! settled for the step-summary model to name ([`settled_groups`]; a group is known by its first
-//! call's id). Pure, so it is tested here.
+//! work log, the diff an edit opens into, what a live group's line says it is doing
+//! ([`now_doing`]), how long a turn took, and which groups of steps have settled, or which live
+//! group's burst of calls has landed, for the step-summary model to name ([`settled_groups`],
+//! [`live_burst`]; a group is known by its first call's id). Pure, so it is tested here.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -16,7 +17,7 @@ use crate::{
     conversation::{Compaction, Conversation, Entry, News, Step, ToolStep, Turn, TurnEnd},
     markdown,
     suggestions,
-    transcript::{AgentLine, AgentState, AttachedFileShown, CommandShown, Detail, Diff, DiffLine, Item, LineKind, Meta, Target, Work, WorkRow},
+    transcript::{AgentLine, AgentState, AttachedFileShown, CommandShown, Detail, Diff, DiffLine, Doing, Item, LineKind, Meta, Target, Work, WorkRow},
 };
 
 /// Diff and output details show at most this many lines.
@@ -290,10 +291,10 @@ fn turn_work_items(
                 tally: "".into(),
                 label: "".into(),
                 live: true,
+                doing: Some(Doing::Starting),
                 thinking: false,
                 rows: Vec::new(),
                 key: key.to_string().into(),
-                hidden: 0,
                 named: None,
             }));
         }
@@ -363,7 +364,7 @@ fn turn_work_items(
                 let named = group_id(&steps).and_then(|id| conversation.named.get(id)).copied();
                 let (group_tally, group_label) = (tally(&rows), summarised.cloned().unwrap_or_else(|| sentence(&rows)));
                 let rows = gather_pictures(rows, open);
-                // Agents still out keep their work group open after it settles, as a live group is.
+                // Agents still out keep their work group open, live or settled.
                 let agents_out = rows.iter().any(|row| row.agent.as_ref().is_some_and(|agent| agent.state.working()));
                 // Only a single work group in a settled turn carries the turn's total duration;
                 // when commits split a turn into several groups, each settled group reads "Worked".
@@ -376,19 +377,26 @@ fn turn_work_items(
                     && turn.is_thinking()
                     && turn.reply.trim().is_empty()
                     && matches!(steps.last().map(|(_, step)| *step), Some(Step::Thought(_)));
-                // A live group shows its newest rows; the earlier ones fold until asked for.
-                let hidden = if group_live && !open.contains(&format!("{group_key}-all")) { rows.len().saturating_sub(LIVE_ROWS) } else { 0 };
-                // A live group stands open unless the user folded it to its line ("-shut"); a
-                // settled one is folded unless opened, or while agents it started are out.
-                let shown = if group_live { !open.contains(&format!("{group_key}{}", crate::transcript::SHUT)) } else { agents_out || open.contains(&group_key) };
+                // While live, the line says what it is doing, the step-summary model's live words
+                // standing in once they cover its newest call; they come in as a settled one's do.
+                let live_summary = group_live
+                    .then(|| group_id(&steps).and_then(|id| conversation.live_summaries.get(id)))
+                    .flatten()
+                    .filter(|live| counted_calls(&steps).last().is_some_and(|call| call.id == live.through));
+                let doing = group_live.then(|| now_doing(&rows, live_summary.map(|live| live.text.as_str())));
+                let named = if group_live { live_summary.map(|live| live.at) } else { named };
+                // Folded to its line until the reader opens it, live or settled, Claude Desktop's
+                // way; but open while agents it started are out, their rows being where they are
+                // opened. Opened live, it stays open as it settles: it is the same key.
+                let shown = open.contains(&group_key) || agents_out;
                 items.push(Item::Work(Work {
                     open: shown,
                     summary: group_summary.into(),
                     tally: group_tally.into(),
                     label: group_label.into(),
                     live: group_live,
+                    doing,
                     thinking,
-                    hidden,
                     rows,
                     key: group_key.into(),
                     named,
@@ -447,14 +455,72 @@ fn group_id<'a>(steps: &'a [(usize, &'a Step)]) -> Option<&'a str> {
     })
 }
 
-/// A group of steps that has settled and is worth a summary from the step-summary model.
+/// Steps worth a summary from the step-summary model: a group that has settled, or the newest
+/// burst of calls in a live one ([`live_burst`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SummaryJob {
     /// The group's id ([`group_id`]), which the summary is kept under.
     pub id: String,
+    /// The newest call the steps hold.
+    pub through: String,
+    /// The steps start at the group's first call.
+    pub whole: bool,
     /// What the agent meant: its words just before the group, or else the user's message.
     pub intent: String,
     pub steps: Vec<wack_core::step_summary::Step>,
+}
+
+/// The calls of a group as the step-summary model is told them.
+fn summary_steps(calls: &[&ToolStep]) -> Vec<wack_core::step_summary::Step> {
+    calls
+        .iter()
+        .map(|tool| {
+            let result = tool.result.as_ref();
+            wack_core::step_summary::Step {
+                tool: tool.name.clone(),
+                input: tool.input.as_ref().map(Value::to_string).unwrap_or_default(),
+                output: result.map(|result| result.text.chars().take(JOB_OUTPUT_CHARS).collect()).unwrap_or_default(),
+                failed: result.is_some_and(|result| result.is_error),
+            }
+        })
+        .collect()
+}
+
+/// The newest burst of calls in `turn`'s live group, once every call in it is answered (the
+/// model is about to be asked again): the calls after `covered[group]`, the newest call an
+/// earlier burst was asked about, when there are at least
+/// [`wack_core::step_summary::MIN_STEPS`] of them. Fewer wait to join the next burst: one
+/// step's own words already say it. `prompt` is the user's message the turn answers.
+pub fn live_burst(turn: &Turn, prompt: &str, covered: &HashMap<String, String>) -> Option<SummaryJob> {
+    if !turn.live || !turn.reply.trim().is_empty() {
+        return None;
+    }
+    let chunks = chunks(turn);
+    let Some(Chunk::Work(steps)) = chunks.last() else { return None };
+    let intent = match chunks.iter().rev().nth(1) {
+        Some(Chunk::Prose(_, text)) => text,
+        _ => prompt,
+    };
+    let id = group_id(steps)?;
+    let calls: Vec<&ToolStep> = counted_calls(steps).collect();
+    if calls.iter().any(|tool| tool.result.is_none()) {
+        return None;
+    }
+    let from = match covered.get(id) {
+        Some(through) => calls.iter().position(|tool| &tool.id == through).map_or(0, |at| at + 1),
+        None => 0,
+    };
+    let burst = &calls[from.min(calls.len())..];
+    if burst.len() < wack_core::step_summary::MIN_STEPS {
+        return None;
+    }
+    Some(SummaryJob {
+        id: id.to_string(),
+        through: burst.last()?.id.clone(),
+        whole: from == 0,
+        intent: intent.to_string(),
+        steps: summary_steps(burst),
+    })
 }
 
 /// Each output is cut to this many characters before the request cuts it again: enough for the
@@ -482,24 +548,25 @@ pub fn settled_groups(turn: &Turn, prompt: &str, wanted: impl Fn(&str) -> bool) 
                 if open || !answered || calls.len() < wack_core::step_summary::MIN_STEPS || !wanted(id) {
                     continue;
                 }
-                let steps = calls
-                    .iter()
-                    .map(|tool| {
-                        let result = tool.result.as_ref();
-                        wack_core::step_summary::Step {
-                            tool: tool.name.clone(),
-                            input: tool.input.as_ref().map(Value::to_string).unwrap_or_default(),
-                            output: result.map(|result| result.text.chars().take(JOB_OUTPUT_CHARS).collect()).unwrap_or_default(),
-                            failed: result.is_some_and(|result| result.is_error),
-                        }
-                    })
-                    .collect();
-                jobs.push(SummaryJob { id: id.to_string(), intent: intent.to_string(), steps });
+                let through = calls.last().map(|tool| tool.id.clone()).unwrap_or_default();
+                jobs.push(SummaryJob { id: id.to_string(), through, whole: true, intent: intent.to_string(), steps: summary_steps(&calls) });
             }
             _ => before = None,
         }
     }
     jobs
+}
+
+/// The live summary that already names a group settling as `job`, if one covered all of it:
+/// the group keeps it, with no second request.
+pub fn named_live<'a>(job: &SummaryJob, live: Option<&'a crate::conversation::LiveSummary>) -> Option<&'a str> {
+    live.filter(|live| live.whole && live.through == job.through).map(|live| live.text.as_str())
+}
+
+/// Whether the live summary out now, `out`, will name a group settling as `job` when it answers:
+/// it was asked about all of the group, through the same last call. The group waits for it.
+pub fn named_by(job: &SummaryJob, out: &SummaryJob) -> bool {
+    out.id == job.id && out.whole && out.through == job.through
 }
 
 /// Pictures the model read one after another, as one row: "Read 3 images", their thumbnails
@@ -592,11 +659,14 @@ pub fn tally(rows: &[WorkRow]) -> String {
         .join(" · ")
 }
 
-/// What a live log is doing now, for the status pill over the composer: its unfinished step in
-/// the present tense, with a path cut to its file ("Editing retry.rs", "Running cargo test").
-/// `None` between steps.
+/// The step under way in the present tense, with a path cut to its file ("Editing retry.rs",
+/// "Running cargo test"); a command the model described says what it said it does ("Running the
+/// test suite"). `None` between steps.
 pub fn activity(rows: &[WorkRow]) -> Option<String> {
     let row = rows.iter().rev().find(|row| row.meta.running())?;
+    if let (true, Target::Words(described)) = (is_command_verb(&row.verb), &row.target) {
+        return Some(capitalised(&progressive(described).unwrap_or_else(|| described.to_string())));
+    }
     let verb = present(&row.verb);
     let target = match &row.target {
         Target::Code(text) if row.verb.as_ref() == "Fetched" => text.split('/').next().unwrap_or(text).to_string(),
@@ -613,30 +683,59 @@ pub fn activity(rows: &[WorkRow]) -> Option<String> {
     })
 }
 
-/// What a live group's line says it is doing: the kind of work its step under way is, not the
-/// step (its row says that): "Exploring the code", "Editing files", "Running a command".
-/// "Working" between steps and while the model thinks, which its thought's row says itself.
-pub fn doing_now(rows: &[WorkRow]) -> &'static str {
-    let Some(row) = rows.iter().rev().find(|row| row.meta.running()) else { return "Working" };
-    if row.is_thought() {
-        return "Working";
+/// Verbs of shell commands, and of waiting on them: while one runs, its words sweep in the
+/// accent and its clock counts in it.
+pub fn is_command_verb(verb: &str) -> bool {
+    matches!(verb, "Ran" | "Watching" | "Watch" | "Waited")
+}
+
+/// What a live group's line says, Claude Desktop's way: never a bare "Working" once there is a
+/// step to name. The first that holds:
+///
+/// 1. a step under way, in the present tense ([`activity`]); a command with its clock;
+/// 2. `summary`, the step-summary model's live words, when they cover the group's newest call
+///    (they come between bursts of calls, while the model thinks about the next);
+/// 3. a thought under way: "Thinking", and its clock;
+/// 4. the newest finished step, as its own line would say it ("Read retry.rs");
+/// 5. "Working", before there is anything to name.
+pub fn now_doing(rows: &[WorkRow], summary: Option<&str>) -> Doing {
+    let running = rows.iter().rev().find(|row| row.meta.running());
+    if let Some(row) = running.filter(|row| !row.is_thought()) {
+        let words = if row.agent.is_some() {
+            match rows.iter().filter(|row| row.agent.is_some() && row.meta.running()).count() {
+                1 => "Waiting on an agent".to_string(),
+                agents => format!("Waiting on {agents} agents"),
+            }
+        } else if row.verb.as_ref() == "Asked" {
+            "Waiting for your answer".to_string()
+        } else {
+            activity(std::slice::from_ref(row)).unwrap_or_else(|| "Working".into())
+        };
+        let clock = match &row.meta {
+            Meta::Clock(time) => Some(time.clone()),
+            _ => None,
+        };
+        return Doing::Step { words: words.into(), command: is_command_verb(&row.verb), clock };
     }
-    if row.agent.is_some() {
-        return "Waiting on agents";
+    if let Some(summary) = summary {
+        return Doing::Summary(summary.to_string().into());
     }
-    match row.verb.as_ref() {
-        "Read" | "Listed" | "Searched" | "Found" | "Looked for" => "Exploring the code",
-        "Edited" | "Wrote" | "Editing" | "Writing" => "Editing files",
-        "Ran" | "Watching" | "Watch" | "Waited" | "Batched" => "Running a command",
-        "Searched the web" | "Fetched" => "Searching the web",
-        "Asked" => "Waiting for your answer",
-        "Used skill" => "Using a skill",
-        "Saved memory" | "Updated memory" | "Recalled memory" | "Forgot memory" => "Minding its memory",
-        verb if CANVAS_VERBS.contains(&verb) => "Drawing on the canvas",
-        verb if BROWSER_VERBS.contains(&verb) => "Using the browser",
-        verb if COMPUTER_VERBS.contains(&verb) => "Using your Mac",
-        _ => "Working",
+    if let Some(row) = running {
+        return match row.meta {
+            Meta::Thinking { started, at } => Doing::Thinking { started: Some(started), at },
+            _ => Doing::Thinking { started: None, at: 0 },
+        };
     }
+    for row in rows.iter().rev() {
+        let failed = matches!(row.meta, Meta::Failed(_));
+        // Its words without the count of failures: the line says "failed" in danger's colour.
+        let unfailed = WorkRow { meta: Meta::None, ..row.clone() };
+        let words = sentence(std::slice::from_ref(&unfailed));
+        if !words.is_empty() {
+            return Doing::Done { words: words.into(), failed };
+        }
+    }
+    Doing::Starting
 }
 
 /// A step's verb in the present tense, for a step under way: "Edited" is "Editing".
@@ -788,8 +887,6 @@ fn step_row(
     row
 }
 
-/// Rows a live group shows before folding older ones behind "N earlier steps".
-pub const LIVE_ROWS: usize = 4;
 /// The newest reasoning a live thought's line carries, and the most its open body lays out:
 /// a long thought is never laid out whole on every word it streams.
 const STREAM_CHARS: usize = 240;
@@ -1082,10 +1179,15 @@ pub fn sentence(rows: &[WorkRow]) -> String {
             format!("{} and {last}", parts.join(", "))
         }
     };
+    capitalised(&text)
+}
+
+/// `text` with its first letter a capital.
+fn capitalised(text: &str) -> String {
     let mut letters = text.chars();
     match letters.next() {
         Some(first) => first.to_uppercase().chain(letters).collect(),
-        None => text,
+        None => String::new(),
     }
 }
 
@@ -1098,93 +1200,125 @@ fn quoted(target: &str) -> Option<String> {
     (!words.trim().is_empty() && words.chars().count() <= SHORT).then(|| words.to_string())
 }
 
-/// What a command did, from what the model said it does: "Run the test suite" is "ran the test
-/// suite". Only an opening verb it knows is turned, so a description that doesn't start with one
-/// (or runs long) is `None`, and the command is counted instead.
-fn past_tense(described: &str) -> Option<String> {
-    const IRREGULAR: [(&str, &str); 26] = [
-        ("run", "ran"),
-        ("rerun", "reran"),
-        ("build", "built"),
-        ("rebuild", "rebuilt"),
-        ("find", "found"),
-        ("make", "made"),
-        ("write", "wrote"),
-        ("rewrite", "rewrote"),
-        ("read", "read"),
-        ("reread", "reread"),
-        ("get", "got"),
-        ("set", "set"),
-        ("reset", "reset"),
-        ("put", "put"),
-        ("take", "took"),
-        ("see", "saw"),
-        ("do", "did"),
-        ("undo", "undid"),
-        ("send", "sent"),
-        ("show", "showed"),
-        ("split", "split"),
-        ("cut", "cut"),
-        ("sleep", "slept"),
-        ("bring", "brought"),
-        ("spin", "spun"),
-        ("hit", "hit"),
-    ];
-    const DOUBLED: [(&str, &str); 14] = [
-        ("stop", "stopped"),
-        ("commit", "committed"),
-        ("grep", "grepped"),
-        ("drop", "dropped"),
-        ("strip", "stripped"),
-        ("submit", "submitted"),
-        ("swap", "swapped"),
-        ("wrap", "wrapped"),
-        ("log", "logged"),
-        ("tag", "tagged"),
-        ("zip", "zipped"),
-        ("unzip", "unzipped"),
-        ("scan", "scanned"),
-        ("trim", "trimmed"),
-    ];
-    const REGULAR: [&str; 101] = [
-        "add", "analyse", "analyze", "append", "apply", "archive", "benchmark", "capture", "check", "clean", "clear", "click", "clone", "close", "collect",
-        "compare", "compile", "configure", "confirm", "convert", "copy", "count", "create", "debug", "decode", "delete", "deploy", "detect", "diff", "download",
-        "dump", "edit", "encode", "ensure", "examine", "execute", "exercise", "explore", "export", "extract", "fetch", "filter", "fix", "format", "gather",
-        "generate", "import", "inspect", "install", "kill", "launch", "lint", "list", "load", "locate", "look", "measure", "merge", "move", "open", "parse",
-        "patch", "peek", "ping", "poll", "preview", "print", "probe", "profile", "pull", "push", "query", "rebase", "record", "reload", "remove", "rename",
-        "render", "replace", "reproduce", "resize", "restart", "retry", "review", "save", "search", "serve", "simulate", "sort", "stage", "start", "stash",
-        "tail", "test", "time", "touch", "try", "type-check", "update", "verify", "wait",
-    ];
-    let turned = |word: &str| -> Option<String> {
-        let verb = word.to_lowercase();
-        IRREGULAR.iter().chain(DOUBLED.iter()).find(|(present, _)| *present == verb).map(|(_, past)| past.to_string()).or_else(|| {
-            REGULAR.contains(&verb.as_str()).then(|| {
-                if verb.ends_with('e') {
-                    format!("{verb}d")
-                } else if let Some(stem) = verb.strip_suffix('y').filter(|stem| !stem.ends_with(['a', 'e', 'o', 'u'])) {
-                    format!("{stem}ied")
-                } else {
-                    format!("{verb}ed")
-                }
-            })
-        })
-    };
+/// Opening verbs a command's description is turned by, beyond the regular ones: their past.
+const IRREGULAR: [(&str, &str); 26] = [
+    ("run", "ran"),
+    ("rerun", "reran"),
+    ("build", "built"),
+    ("rebuild", "rebuilt"),
+    ("find", "found"),
+    ("make", "made"),
+    ("write", "wrote"),
+    ("rewrite", "rewrote"),
+    ("read", "read"),
+    ("reread", "reread"),
+    ("get", "got"),
+    ("set", "set"),
+    ("reset", "reset"),
+    ("put", "put"),
+    ("take", "took"),
+    ("see", "saw"),
+    ("do", "did"),
+    ("undo", "undid"),
+    ("send", "sent"),
+    ("show", "showed"),
+    ("split", "split"),
+    ("cut", "cut"),
+    ("sleep", "slept"),
+    ("bring", "brought"),
+    ("spin", "spun"),
+    ("hit", "hit"),
+];
+/// Verbs whose last letter doubles before an ending: "stopped", "running".
+const DOUBLED: [&str; 24] = [
+    "stop", "commit", "grep", "drop", "strip", "submit", "swap", "wrap", "log", "tag", "zip", "unzip", "scan", "trim", "run", "rerun", "get", "set",
+    "reset", "put", "split", "cut", "spin", "hit",
+];
+const REGULAR: [&str; 101] = [
+    "add", "analyse", "analyze", "append", "apply", "archive", "benchmark", "capture", "check", "clean", "clear", "click", "clone", "close", "collect",
+    "compare", "compile", "configure", "confirm", "convert", "copy", "count", "create", "debug", "decode", "delete", "deploy", "detect", "diff", "download",
+    "dump", "edit", "encode", "ensure", "examine", "execute", "exercise", "explore", "export", "extract", "fetch", "filter", "fix", "format", "gather",
+    "generate", "import", "inspect", "install", "kill", "launch", "lint", "list", "load", "locate", "look", "measure", "merge", "move", "open", "parse",
+    "patch", "peek", "ping", "poll", "preview", "print", "probe", "profile", "pull", "push", "query", "rebase", "record", "reload", "remove", "rename",
+    "render", "replace", "reproduce", "resize", "restart", "retry", "review", "save", "search", "serve", "simulate", "sort", "stage", "start", "stash",
+    "tail", "test", "time", "touch", "try", "type-check", "update", "verify", "wait",
+];
+
+/// A verb the descriptions' tables know, lower-cased; `None` for any other word.
+fn known_verb(word: &str) -> Option<String> {
+    let verb = word.to_lowercase();
+    (IRREGULAR.iter().any(|(present, _)| *present == verb) || DOUBLED.contains(&verb.as_str()) || REGULAR.contains(&verb.as_str())).then_some(verb)
+}
+
+/// A known verb in the past tense: "check" is "checked", "run" is "ran".
+fn past_of(word: &str) -> Option<String> {
+    let verb = known_verb(word)?;
+    if let Some((_, past)) = IRREGULAR.iter().find(|(present, _)| *present == verb) {
+        return Some(past.to_string());
+    }
+    Some(if DOUBLED.contains(&verb.as_str()) {
+        format!("{verb}{}ed", &verb[verb.len() - 1..])
+    } else if verb.ends_with('e') {
+        format!("{verb}d")
+    } else if let Some(stem) = verb.strip_suffix('y').filter(|stem| !stem.ends_with(['a', 'e', 'o', 'u'])) {
+        format!("{stem}ied")
+    } else {
+        format!("{verb}ed")
+    })
+}
+
+/// A known verb with "-ing": "check" is "checking", "run" "running", "make" "making".
+fn ing_of(word: &str) -> Option<String> {
+    let verb = known_verb(word)?;
+    Some(if DOUBLED.contains(&verb.as_str()) {
+        format!("{verb}{}ing", &verb[verb.len() - 1..])
+    } else if let Some(stem) = verb.strip_suffix('e').filter(|stem| !stem.ends_with('e')) {
+        format!("{stem}ing")
+    } else {
+        format!("{verb}ing")
+    })
+}
+
+/// A description turned by `turn`: its opening verb, and any verb joined on after "and" or
+/// "then" ("…and extract the colours", "…, then show the diff"). `None` when it doesn't open with
+/// a verb the tables know, or runs long.
+fn described_as(described: &str, turn: impl Fn(&str) -> Option<String>) -> Option<String> {
     let described = described.trim().trim_end_matches('.');
     if described.chars().count() > 48 {
         return None;
     }
     let mut words = described.split(' ');
-    let mut said = vec![turned(words.next()?)?];
-    // A second step joined on ("…and extract the colours", "…, then show the diff") is done too.
+    let mut said = vec![turn(words.next()?)?];
     let mut joined = false;
     for word in words {
-        said.push(match turned(word) {
-            Some(past) if joined => past,
+        said.push(match turn(word) {
+            Some(turned) if joined => turned,
             _ => word.to_string(),
         });
         joined = matches!(word, "and" | "then");
     }
     Some(said.join(" "))
+}
+
+/// What a command did, from what the model said it does: "Run the test suite" is "ran the test
+/// suite". Only an opening verb it knows is turned, so a description that doesn't start with one
+/// (or runs long) is `None`, and the command is counted instead.
+fn past_tense(described: &str) -> Option<String> {
+    described_as(described, past_of)
+}
+
+/// A described command's words on its row, as Claude Desktop tenses them: while it runs,
+/// "Running the test suite"; done, "Ran the test suite". The model's own words stand where their
+/// opening verb isn't one the tables know.
+pub fn described_words(described: &str, running: bool) -> String {
+    let turned = if running { progressive(described) } else { past_tense(described) };
+    turned.map(|words| capitalised(&words)).unwrap_or_else(|| described.trim().trim_end_matches('.').to_string())
+}
+
+/// What a command is doing, from what the model said it does: "Run the test suite" is "running
+/// the test suite", as Claude Desktop says it while one runs. `None` as [`past_tense`] is.
+fn progressive(described: &str) -> Option<String> {
+    described_as(described, ing_of)
 }
 
 /// The kind of step a row counts as in a group's sentence; `None` for what is not counted
@@ -2724,6 +2858,149 @@ mod tests {
             Entry::Turn(turn) => Some(turn),
             _ => None,
         }).unwrap()
+    }
+
+    fn shown_row(verb: &str, target: Target, meta: Meta) -> WorkRow {
+        WorkRow { key: "k".into(), verb: verb.to_string().into(), target, meta, detail: None, open: false, agent: None, pictures: Vec::new() }
+    }
+
+    #[test]
+    fn a_live_line_names_what_is_under_way_then_what_was_done_never_just_working() {
+        let read = shown_row("Read", Target::Code("crates/wack-llm/src/retry.rs".into()), Meta::Note("142 lines".into()));
+        let reading = shown_row("Read", Target::Code("crates/wack-llm/src/retry.rs".into()), Meta::Running);
+        let step = |words: &str, command: bool, clock: Option<&str>| Doing::Step { words: words.into(), command, clock: clock.map(Into::into) };
+
+        assert_eq!(now_doing(&[], None), Doing::Starting);
+        assert_eq!(now_doing(&[read.clone(), reading], None), step("Reading retry.rs", false, None));
+        let running = shown_row("Ran", Target::Code("cargo test -p wack-llm".into()), Meta::Clock("14s".into()));
+        assert_eq!(now_doing(&[read.clone(), running.clone()], Some("Read the retry module")), step("Running cargo test -p wack-llm", true, Some("14s")), "what runs comes first");
+        let described = shown_row("Ran", Target::Words("Run the integration test suite".into()), Meta::Running);
+        assert_eq!(now_doing(&[described], None), step("Running the integration test suite", true, None), "never “Running Run …”");
+
+        // Between steps: the newest one done, as its own line says it.
+        assert_eq!(now_doing(std::slice::from_ref(&read), None), Doing::Done { words: "Read retry.rs".into(), failed: false });
+        let failed = shown_row("Ran", Target::Code("cargo test".into()), Meta::Failed("failed".into()));
+        assert_eq!(now_doing(&[read.clone(), failed], None), Doing::Done { words: "Ran cargo test".into(), failed: true });
+        let thought = shown_row("Thought for 2.0s", Target::Thought("".into()), Meta::None);
+        assert_eq!(now_doing(&[read.clone(), thought.clone()], None), Doing::Done { words: "Read retry.rs".into(), failed: false }, "a thought done says nothing");
+        assert_eq!(now_doing(std::slice::from_ref(&thought), None), Doing::Starting);
+
+        // The model thinking: its live summary while it has one for the newest call, else "Thinking".
+        let thinking = shown_row("Thinking", Target::Stream("".into()), Meta::Thinking { started: 1_000, at: 4_000 });
+        assert_eq!(now_doing(&[read.clone(), thinking.clone()], None), Doing::Thinking { started: Some(1_000), at: 4_000 });
+        assert_eq!(now_doing(&[read.clone(), thinking], Some("Found where retries wait")), Doing::Summary("Found where retries wait".into()));
+        assert_eq!(now_doing(std::slice::from_ref(&read), Some("Found where retries wait")), Doing::Summary("Found where retries wait".into()));
+
+        let asked = shown_row("Asked", Target::Words("Which header?".into()), Meta::Running);
+        assert_eq!(now_doing(&[asked], None), step("Waiting for your answer", false, None));
+        let preparing = shown_row("Preparing", Target::Words("a command".into()), Meta::Running);
+        assert_eq!(now_doing(&[preparing], None), step("Preparing a command", false, None));
+    }
+
+    #[test]
+    fn a_description_reads_in_the_present_tense_while_it_runs() {
+        assert_eq!(progressive("Run the integration test suite").as_deref(), Some("running the integration test suite"));
+        assert_eq!(progressive("Build and run the tests").as_deref(), Some("building and running the tests"));
+        assert_eq!(progressive("Make the bundle").as_deref(), Some("making the bundle"));
+        assert_eq!(progressive("Stop the dev server").as_deref(), Some("stopping the dev server"));
+        assert_eq!(progressive("See what changed").as_deref(), Some("seeing what changed"));
+        assert_eq!(progressive("Type-check the frontend").as_deref(), Some("type-checking the frontend"));
+        assert_eq!(progressive("Try the release build").as_deref(), Some("trying the release build"));
+        assert_eq!(progressive("Copy the fixtures, then commit them").as_deref(), Some("copying the fixtures, then committing them"));
+        assert_eq!(progressive("Lints across the workspace"), None, "not a verb it knows");
+        assert_eq!(described_words("Run the retry tests", true), "Running the retry tests");
+        assert_eq!(described_words("Run the retry tests.", false), "Ran the retry tests");
+        assert_eq!(described_words("Lints across the workspace.", false), "Lints across the workspace", "the model's words stand");
+        // The past tense is unchanged by the tables moving out.
+        assert_eq!(past_tense("Run the test suite, then stop and apply the fix").as_deref(), Some("ran the test suite, then stopped and applied the fix"));
+        assert_eq!(past_tense("Make the bundle").as_deref(), Some("made the bundle"));
+    }
+
+    #[test]
+    fn a_live_group_folds_to_its_line_and_opens_to_every_row() {
+        let mut conversation = Conversation::default();
+        conversation.send("Look around", 1_000);
+        for index in 0..7 {
+            call(&mut conversation, &format!("r{index}"), "read", json!({ "path": format!("/w/{index}.rs") }), Some("x"));
+        }
+        let work = |conversation: &Conversation, open: &[&str]| {
+            let open: HashSet<String> = open.iter().map(|key| key.to_string()).collect();
+            items(conversation, Path::new("/w"), &open, 3_000, &mut ReplyCache::default())
+                .into_iter()
+                .find_map(|item| match item {
+                    Item::Work(work) => Some(work),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let folded = work(&conversation, &[]);
+        assert!(folded.live && !folded.open, "live, and folded to its line");
+        assert_eq!(folded.rows.len(), 7, "every row is there to open to");
+        assert_eq!(folded.doing, Some(Doing::Done { words: "Read 6.rs".into(), failed: false }));
+        assert!(work(&conversation, &["turn-1"]).open, "opened by its key, the one it keeps once settled");
+
+        // A live summary is its line while it covers the newest call.
+        let live = |through: &str| crate::conversation::LiveSummary { through: through.into(), whole: true, text: "Read the whole crate".into(), at: std::time::Instant::now() };
+        conversation.live_summaries.insert("r0".into(), live("r6"));
+        assert_eq!(work(&conversation, &[]).doing, Some(Doing::Summary("Read the whole crate".into())));
+        conversation.live_summaries.insert("r0".into(), live("r5"));
+        assert_eq!(work(&conversation, &[]).doing, Some(Doing::Done { words: "Read 6.rs".into(), failed: false }), "an older burst's words don't name a newer call");
+
+        conversation.finish(&Ok(wack_core::Outcome::Done), 4_000);
+        let settled = work(&conversation, &["turn-1"]);
+        assert!(!settled.live && settled.open && settled.doing.is_none(), "opened live, it stays open as it settles");
+    }
+
+    #[test]
+    fn a_live_burst_is_asked_about_once_its_calls_are_back() {
+        let mut conversation = Conversation::default();
+        conversation.send("Make the build pass", 1_000);
+        let mut covered = HashMap::new();
+        call(&mut conversation, "r1", "read", json!({ "path": "/w/a.rs" }), Some("fn a() {}"));
+        assert_eq!(live_burst(last_turn(&conversation), "Make the build pass", &covered), None, "one step names itself");
+
+        call(&mut conversation, "t1", wack_core::todo::TODO, json!({ "todos": [] }), Some("ok"));
+        call(&mut conversation, "b1", "bash", json!({ "command": "cargo build" }), None);
+        assert_eq!(live_burst(last_turn(&conversation), "Make the build pass", &covered), None, "a call still out");
+
+        conversation.apply(&wack_core::Event::ToolResult { id: "b1".into(), name: "bash".into(), content: "error: boom".into(), is_error: true, images: Vec::new() }, 3_000);
+        let job = live_burst(last_turn(&conversation), "Make the build pass", &covered).expect("a burst");
+        assert_eq!((job.id.as_str(), job.through.as_str(), job.whole), ("r1", "b1", true));
+        assert_eq!(job.intent, "Make the build pass");
+        let tools: Vec<&str> = job.steps.iter().map(|step| step.tool.as_str()).collect();
+        assert_eq!(tools, ["read", "bash"], "the todo list's calls are bookkeeping");
+        assert!(job.steps[1].failed);
+
+        covered.insert(job.id.clone(), job.through.clone());
+        assert_eq!(live_burst(last_turn(&conversation), "", &covered), None, "never asked twice");
+        call(&mut conversation, "r2", "read", json!({ "path": "/w/b.rs" }), Some(""));
+        assert_eq!(live_burst(last_turn(&conversation), "", &covered), None, "one new call waits for the next");
+        call(&mut conversation, "e1", "edit", json!({ "path": "/w/b.rs" }), Some("ok"));
+        let job = live_burst(last_turn(&conversation), "", &covered).expect("the next burst");
+        assert_eq!((job.through.as_str(), job.whole, job.steps.len()), ("e1", false, 2), "only what came since");
+
+        // Words close the group: a settled group is the settled summary's job, not a burst's.
+        conversation.apply(&wack_core::Event::Text("Found it.".into()), 4_000);
+        assert_eq!(live_burst(last_turn(&conversation), "", &HashMap::new()), None);
+        conversation.finish(&Ok(wack_core::Outcome::Done), 5_000);
+        assert_eq!(live_burst(last_turn(&conversation), "", &HashMap::new()), None, "nothing live");
+    }
+
+    #[test]
+    fn a_live_summary_of_the_whole_group_names_it_as_it_settles() {
+        let job = SummaryJob { id: "r1".into(), through: "b1".into(), whole: true, intent: String::new(), steps: Vec::new() };
+        let live = |through: &str, whole: bool| crate::conversation::LiveSummary { through: through.into(), whole, text: "Found the failing import".into(), at: std::time::Instant::now() };
+        assert_eq!(named_live(&job, Some(&live("b1", true))), Some("Found the failing import"));
+        assert_eq!(named_live(&job, Some(&live("b1", false))), None, "it covered only the last burst");
+        assert_eq!(named_live(&job, Some(&live("r9", true))), None, "the group grew since");
+        assert_eq!(named_live(&job, None), None);
+
+        // Settling while that summary is still on its way, the group waits for it.
+        let out = |id: &str, through: &str, whole: bool| SummaryJob { id: id.into(), through: through.into(), whole, intent: String::new(), steps: Vec::new() };
+        assert!(named_by(&job, &out("r1", "b1", true)));
+        assert!(!named_by(&job, &out("r1", "b1", false)), "asked about only the last burst");
+        assert!(!named_by(&job, &out("r1", "r9", true)), "the group grew since");
+        assert!(!named_by(&job, &out("x1", "b1", true)), "another group's");
     }
 
     #[test]

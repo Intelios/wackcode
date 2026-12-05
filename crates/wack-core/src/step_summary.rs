@@ -1,7 +1,9 @@
 //! Step summaries: one small, isolated model request that names a group of the agent's steps once
 //! it settles, so its folded line says what the work did ("Added a test and found the dev
-//! binary") in place of the app's own sentence. The working model never writes them: a chat's
-//! model is usually a costly one, and this is a small model's job.
+//! binary") in place of the app's own sentence; and while a group is live, one for each burst of
+//! calls as it lands, so its line says what the work so far found, as Claude Code's
+//! `tool_use_summary` does. The working model never writes them: a chat's model is usually a
+//! costly one, and this is a small model's job.
 //!
 //! The rules, which follow automatic titles' (`title.rs`):
 //!
@@ -10,15 +12,22 @@
 //! - **Only work that settles in front of the app.** A group is asked about once, when it settles
 //!   during a run (words after it, or the turn ending), and only when it holds at least
 //!   [`MIN_STEPS`] steps: one step's own row already says it. Old chats are never summarised.
+//! - **Live bursts.** While a group is live, the calls it made since it was last asked about are
+//!   asked about once the model, asked again, pauses (a moment without a new call or its reply;
+//!   a model going straight on is never asked about mid-way), and once there are [`MIN_STEPS`]
+//!   of them (fewer wait for the next burst); one request at a time per chat. Their answer is the
+//!   group's line only while it covers the group's newest call, and is never saved; but when one
+//!   covered the whole group, it names the group as it settles, with no second request, even
+//!   when the group settles before the answer comes.
 //! - **The app's sentence stands in.** Until the model answers, and after a failed or rejected
 //!   answer, the group keeps the line the transcript writes itself.
 //! - **The steps are data.** The system prompt says so, they are wrapped in tags, each is cut to
 //!   [`MAX_STEP_CHARS`] and the whole to [`MAX_SOURCE_CHARS`] characters. No tools are offered.
 //! - **One try.** No retries, a [`TIMEOUT`] over the whole request, and only an answer that ended
 //!   its turn is used. As little reasoning as the model allows ([`crate::title::effort`]).
-//! - **Kept beside the chat.** Answers are saved in the chat's own folder ([`FILE`]), by the id
-//!   of the group's first call, which never changes as the group grows. Deleting the chat deletes
-//!   them with the folder.
+//! - **Kept beside the chat.** Settled groups' answers are saved in the chat's own folder
+//!   ([`FILE`]), by the id of the group's first call, which never changes as the group grows.
+//!   Deleting the chat deletes them with the folder.
 //! - **Usage.** [`generate`] reports its request to the usage ledger (`purpose:
 //!   "step_summary"`) through the recorder it is handed, however the request ends.
 

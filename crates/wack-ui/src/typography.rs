@@ -14,9 +14,12 @@
 //! names below, and the plain names ("New York", "SF Mono") are not installed and silently fall
 //! back.
 //!
-//! The transcript has its own styles (`Prompt`, `Reply`, `ReplyHeading`, `Step`, `StepStrong`,
-//! `StepMono`, `Meta`, `Code`), a step larger than the app's chrome (the owner's pick, 2026-11-30),
-//! so reading a chat can grow without the sidebar, settings and menus growing with it. Version 2's
+//! The transcript has its own styles (`Prompt`, `Reply`, `ReplyHeading`, `WorkLine`, `Step`,
+//! `StepStrong`, `StepMono`, `Meta`, `Code`), a step larger than the app's chrome (the owner's pick,
+//! 2026-11-30), so reading a chat can grow without the sidebar, settings and menus growing with it.
+//! A group of steps' own line (`WorkLine`) is the reply's size, as Claude Desktop draws its
+//! activity lines at its prose size (the owner's pick, 2026-12-05): the work reads as part of the
+//! document, only greyer, and its rows sit a step smaller under it. Version 2's
 //! replies were SF Pro at 14 points: its stylesheet named Inter first, but Inter was never
 //! installed or bundled. What read small in version 3 was the work log, its clocks and the
 //! working mark (`flock`), which now grow with the replies.
@@ -50,6 +53,10 @@ pub enum Type {
     Reply,
     /// Headings inside a reply.
     ReplyHeading,
+    /// A group of steps' line in the transcript: what it did ("Read 3 files and ran the tests"),
+    /// what it is doing now, a thought's "Thought for 12s", an earlier turn's "Worked for 1m".
+    /// The reply's size, in the face of what you operate.
+    WorkLine,
     /// A step in the transcript's work log, and the rows and cards among the steps.
     Step,
     /// What matters in a step: a file's name, a group's line, a card's title.
@@ -103,6 +110,7 @@ impl Type {
             // The transcript: each a step above the chrome's matching style below.
             Type::Reply => style(REPLY_FONT, 16., 26., FontWeight::NORMAL),
             Type::ReplyHeading => style(REPLY_FONT, 18., 26., FontWeight::SEMIBOLD),
+            Type::WorkLine => style(UI_FONT, 16., 24., FontWeight::NORMAL),
             Type::Step => style(UI_FONT, 14., 20., FontWeight::NORMAL),
             Type::StepStrong => style(UI_FONT, 14., 20., FontWeight::MEDIUM),
             Type::StepMono => style(MONO_FONT, 13., 19., FontWeight::NORMAL),

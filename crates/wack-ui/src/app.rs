@@ -2614,42 +2614,50 @@ impl AppState {
 
     /// Asks the step-summary model to name groups of steps that just settled in `chat`, when it
     /// is switched on. The app's own sentence stays until each answer comes, and after a failure.
-    fn summarise(&mut self, chat: &str, jobs: Vec<crate::work::SummaryJob>, cx: &mut Context<Self>) {
+    /// `live`: the jobs are a live group's burst, for its line; each is answered to the chat
+    /// however it ends (`Chat::set_live_summary`), so the chat can ask about the next.
+    fn summarise(&mut self, chat: &str, jobs: Vec<crate::work::SummaryJob>, live: bool, cx: &mut Context<Self>) {
+        let unanswered = |app: &mut Self, jobs: &[crate::work::SummaryJob], cx: &mut Context<Self>| {
+            if let (true, Some(session)) = (live, app.sessions.get(chat).cloned()) {
+                session.update(cx, |session, cx| jobs.iter().for_each(|job| session.set_live_summary(job, None, cx)));
+            }
+        };
         let (provider, connection, model) = match self.store.summary_setup() {
-            None => return,
+            None => return unanswered(self, &jobs, cx),
             Some(Ok(setup)) => setup,
             Some(Err(_)) => {
                 if self.summary_warned.insert(chat.to_string()) {
                     self.note(chat, step_summary::UNUSABLE, cx);
                 }
-                return;
+                return unanswered(self, &jobs, cx);
             }
         };
         let system = self.store.prompts().step_summary.clone();
-        let requests: Vec<(String, wack_core::llm::Request)> = jobs
-            .into_iter()
-            .map(|job| (job.id, step_summary::request(&model, &job.intent, &job.steps, system.as_deref())))
-            .collect();
+        let requests: Vec<wack_core::llm::Request> = jobs.iter().map(|job| step_summary::request(&model, &job.intent, &job.steps, system.as_deref())).collect();
         // Recorded as a run's calls are: against the chat's project, or as the Chat area's.
         let recorder = self.store.chat(chat).and_then(|listed| self.store.chat_recorder(&connection, listed));
         let work = Tokio::spawn(cx, async move {
             let recorder = recorder.as_deref().map(|recorder| recorder as &dyn wack_core::Recorder);
-            let asks = requests.iter().map(|(id, request)| async { (id.clone(), step_summary::generate(&provider, request, recorder).await) });
+            let asks = requests.iter().map(|request| step_summary::generate(&provider, request, recorder));
             futures::future::join_all(asks).await
         });
         let id = chat.to_string();
         cx.spawn(async move |app, cx| {
-            let Ok(answers) = work.await else { return };
+            let answers = work.await.unwrap_or_default();
             let _ = app.update(cx, |app, cx| {
                 // A chat deleted since keeps nothing.
                 if app.store.chat(&id).is_none() {
                     return;
                 }
                 let Some(session) = app.sessions.get(&id).cloned() else { return };
-                for (group, answer) in answers {
-                    if let Ok(Some(summary)) = answer {
-                        session.update(cx, |session, cx| session.set_summary(&group, summary, cx));
-                    }
+                let mut answers = answers.into_iter();
+                for job in &jobs {
+                    let answer = answers.next().and_then(Result::ok).flatten();
+                    session.update(cx, |session, cx| match (live, answer) {
+                        (true, answer) => session.set_live_summary(job, answer, cx),
+                        (false, Some(summary)) => session.set_summary(&job.id, summary, cx),
+                        (false, None) => {}
+                    });
                 }
             });
         })
@@ -4181,7 +4189,8 @@ impl AppState {
                         }
                     }
                     ChatEvent::AgentStarted => app.team_worker_started(&id, cx),
-                    ChatEvent::Summarise(jobs) => app.summarise(&id, jobs.clone(), cx),
+                    ChatEvent::Summarise(jobs) => app.summarise(&id, jobs.clone(), false, cx),
+                    ChatEvent::SummariseLive(job) => app.summarise(&id, vec![job.clone()], true, cx),
                     ChatEvent::AgentStartedCanvas => {
                         if let Some(session) = app.sessions.get(&id).cloned() {
                             session.update(cx, |session, cx| {

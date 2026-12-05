@@ -29,7 +29,7 @@
 //!   writing the chat's file. After it the conversation is read again from the file (`reload`).
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -103,6 +103,9 @@ pub enum ChatEvent {
     /// Groups of steps settled during the run: the step-summary model may name them, when the
     /// user has switched it on. Each group is told once.
     Summarise(Vec<work::SummaryJob>),
+    /// A live group's newest burst of calls settled: the step-summary model may name it for the
+    /// group's line. Always answered, with `Chat::set_live_summary`, even when summaries are off.
+    SummariseLive(work::SummaryJob),
 }
 
 /// A picture's saved original in the chat's store: where it is, and its pixels read from its
@@ -112,6 +115,10 @@ struct PictureOriginal {
     path: std::path::PathBuf,
     dimensions: Option<(u32, u32)>,
 }
+
+/// How long the model must go, asked again after its calls, without starting another call or
+/// its reply before its newest burst is named for the live line (`ChatSession::pause_for_burst`).
+const BURST_PAUSE: Duration = Duration::from_millis(1500);
 
 pub struct ChatSession {
     pub id: String,
@@ -155,6 +162,18 @@ pub struct ChatSession {
     runs_started: u64,
     /// The groups already handed out for a summary this session, by id, so none is asked twice.
     summarised: HashSet<String>,
+    /// Live groups' bursts handed out for a live summary: by group, the newest call asked about,
+    /// so each call is asked about once (`work::live_burst`).
+    live_asked: HashMap<String, String>,
+    /// The live summary out now, and when it was asked for: one at a time, later bursts joining
+    /// the next.
+    live_asking: Option<(work::SummaryJob, std::time::Instant)>,
+    /// Groups that settled while the live summary out covered all of them: they wait for its
+    /// answer to name them, and are asked about themselves only if it brings none.
+    settled_waiting: Vec<work::SummaryJob>,
+    /// The wait, after the model is asked again, before its newest burst is named
+    /// ([`BURST_PAUSE`]); asking again starts it over, and dropping it ends it.
+    burst_pause: Option<Task<()>>,
     /// How full the model's context is, in tokens, when known.
     pub context_tokens: Option<u64>,
     /// The same, part by part, as the last run left it (`wack_core::context`); empty until a
@@ -385,6 +404,10 @@ impl ChatSession {
             run: None,
             runs_started: 0,
             summarised: HashSet::new(),
+            live_asked: HashMap::new(),
+            live_asking: None,
+            settled_waiting: Vec::new(),
+            burst_pause: None,
             context_tokens,
             context_parts: Vec::new(),
             spent,
@@ -1083,10 +1106,6 @@ impl ChatSession {
         let folds = std::rc::Rc::make_mut(&mut self.folds);
         folds.retain(|_, fold| fold.at.elapsed() < crate::transcript::FOLD * 4);
         let fold = crate::transcript::Fold { at: std::time::Instant::now(), count: self.toggles };
-        // Folding a live group moves the group itself.
-        if let Some(group) = key.strip_suffix(crate::transcript::SHUT) {
-            folds.insert(group.to_string(), fold);
-        }
         folds.insert(key.clone(), fold);
         if let Some(index) = self.entry_holding(&key) {
             self.refresh_entry(index);
@@ -1104,6 +1123,8 @@ impl ChatSession {
         let (awaiting_before, mode_before) = (self.conversation.awaiting, self.conversation.plan.mode);
         let mut finished = None;
         let mut refresh_changes = false;
+        // The model is being asked again: the calls it made have all come back.
+        let mut asking = false;
         for event in batch {
             match event {
                 RunEvent::Agent(event) => {
@@ -1117,6 +1138,7 @@ impl ChatSession {
                         Event::Context { parts, tokens } => {
                             self.context_parts = parts.clone();
                             self.context_tokens = Some(*tokens);
+                            asking = true;
                         }
                         // Everything waiting is delivered together.
                         Event::Steered(_) => self.steering.clear(),
@@ -1164,6 +1186,9 @@ impl ChatSession {
         }
         self.refresh_from(from);
         self.find_settled(cx);
+        if asking {
+            self.pause_for_burst(cx);
+        }
         // What the model is drawing on the canvas, for the board (cleared as the call ends).
         let writing = if self.running() { self.conversation.canvas_writing() } else { None };
         self.panes.canvas_writing(writing, cx);
@@ -1176,18 +1201,12 @@ impl ChatSession {
         cx.notify();
     }
 
-    /// Tells the app of the groups in the latest turn that have settled since it last looked
-    /// (`work::settled_groups`). A Chat area chat's work is drawn as chips, never named.
-    fn find_settled(&mut self, cx: &mut Context<Self>) {
-        if self.chat_area {
-            return;
-        }
+    /// The latest turn, and the user's message it answers.
+    fn latest_turn(&self) -> Option<(&crate::conversation::Turn, &str)> {
         let entries = &self.conversation.entries;
-        let Some(index) = entries.iter().rposition(|entry| matches!(entry, Entry::Turn(_))) else {
-            return;
-        };
+        let index = entries.iter().rposition(|entry| matches!(entry, Entry::Turn(_)))?;
         let Entry::Turn(turn) = &entries[index] else {
-            return;
+            return None;
         };
         let prompt = entries[..index]
             .iter()
@@ -1197,13 +1216,101 @@ impl ChatSession {
                 _ => None,
             })
             .unwrap_or_default();
+        Some((turn, prompt))
+    }
+
+    /// Tells the app of the groups in the latest turn that have settled since it last looked
+    /// (`work::settled_groups`). A Chat area chat's work is drawn as chips, never named. A group
+    /// whose one live summary covered all of it is named by that, with no second request.
+    fn find_settled(&mut self, cx: &mut Context<Self>) {
+        if self.chat_area {
+            return;
+        }
+        let Some((turn, prompt)) = self.latest_turn() else {
+            return;
+        };
         let (asked, kept) = (&self.summarised, &self.conversation.summaries);
         let jobs = work::settled_groups(turn, prompt, |id| !asked.contains(id) && !kept.contains_key(id));
         if jobs.is_empty() {
             return;
         }
         self.summarised.extend(jobs.iter().map(|job| job.id.clone()));
-        cx.emit(ChatEvent::Summarise(jobs));
+        let mut asking = Vec::new();
+        for job in jobs {
+            if let Some(summary) = work::named_live(&job, self.conversation.live_summaries.get(&job.id)).map(str::to_string) {
+                // Already on its line: it stays, without coming in again.
+                let _ = wack_core::step_summary::save(&self.session_path, &job.id, &summary);
+                self.conversation.summaries.insert(job.id, summary);
+            } else if self.live_asking.as_ref().is_some_and(|(out, _)| work::named_by(&job, out)) {
+                // The answer on its way names all of it.
+                self.settled_waiting.push(job);
+            } else {
+                asking.push(job);
+            }
+        }
+        if !asking.is_empty() {
+            cx.emit(ChatEvent::Summarise(asking));
+        }
+    }
+
+    /// Names the newest burst of calls once the model, asked again, has gone [`BURST_PAUSE`]
+    /// without starting another call or its reply: a model going straight on is never
+    /// summarised mid-way, for a line its next step would take at once.
+    fn pause_for_burst(&mut self, cx: &mut Context<Self>) {
+        if self.chat_area {
+            return;
+        }
+        self.burst_pause = Some(cx.spawn(async move |chat, cx| {
+            cx.background_executor().timer(BURST_PAUSE).await;
+            let _ = chat.update(cx, |chat, cx| {
+                chat.burst_pause = None;
+                chat.find_burst(cx);
+            });
+        }));
+    }
+
+    /// Asks the app for a live summary of the latest turn's newest burst of calls
+    /// (`work::live_burst`); one at a time, later bursts joining the next.
+    fn find_burst(&mut self, cx: &mut Context<Self>) {
+        // The request's own timeout, and a margin: a summary never answered frees the way.
+        let waiting = wack_core::step_summary::TIMEOUT + Duration::from_secs(5);
+        if self.chat_area || self.live_asking.as_ref().is_some_and(|(_, at)| at.elapsed() < waiting) {
+            return;
+        }
+        let Some((turn, prompt)) = self.latest_turn() else {
+            return;
+        };
+        let Some(job) = work::live_burst(turn, prompt, &self.live_asked) else {
+            return;
+        };
+        self.live_asked.insert(job.id.clone(), job.through.clone());
+        self.live_asking = Some((job.clone(), std::time::Instant::now()));
+        cx.emit(ChatEvent::SummariseLive(job));
+    }
+
+    /// The step-summary model answered for a live group's burst (`None`: no usable answer, or
+    /// summaries are off): its words become the line's while they cover the group's newest call.
+    /// A group that settled waiting on it is named by it, or asked about itself when it brings
+    /// none.
+    pub fn set_live_summary(&mut self, job: &work::SummaryJob, answer: Option<String>, cx: &mut Context<Self>) {
+        self.live_asking = None;
+        let (waiting, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.settled_waiting).into_iter().partition(|settled| settled.id == job.id);
+        self.settled_waiting = others;
+        let Some(text) = answer else {
+            if !waiting.is_empty() {
+                cx.emit(ChatEvent::Summarise(waiting));
+            }
+            return;
+        };
+        if !waiting.is_empty() {
+            self.set_summary(&job.id, text.clone(), cx);
+        }
+        let live = crate::conversation::LiveSummary { through: job.through.clone(), whole: job.whole, text, at: std::time::Instant::now() };
+        self.conversation.live_summaries.insert(job.id.clone(), live);
+        if let Some(index) = self.entry_holding(&job.through) {
+            self.refresh_entry(index);
+            cx.notify();
+        }
     }
 
     /// The step-summary model named group `id`: kept beside the chat, and its line rewritten.
@@ -1434,9 +1541,7 @@ impl ChatSession {
         for (index, span) in self.spans.iter().enumerate() {
             let holds = self.items[start..start + span].iter().any(|item| match item {
                 Item::Work(work) => {
-                    work.key.as_ref() == key
-                        || key.strip_suffix(crate::transcript::SHUT) == Some(work.key.as_ref())
-                        || work.rows.iter().any(|row| row.key.as_ref() == key)
+                    work.key.as_ref() == key || work.rows.iter().any(|row| row.key.as_ref() == key)
                 }
                 Item::Commit(commit) => commit.key.as_ref() == key,
                 Item::Earlier { key: fold, .. } => fold.as_ref() == key,

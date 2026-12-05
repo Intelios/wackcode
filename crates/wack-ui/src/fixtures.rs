@@ -859,6 +859,104 @@ pub fn running_commands_turn(open: &[&str]) -> Vec<Item> {
     items(&conversation, open, now)
 }
 
+/// `conversation`'s items with its live groups opened (and `open`), as a reader who clicked their
+/// lines sees them.
+fn open_live(conversation: &Conversation, open: &[&str], now: u64) -> Vec<Item> {
+    let live = items(conversation, &[], now).into_iter().filter_map(|item| match item {
+        Item::Work(work) if work.live => Some(work.key.to_string()),
+        _ => None,
+    });
+    let keys: Vec<String> = open.iter().map(|key| key.to_string()).chain(live).collect();
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    items(conversation, &keys, now)
+}
+
+/// The prompt of the live-turn fixtures below.
+const RETRY_AFTER: &str = "Make retries honour Retry-After when the server sends it, in seconds or as a date.";
+
+/// A live turn just sent, before its first step: the working mark and "Working".
+pub fn starting_turn() -> Vec<Item> {
+    let mut conversation = Conversation::default();
+    conversation.send(RETRY_AFTER, START);
+    items(&conversation, &[], START + 2_000)
+}
+
+/// A live turn well under way, its group opened: every row there from the first, in words only,
+/// the command running last with its sweep and timer.
+pub fn long_working_turn() -> Vec<Item> {
+    let mut conversation = Conversation::default();
+    let now = START + 120_000;
+    conversation.send(RETRY_AFTER, now - 64_000);
+    conversation.apply(&Event::Thinking("Retry-After can be a number of seconds or an HTTP date; both have to cap at the backoff ceiling.".into()), now - 62_000);
+    started_call(&mut conversation, "l-1", "read", json!({ "path": "crates/wack-llm/src/retry.rs" }), Some(&"x
+".repeat(142)), now - 58_000);
+    started_call(&mut conversation, "l-2", "grep", json!({ "pattern": "Retry-After", "path": "crates" }), Some("a
+b
+c"), now - 55_000);
+    started_call(&mut conversation, "l-3", "read", json!({ "path": "crates/wack-llm/src/error.rs" }), Some(&"x
+".repeat(96)), now - 53_000);
+    started_call(&mut conversation, "l-4", "read", json!({ "path": "crates/wack-llm/src/http.rs" }), Some(&"x
+".repeat(310)), now - 51_000);
+    started_call(
+        &mut conversation,
+        "l-5",
+        "edit",
+        json!({ "path": "crates/wack-llm/src/retry.rs", "edits": [{ "old_text": "a\nb\nc", "new_text": "a\nB\nC\nD\nc" }] }),
+        Some("Edited."),
+        now - 40_000,
+    );
+    started_call(&mut conversation, "l-6", "bash", json!({ "command": "cargo check -p wack-llm", "description": "Check the crate builds" }), Some("Finished"), now - 30_000);
+    started_call(
+        &mut conversation,
+        "l-7",
+        "edit",
+        json!({ "path": "crates/wack-llm/src/error.rs", "edits": [{ "old_text": "a", "new_text": "b\nc" }] }),
+        Some("Edited."),
+        now - 20_000,
+    );
+    started_call(&mut conversation, "l-8", "bash", json!({ "command": "cargo test -p wack-llm retry", "description": "Run the retry tests" }), None, now - 9_000);
+    open_live(&conversation, &[], now)
+}
+
+/// A live turn between bursts of calls: the model thinks about its next, and the step-summary
+/// model's words for the calls just back name the group's line.
+pub fn summarised_working_turn() -> Vec<Item> {
+    let mut conversation = Conversation::default();
+    let now = START + 90_000;
+    conversation.send(RETRY_AFTER, now - 30_000);
+    started_call(&mut conversation, "s-1", "read", json!({ "path": "crates/wack-llm/src/retry.rs" }), Some(&"x
+".repeat(142)), now - 26_000);
+    started_call(&mut conversation, "s-2", "grep", json!({ "pattern": "Retry-After", "path": "crates" }), Some("a
+b"), now - 24_000);
+    started_call(&mut conversation, "s-3", "read", json!({ "path": "crates/wack-llm/src/error.rs" }), Some(&"x
+".repeat(96)), now - 23_000);
+    conversation.apply(&Event::Thinking("Both statuses go through `classify`, so the header can be read there once.".into()), now - 4_000);
+    conversation.live_summaries.insert(
+        "s-1".into(),
+        crate::conversation::LiveSummary { through: "s-3".into(), whole: true, text: "Found where Retry-After is parsed".into(), at: std::time::Instant::now() },
+    );
+    items(&conversation, &[], now)
+}
+
+/// A live turn between steps with nothing under way and no summary yet: its line is the newest
+/// step done, never a bare "Working".
+pub fn between_steps_turn() -> Vec<Item> {
+    let mut conversation = Conversation::default();
+    let now = START + 90_000;
+    conversation.send(RETRY_AFTER, now - 30_000);
+    started_call(&mut conversation, "w-1", "read", json!({ "path": "crates/wack-llm/src/retry.rs" }), Some(&"x
+".repeat(142)), now - 26_000);
+    started_call(
+        &mut conversation,
+        "w-2",
+        "edit",
+        json!({ "path": "crates/wack-llm/src/retry.rs", "edits": [{ "old_text": "a\nb", "new_text": "a\nB\nC" }] }),
+        Some("Edited."),
+        now - 12_000,
+    );
+    items(&conversation, &[], now)
+}
+
 /// A call the model streams first, as a real reply does, so its row knows when it began.
 fn started_call(conversation: &mut Conversation, id: &str, name: &str, input: serde_json::Value, result: Option<&str>, at: u64) {
     conversation.apply(&Event::ToolStart { id: id.into(), name: name.into() }, at);

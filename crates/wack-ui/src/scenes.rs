@@ -313,7 +313,7 @@ pub fn all() -> Vec<Scene> {
         },
         Scene {
             name: "chat-working",
-            description: "The agent at work: live log, streaming reply, stop and a queued message.",
+            description: "The agent at work: its group folded to the live line naming the command it runs (\"Running cargo test -p wack-llm retry\" and its timer), a streaming reply, stop and a queued message.",
             size: WINDOW,
             build: |_, cx| {
                 cx.new(|_| {
@@ -332,45 +332,48 @@ pub fn all() -> Vec<Scene> {
             },
         },
         Scene {
-            name: "chat-running-command",
-            description: "Running commands in the work log: chasing spinner icon, continuous sweep across the command, and accent-tinted timer.",
+            name: "chat-working-open",
+            description: "A live group opened: every row from the first (no \"N earlier steps\"), in words only, no icons, what each acted on in the body ink, the last command sweeping with its timer.",
             size: WINDOW,
-            build: |_, cx| {
-                cx.new(|_| {
-                    Shell::showing_tabs(
-                        fixtures::sidebar(Selected::Working),
-                        Screen::Chat {
-                            title: fixtures::WORKING_TITLE.into(),
-                            project: fixtures::project(),
-                            body: Body::Items(fixtures::running_commands_turn(&["rc-4"])),
-                            composer: fixtures::composer_foreground(),
-                        },
-                        fixtures::strip(Some(fixtures::WORKING_TITLE)),
-                    )
-                })
-                .into()
-            },
+            build: |_, cx| working_scene(fixtures::long_working_turn(), fixtures::composer_working(), None, cx),
+        },
+        Scene {
+            name: "chat-working-summary",
+            description: "Between bursts of calls, the model thinking: the step-summary model's live words for the calls just back are the group's line.",
+            size: WINDOW,
+            build: |_, cx| working_scene(fixtures::summarised_working_turn(), fixtures::composer_working(), None, cx),
+        },
+        Scene {
+            name: "chat-working-between",
+            description: "Between steps with nothing under way and no summary: the live line is the newest step done (\"Edited retry.rs\"), never a bare \"Working\".",
+            size: WINDOW,
+            build: |_, cx| working_scene(fixtures::between_steps_turn(), fixtures::composer_working(), None, cx),
+        },
+        Scene {
+            name: "chat-starting",
+            description: "A turn just sent, before its first step: the working mark and \"Working\" at the line's size, the line its group grows from.",
+            size: WINDOW,
+            build: |_, cx| working_scene(fixtures::starting_turn(), fixtures::composer_working(), None, cx),
+        },
+        Scene {
+            name: "chat-running-command",
+            description: "Running commands, their group folded: the live line names the newest in its own words (\"Checking lints across workspace\"), sweeping in the accent.",
+            size: WINDOW,
+            build: |_, cx| working_scene(fixtures::running_commands_turn(&[]), fixtures::composer_foreground(), None, cx),
+        },
+        Scene {
+            name: "chat-running-command-open",
+            description: "Running commands in the opened group: no spinners, a continuous sweep across each command, and accent-tinted timers; one's output open.",
+            size: WINDOW,
+            build: |_, cx| working_scene(fixtures::running_commands_turn(&["turn-1", "rc-4"]), fixtures::composer_foreground(), None, cx),
         },
         Scene {
             name: "chat-running-command-backdrop",
-            description: "Running commands in the work log over a backdrop picture.",
+            description: "Running commands in the opened group over a backdrop picture.",
             size: WINDOW,
             build: |_, cx| {
                 let picture = over(fixtures::backdrop(wack_core::Texture::None), cx);
-                cx.new(|_| {
-                    Shell::showing_tabs(
-                        fixtures::sidebar(Selected::Working),
-                        Screen::Chat {
-                            title: fixtures::WORKING_TITLE.into(),
-                            project: fixtures::project(),
-                            body: Body::Items(fixtures::running_commands_turn(&["rc-4"])),
-                            composer: fixtures::composer_foreground(),
-                        },
-                        fixtures::strip(Some(fixtures::WORKING_TITLE)),
-                    )
-                    .with_backdrop(picture)
-                })
-                .into()
+                working_scene(fixtures::running_commands_turn(&["turn-1", "rc-4"]), fixtures::composer_foreground(), Some(picture), cx)
             },
         },
         Scene {
@@ -2988,6 +2991,22 @@ fn computer_settings_scene(on: bool, backdrop: Option<crate::backdrop::Picture>,
 }
 
 /// `picture`, with the theme made ready for text over it, as the app's theme is.
+/// A Code chat at work showing `items`, over `backdrop` when one is given.
+fn working_scene(items: Vec<crate::transcript::Item>, composer: ComposerData, backdrop: Option<crate::backdrop::Picture>, cx: &mut App) -> AnyView {
+    cx.new(|_| {
+        let shell = Shell::showing_tabs(
+            fixtures::sidebar(Selected::Working),
+            Screen::Chat { title: fixtures::WORKING_TITLE.into(), project: fixtures::project(), body: Body::Items(items), composer },
+            fixtures::strip(Some(fixtures::WORKING_TITLE)),
+        );
+        match backdrop {
+            Some(picture) => shell.with_backdrop(picture),
+            None => shell,
+        }
+    })
+    .into()
+}
+
 fn over(picture: crate::backdrop::Picture, cx: &mut App) -> crate::backdrop::Picture {
     let input = crate::theme::ThemeInput { ground: Some(picture.ground()), ..crate::theme::Theme::get(cx).input.clone() };
     cx.set_global(crate::theme::Theme::derive(input));

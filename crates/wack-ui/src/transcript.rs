@@ -1,25 +1,30 @@
 //! The transcript: one chat read as a document, quietly (direction D, chosen with the owner on
 //! 2026-11-27 after Claude Desktop and Antigravity).
 //!
-//! - Two inks: the model's words in the body ink; everything about the work in grey. Nothing
-//!   about a step has a box: only the user's bubble and code, diffs and output have a ground.
+//! - Two inks: the model's words, and what each step acted on (a file's name, a command), in the
+//!   body ink; everything else about the work in grey. Nothing about a step has a box: only the
+//!   user's bubble and code, diffs and output have a ground.
 //! - The user's message is a bubble on the right, evenly rounded. Under it, while the pointer is
 //!   over it, Copy, Edit, Rewind and Retry (`rewind.rs`); right-clicking it offers the same.
 //!   Being edited, it is a field in place of the bubble.
 //! - A turn reads as the model wrote it: its words between steps are running text, never folded
-//!   away, and each run of steps between them is a group. Settled, a group is one grey line of
-//!   what it did, its chevron after the words ("Read 3 files and ran a command ›"); opened, its
-//!   rows hang under it, indented: a faint icon, the verb in grey, what it acted on a shade
-//!   lighter (a file's name, then its folder faint; a command in mono), then what came of it
-//!   (+/− in the diff colours, a pass in success's, a failure in danger's). A row with more to
-//!   show (a diff, a command's output) opens in place. Opening and closing move: what opens
-//!   grows under its line as its chevron turns ([`unfolding`]).
+//!   away, and each run of steps between them is a group. A group is one line at the reply's
+//!   size (`Type::WorkLine`, as Claude Desktop sets its activity lines at its prose size), folded
+//!   until the reader opens it, live or settled (the owner's pick, 2026-12-05, after Claude
+//!   Desktop). Settled, the line is what it did, its chevron after the words ("Read 3 files and
+//!   ran a command ›"); opened, every row hangs under it, indented, in words alone, no icons: the
+//!   verb in grey, what it acted on in the body ink (a file's name, then its folder faint; a
+//!   command in mono), then what came of it (+/− in the diff colours, a pass in success's, a
+//!   failure in danger's). A row with more to show (a diff, a command's output) opens in place.
+//!   Opening and closing move: what opens grows under its line as its chevron turns
+//!   ([`unfolding`]).
 //! - Live, a group's line is the flocking working mark (`flock.rs`) and what it is doing now,
-//!   shining; its newest rows come under it, older ones behind "N earlier steps", the step under
-//!   way shining in the present tense. A running shell command keeps the same quiet, boxless row,
-//!   swapping its terminal icon for a chasing spinner, sweeping a continuous accent wave across
-//!   the whole command, and tinting its elapsed timer in the accent. Clicking the line folds the
-//!   live group to it and back. The accent is only ever on what is live and on actions.
+//!   shining ([`Doing`], `work::now_doing`), never a bare "Working" once there is a step to name:
+//!   the step under way in the present tense ("Reading retry.rs"); between bursts of calls, the
+//!   step-summary model's live words for them; "Thinking" and its clock; else the newest step
+//!   done ("Read retry.rs"). A running shell command names itself on the line, sweeping a
+//!   continuous accent wave across the words, its elapsed timer in the accent; its row, opened,
+//!   does the same. The accent is only ever on what is live and on actions.
 //! - A settled group's line names what it touched where that is short ("Read theme.rs and ran
 //!   the test suite", `work::sentence`). With Step summaries on, the small model's own line
 //!   replaces it once it comes ("Added a test and found the dev binary"), rising in lit by the
@@ -191,12 +196,13 @@ pub struct AttachedFileShown {
 }
 
 /// One run of steps between the model's words: tool calls and the reasoning around them.
-/// Settled, it folds to one sentence of what it did (`label`); live, it shows its newest rows as
-/// they come, the older ones behind "N earlier steps".
+/// Settled, it folds to one sentence of what it did (`label`); live, to one line of what it is
+/// doing (`doing`). Either opens to every row.
 #[derive(Clone, Debug)]
 pub struct Work {
     pub key: SharedString,
-    /// "Working · 8s" while `live`, "Worked for 19s" after: the composer's status reads it.
+    /// "Working for 8s" while `live`, "Worked for 19s" after. Read by tests only: the composer
+    /// asks `work::summary` itself.
     pub summary: SharedString,
     /// What it did, counted (`work::tally`).
     pub tally: SharedString,
@@ -204,15 +210,34 @@ pub struct Work {
     /// (`work::sentence`).
     pub label: SharedString,
     pub live: bool,
+    /// What a live group's line says (`work::doing`); `None` once it settles.
+    pub doing: Option<Doing>,
     /// The model is reasoning now: its last row is a thought still coming, before any reply.
     pub thinking: bool,
     pub open: bool,
     pub rows: Vec<WorkRow>,
-    /// While live, how many of the first rows are folded behind "N earlier steps".
-    pub hidden: usize,
     /// When the step-summary model's words for it arrived this session, so its line can show
-    /// them coming in ([`NAMED`]).
+    /// them coming in ([`NAMED`]): its settled summary, or while live, its live one.
     pub named: Option<std::time::Instant>,
+}
+
+/// What a live group's line says it is doing (`work::doing`), Claude Desktop's way: never a bare
+/// "Working" once there is a step to name.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Doing {
+    /// Before its first step: "Working".
+    Starting,
+    /// The step under way, in the present tense: "Reading retry.rs", "Preparing a command".
+    /// A shell command (`command`) sweeps in the accent and its clock counts in it too.
+    Step { words: SharedString, command: bool, clock: Option<SharedString> },
+    /// The step-summary model's line for the work so far: "Found where Retry-After is parsed".
+    Summary(SharedString),
+    /// The model reasoning now: "Thinking" and its clock, counted from `started` (`at`: when the
+    /// row was built, the time a scene shows).
+    Thinking { started: Option<u64>, at: u64 },
+    /// Between steps: the newest finished one as its own line would say it ("Read retry.rs"),
+    /// `failed` when it failed.
+    Done { words: SharedString, failed: bool },
 }
 
 impl Work {
@@ -839,7 +864,7 @@ const CLOCK_WIDTH: f32 = 34.;
 /// The most of the column a prompt's bubble takes, and its corners.
 const BUBBLE_SHARE: f32 = 0.78;
 const BUBBLE_RADIUS: f32 = 20.;
-/// A step's icon, and the space after it.
+/// An agent row's duck, and the space after a mark or between a row's parts.
 const GLYPH: f32 = 14.;
 const GLYPH_GAP: f32 = 8.;
 /// A space in the UI face at its size: between a verb and the words that finish its phrase.
@@ -852,10 +877,10 @@ const ROW: f32 = 27.;
 /// An openable line's hover ground reaches this far past its words, without moving them.
 const HOVER_PAD: f32 = 6.;
 
-/// A group of steps. Settled, one grey line of what it did ("Read 3 files and ran a command"),
-/// its chevron after the words, which opens to its rows; live, a line saying what it is doing
-/// now over its newest rows as they come, the older ones behind "N earlier steps". Reasoning
-/// alone is just its thoughts, flush with the words around them.
+/// A group of steps, folded to its one line until opened, Claude Desktop's way. Settled, the line
+/// is what it did ("Read 3 files and ran a command"); live, what it is doing now ([`Doing`]).
+/// Opened, every row hangs under it, indented. Reasoning alone is just its thoughts, flush with
+/// the words around them.
 fn work_log(work: &Work, theme: &Theme, handlers: &Handlers) -> AnyElement {
     if work.live && work.rows.is_empty() {
         return starting(work, theme, handlers);
@@ -864,12 +889,11 @@ fn work_log(work: &Work, theme: &Theme, handlers: &Handlers) -> AnyElement {
         return div()
             .flex()
             .flex_col()
-            .children(work.rows.iter().map(|row| log_row(row, work.live, theme, handlers)))
+            .children(work.rows.iter().map(|row| thought_line(row, work.live, Type::WorkLine, theme, handlers)))
             .into_any_element();
     }
-    let shown = &work.rows[work.hidden.min(work.rows.len())..];
-    let head = if work.live {
-        Some(live_line(work, theme, handlers))
+    let head = if let (true, Some(doing)) = (work.live, &work.doing) {
+        Some(live_line(work, doing, theme, handlers))
     } else if work.label.is_empty() {
         None
     } else {
@@ -889,13 +913,12 @@ fn work_log(work: &Work, theme: &Theme, handlers: &Handlers) -> AnyElement {
             .flex()
             .flex_col()
             .when(indented, |rows| rows.pl(px(INDENT)))
-            .when(work.hidden > 0, |rows| rows.child(earlier_steps(work, theme, handlers)))
-            .children(shown.iter().map(|row| log_row(row, work.live, theme, handlers)))
+            .children(work.rows.iter().map(|row| log_row(row, work.live, theme, handlers)))
             .into_any_element()
     });
     let body = match body {
         Some(rows) if head_less(work) => Some(rows),
-        Some(rows) => unfolding(rows, &work.key, work.open, rows_height(shown, work.hidden > 0), handlers),
+        Some(rows) => unfolding(rows, &work.key, work.open, rows_height(&work.rows), handlers),
         None => None,
     };
     div().flex().flex_col().children(head).children(body).into_any_element()
@@ -923,8 +946,16 @@ pub(crate) fn unfolding(body: AnyElement, key: &SharedString, open: bool, height
 /// A line's chevron: pointing on when shut, down when open, turning between them as it is
 /// toggled.
 pub(crate) fn chevron(key: &SharedString, open: bool, colour: Hsla, handlers: &Handlers) -> AnyElement {
+    chevron_sized(key, open, colour, 11., handlers)
+}
+
+/// A group's line's chevron, a touch larger to sit with its larger words.
+const LINE_CHEVRON: f32 = 12.;
+
+/// [`chevron`], `size` points across.
+fn chevron_sized(key: &SharedString, open: bool, colour: Hsla, size: f32, handlers: &Handlers) -> AnyElement {
     let quarter = std::f32::consts::FRAC_PI_2;
-    let icon = Icon::ChevronRight.view(px(11.), colour);
+    let icon = Icon::ChevronRight.view(px(size), colour);
     let turned = match handlers.folding(key) {
         None => icon.with_transformation(Transformation::rotate(radians(if open { quarter } else { 0. }))).into_any_element(),
         Some(fold) => icon
@@ -938,8 +969,8 @@ pub(crate) fn chevron(key: &SharedString, open: bool, colour: Hsla, handlers: &H
 
 /// About how tall `rows` stand, for their opening: a line each, an opened row's sheet, an
 /// agent's lines of words, a row's pictures.
-fn rows_height(rows: &[WorkRow], earlier: bool) -> f32 {
-    let mut height = if earlier { ROW } else { 0. };
+fn rows_height(rows: &[WorkRow]) -> f32 {
+    let mut height = 0.;
     for row in rows {
         height += if row.agent.is_some() {
             ROW + 33.
@@ -993,7 +1024,7 @@ pub const NAMED: Duration = Duration::from_millis(700);
 /// A summary coming in: it rises into place from a touch below and fades up, lit in the accent
 /// at first and settling to the line's own colour.
 fn named_label(key: &SharedString, label: &SharedString, theme: &Theme) -> AnyElement {
-    let (from, to) = (theme.accent_text, theme.text_dim);
+    let (from, to) = (theme.accent_text, theme.text_soft);
     div()
         .min_w_0()
         .truncate()
@@ -1026,7 +1057,7 @@ fn fold_line_with(
     let id = key.clone();
     let key_for_chevron = key.clone();
     let key = key.clone();
-    let (hover, bright) = (theme.hover, theme.text_soft);
+    let (hover, bright) = (theme.hover, theme.text);
     div()
         .flex()
         .child(
@@ -1038,38 +1069,57 @@ fn fold_line_with(
                 .px(px(HOVER_PAD))
                 .flex()
                 .items_center()
-                .gap(px(5.))
+                .gap(px(6.))
                 .rounded(px(7.))
                 .cursor_pointer()
-                .typography(Type::Step)
-                .text_color(theme.text_dim)
+                .typography(Type::WorkLine)
+                .text_color(theme.text_soft)
                 .hover(move |line| line.bg(hover).text_color(bright))
                 .on_click(move |_, window, cx| toggle(key.clone(), window, cx))
                 .child(words)
                 .children(thumbs.map(|thumbs| div().flex_none().pl(px(3.)).child(thumbs)))
-                .child(chevron(&key_for_chevron, open, theme.text_faint, handlers))
+                .child(chevron_sized(&key_for_chevron, open, theme.text_faint, LINE_CHEVRON, handlers))
                 .tag("work-line"),
         )
         .into_any_element()
 }
 
-/// What a live group's key takes to say the user folded it to its line.
-pub const SHUT: &str = "-shut";
-
-/// A live group's line: the working mark, and what it is doing now, with a light passing along
-/// the words. The step under way says it too, so the line names the kind of work, not the step.
-/// Clicking it folds the group to this line, as a settled one is, and back; its chevron turns.
-fn live_line(work: &Work, theme: &Theme, handlers: &Handlers) -> AnyElement {
+/// A live group's line: the working mark, then what it is doing now ([`Doing`]) with a light
+/// passing along the words. A running command sweeps across in the accent, its clock counting
+/// in the accent after it; a thought's clock counts its tenths; a summary just come rises in.
+/// Clicking it opens the group to every row and folds it back, as a settled one's does.
+fn live_line(work: &Work, doing: &Doing, theme: &Theme, handlers: &Handlers) -> AnyElement {
     let id = SharedString::from(format!("{}-doing", work.key));
-    let words: SharedString = crate::work::doing_now(&work.rows).into();
     let toggle = handlers.toggle.clone();
-    let shut = SharedString::from(format!("{}{SHUT}", work.key));
-    let (hover, bright) = (theme.hover, theme.text_soft);
+    let key = work.key.clone();
+    let (hover, bright, base) = (theme.hover, theme.text, theme.text_soft);
+    let shining = |words: &SharedString| crate::motion::shining_text(id.clone(), words.clone(), base, theme.accent_text, handlers.still);
+    let faint = |text: SharedString| div().flex_none().typography(Type::Meta).text_color(theme.text_faint).child(text).into_any_element();
+    let (words, after): (AnyElement, Option<AnyElement>) = match doing {
+        Doing::Starting => (shining(&"Working".into()), None),
+        Doing::Step { words, command: true, clock } => (
+            crate::motion::sweeping_text(id.clone(), words.clone(), (0., 1.), base, theme.accent_text, handlers.still),
+            clock.clone().map(|time| command_clock(time, theme)),
+        ),
+        Doing::Step { words, command: false, clock } => (shining(words), clock.clone().map(faint)),
+        Doing::Summary(summary) => match work.named.filter(|at| at.elapsed() < NAMED && !handlers.still) {
+            Some(_) => (named_label(&work.key, summary, theme), None),
+            None => (shining(summary), None),
+        },
+        Doing::Thinking { started, at } => (
+            shining(&"Thinking".into()),
+            started.map(|started| div().flex_none().min_w(px(CLOCK_WIDTH)).child(faint(thinking_clock(started, *at, handlers))).into_any_element()),
+        ),
+        Doing::Done { words, failed } => (
+            shining(words),
+            failed.then(|| div().flex_none().typography(Type::Meta).text_color(theme.danger).child("failed").into_any_element()),
+        ),
+    };
     div()
         .flex()
         .child(
             div()
-                .id(shut.clone())
+                .id(SharedString::from(format!("{}-line", work.key)))
                 .h(px(LINE))
                 .min_w_0()
                 .ml(px(-HOVER_PAD))
@@ -1079,13 +1129,29 @@ fn live_line(work: &Work, theme: &Theme, handlers: &Handlers) -> AnyElement {
                 .gap(px(7.))
                 .rounded(px(7.))
                 .cursor_pointer()
+                .typography(Type::WorkLine)
+                .text_color(base)
                 .hover(move |line| line.bg(hover).text_color(bright))
-                .on_click(move |_, window, cx| toggle(shut.clone(), window, cx))
+                .on_click(move |_, window, cx| toggle(key.clone(), window, cx))
                 .child(live_dot(&work.key, theme, handlers))
-                .child(div().typography(Type::Step).child(crate::motion::shining_text(id, words, theme.text_dim, theme.accent_text, handlers.still)))
-                .child(div().ml(px(-3.)).child(chevron(&work.key, work.open, theme.text_faint, handlers)))
+                .child(div().min_w_0().truncate().child(words))
+                .children(after)
+                .child(div().ml(px(-2.)).child(chevron_sized(&work.key, work.open, theme.text_faint, LINE_CHEVRON, handlers)))
                 .tag("work-line"),
         )
+        .into_any_element()
+}
+
+/// A running command's clock, in mono and the accent, so its seconds tick without the words
+/// beside them shifting.
+fn command_clock(time: SharedString, theme: &Theme) -> AnyElement {
+    div()
+        .flex_none()
+        .typography(Type::Meta)
+        .font_family(MONO_FONT)
+        .text_color(theme.accent_text)
+        .child(time)
+        .tag("running-command-timer")
         .into_any_element()
 }
 
@@ -1255,7 +1321,8 @@ fn failed_banner(key: &SharedString, message: &SharedString, can_retry: bool, in
     div().when(indented, |row| row.pl(px(30.))).child(card).into_any_element()
 }
 
-/// A live turn before its first step: the duck paddles and "Working" shines.
+/// A live turn before its first step: the working mark flocks and "Working" shines, the line
+/// its group grows from, so nothing jumps when the first step lands.
 fn starting(work: &Work, theme: &Theme, handlers: &Handlers) -> AnyElement {
     let id = SharedString::from(format!("{}-starting", work.key));
     div()
@@ -1263,56 +1330,12 @@ fn starting(work: &Work, theme: &Theme, handlers: &Handlers) -> AnyElement {
         .flex()
         .items_center()
         .gap(px(7.))
-        .child(crate::motion::paddling(div().flex_none().child(Icon::Duck.view(px(13.), theme.text_soft))))
-        .child(div().typography(Type::Step).child(crate::motion::shining_text(id, "Working".into(), theme.text_dim, theme.accent_text, handlers.still)))
+        .typography(Type::WorkLine)
+        .text_color(theme.text_soft)
+        .child(live_dot(&work.key, theme, handlers))
+        .child(crate::motion::shining_text(id, "Working".into(), theme.text_soft, theme.accent_text, handlers.still))
+        .tag("work-starting")
         .into_any_element()
-}
-
-/// "28 earlier steps", over a live group's newest rows: shows them all.
-fn earlier_steps(work: &Work, theme: &Theme, handlers: &Handlers) -> impl IntoElement {
-    let toggle = handlers.toggle.clone();
-    let key = SharedString::from(format!("{}-all", work.key));
-    let hover = theme.text_soft;
-    let words = if work.hidden == 1 { "1 earlier step".to_string() } else { format!("{} earlier steps", work.hidden) };
-    div().flex().child(
-        div()
-            .id(key.clone())
-            .h(px(ROW))
-            .flex()
-            .items_center()
-            .gap(px(5.))
-            .cursor_pointer()
-            .typography(Type::Meta)
-            .text_color(theme.text_faint)
-            .hover(move |line| line.text_color(hover))
-            .on_click(move |_, window, cx| toggle(key.clone(), window, cx))
-            .child(words)
-            .child(Icon::ChevronRight.view(px(10.), theme.text_faint)),
-    )
-}
-
-/// A row's icon, by its verb; none for an event.
-fn row_icon(verb: &str) -> Option<Icon> {
-    match verb {
-        "Read" => Some(Icon::File),
-        "Searched" | "Found" | "Looked for" => Some(Icon::Search),
-        "Listed" => Some(Icon::Folder),
-        "Edited" | "Wrote" => Some(Icon::Pencil),
-        "Ran" | "Watching" | "Watch" | "Waited" | "Finished" | "Failed" | "Ended" | "Lost" => Some(Icon::Terminal),
-        "Stopped" => Some(Icon::Stop),
-        "Writing" | "Editing" => Some(Icon::Pencil),
-        "Preparing" => Some(Icon::Hammer),
-        "Asked" => Some(Icon::Question),
-        "Used skill" => Some(Icon::Book),
-        "Saved memory" | "Updated memory" | "Recalled memory" | "Forgot memory" => Some(Icon::Bookmark),
-        "Reported" => Some(Icon::Duck),
-        "Searched the web" | "Fetched" => Some(Icon::Globe),
-        verb if crate::work::CANVAS_VERBS.contains(&verb) => Some(Icon::Board),
-        verb if crate::work::BROWSER_VERBS.contains(&verb) => Some(Icon::Globe),
-        verb if crate::work::COMPUTER_VERBS.contains(&verb) => Some(Icon::Cursor),
-        "" => None,
-        _ => Some(Icon::Hammer),
-    }
 }
 
 /// Verbs whose subject is a path, shown as its file's name with its folder after it, faint.
@@ -1333,29 +1356,22 @@ fn path_words(path: &SharedString, theme: &Theme) -> AnyElement {
         .items_center()
         .gap(px(6.))
         .overflow_hidden()
-        .child(div().flex_none().typography(Type::StepStrong).text_color(theme.text_soft).child(name))
+        .child(div().flex_none().typography(Type::StepStrong).text_color(theme.text).child(name))
         .children(folder.map(|folder| div().min_w_0().truncate().typography(Type::Step).text_color(theme.text_faint).child(folder)))
         .into_any_element()
 }
 
-/// Verbs representing shell commands (or waits on them) that show a chasing spinner, continuous
-/// shimmer across the whole command, and an accent-tinted timer while running.
-fn is_command_verb(verb: &str) -> bool {
-    matches!(verb, "Ran" | "Watching" | "Watch" | "Waited")
-}
-
-/// A row under an opened group: its icon, faint; its verb, grey; what it acted on, lighter; then
-/// what came of it, and a chevron when it opens. No mark, no box. A step under way shines in its
-/// verb, in the present tense, and its icon takes the accent; a running shell command swaps its
-/// icon for a chasing spinner, sweeps continuously across the whole command, and tints its timer
-/// in the accent; a failure says so in danger's colour, and only there. `live`: the row is in a
-/// run still going, so it lands as it arrives.
+/// A row under an opened group, words only: its verb, grey; what it acted on, in the body ink;
+/// then what came of it, and a chevron when it opens. No icon, no mark, no box. A step under
+/// way shines in its verb, in the present tense; a running shell command sweeps continuously
+/// across the whole command and tints its timer in the accent; a failure says so in danger's
+/// colour, and only there. `live`: the row is in a run still going, so it lands as it arrives.
 fn log_row(row: &WorkRow, live: bool, theme: &Theme, handlers: &Handlers) -> AnyElement {
     if let Some(agent) = &row.agent {
         return agent_row(&row.key, agent, theme);
     }
     if row.is_thought() {
-        return thought_line(row, live, theme, handlers);
+        return thought_line(row, live, Type::Step, theme, handlers);
     }
     if let Target::Note(_, blocks) = &row.target {
         return div()
@@ -1364,14 +1380,20 @@ fn log_row(row: &WorkRow, live: bool, theme: &Theme, handlers: &Handlers) -> Any
             .into_any_element();
     }
     let running = row.meta.running();
-    let running_command = running && is_command_verb(&row.verb);
+    let running_command = running && crate::work::is_command_verb(&row.verb);
     // A command the model described ("Run the test suite") says so in its own words: "Ran"
     // before them would only repeat them.
     let described = row.verb.as_ref() == "Ran" && matches!(row.target, Target::Words(_));
+    // Its words in the tense of where it is, as Claude Desktop says them: "Running the test
+    // suite", then "Ran the test suite".
+    let shown = match &row.target {
+        Target::Words(text) if described => Target::Words(crate::work::described_words(text, running).into()),
+        target => target.clone(),
+    };
     let present_verb = crate::work::present(&row.verb);
     // Split a single 0..1 sweep proportionally across verb + target so the accent wave crosses
     // "Running cargo test …" seamlessly as one motion.
-    let target_chars = match &row.target {
+    let target_chars = match &shown {
         Target::Code(text) | Target::Words(text) => text.chars().count(),
         _ => 0,
     };
@@ -1380,10 +1402,10 @@ fn log_row(row: &WorkRow, live: bool, theme: &Theme, handlers: &Handlers) -> Any
     let verb_span = (0., verb_chars as f32 / total_chars);
     let target_span = (verb_span.1, 1.);
 
-    let target = match &row.target {
+    let target = match &shown {
         Target::Code(text) if running_command => {
             let id = SharedString::from(format!("{}-cmd-sweep", row.key));
-            let base = if handlers.still { theme.text } else { theme.text_soft };
+            let base = theme.text;
             div()
                 .min_w_0()
                 .truncate()
@@ -1394,7 +1416,7 @@ fn log_row(row: &WorkRow, live: bool, theme: &Theme, handlers: &Handlers) -> Any
         }
         Target::Words(text) if running_command => {
             let id = SharedString::from(format!("{}-cmd-sweep", row.key));
-            let base = if handlers.still { theme.text } else { theme.text_soft };
+            let base = theme.text;
             div()
                 .min_w_0()
                 .truncate()
@@ -1405,32 +1427,21 @@ fn log_row(row: &WorkRow, live: bool, theme: &Theme, handlers: &Handlers) -> Any
         }
         Target::Words(text) if described && running => {
             let id = SharedString::from(format!("{}-doing", row.key));
-            div().min_w_0().truncate().typography(Type::Step).child(crate::motion::shining_text(id, text.clone(), theme.text_soft, theme.accent_text, handlers.still)).into_any_element()
+            div().min_w_0().truncate().typography(Type::Step).text_color(theme.text).child(crate::motion::shining_text(id, text.clone(), theme.text, theme.accent_text, handlers.still)).into_any_element()
         }
         Target::Code(text) if names_a_path(&row.verb) => path_words(text, theme),
-        Target::Code(text) => div().min_w_0().truncate().typography(Type::StepMono).text_color(theme.text_soft).child(text.clone()).into_any_element(),
-        Target::Words(text) => div().min_w_0().truncate().typography(Type::Step).text_color(theme.text_soft).child(text.clone()).into_any_element(),
+        Target::Code(text) => div().min_w_0().truncate().typography(Type::StepMono).text_color(theme.text).child(text.clone()).into_any_element(),
+        Target::Words(text) => div().min_w_0().truncate().typography(Type::Step).text_color(theme.text).child(text.clone()).into_any_element(),
         Target::Note(..) | Target::Thought(_) | Target::Stream(_) => div().into_any_element(),
     };
     let small = |text: SharedString, colour: Hsla| div().flex_none().typography(Type::Meta).text_color(colour).child(text);
-    let marked = |icon: Icon, text: SharedString, colour: Hsla| {
-        div().flex_none().flex().items_center().gap(px(4.)).child(icon.view(px(11.), colour)).child(small(text, colour))
-    };
     let meta: Option<AnyElement> = match &row.meta {
         Meta::None | Meta::Running => None,
         Meta::Note(text) => Some(small(text.clone(), theme.text_faint).into_any_element()),
-        Meta::Success(text) => Some(marked(Icon::Check, text.clone(), theme.success).into_any_element()),
-        Meta::Failed(text) => Some(marked(Icon::Close, text.clone(), theme.danger).into_any_element()),
-        Meta::Clock(time) if running_command => Some(
-            div()
-                .flex_none()
-                .typography(Type::Meta)
-                .font_family(MONO_FONT)
-                .text_color(theme.accent_text)
-                .child(time.clone())
-                .tag("running-command-timer")
-                .into_any_element(),
-        ),
+        // Words alone, in their colour: a glyph beside them would only say it twice.
+        Meta::Success(text) => Some(small(text.clone(), theme.success).into_any_element()),
+        Meta::Failed(text) => Some(small(text.clone(), theme.danger).into_any_element()),
+        Meta::Clock(time) if running_command => Some(command_clock(time.clone(), theme)),
         Meta::Clock(time) => Some(small(time.clone(), theme.text_faint).into_any_element()),
         Meta::Thinking { started, at } => Some(small(thinking_clock(*started, *at, handlers), theme.text_faint).into_any_element()),
         // Only the sides that moved: a new file is "+12", not "+12 −0".
@@ -1458,11 +1469,6 @@ fn log_row(row: &WorkRow, live: bool, theme: &Theme, handlers: &Handlers) -> Any
     } else {
         row.verb.clone().into_any_element()
     };
-    let icon: Option<AnyElement> = if running_command {
-        Some(crate::motion::spinner(SharedString::from(format!("{}-spin", row.key)), GLYPH, theme.accent_text, handlers.still))
-    } else {
-        row_icon(&row.verb).map(|icon| icon.view(px(GLYPH), if running { theme.accent_text } else { theme.text_faint }).into_any_element())
-    };
     let openable = row.detail.is_some();
     let inline_pictures = row.inline_pictures();
     let toggle = handlers.toggle.clone();
@@ -1481,7 +1487,6 @@ fn log_row(row: &WorkRow, live: bool, theme: &Theme, handlers: &Handlers) -> Any
         .when(openable, |line| {
             line.cursor_pointer().hover(move |line| line.bg(hover)).on_click(move |_, window, cx| toggle(key.clone(), window, cx))
         })
-        .children(icon)
         // The verb and its words read as one phrase ("Editing a file"): a space between them, not
         // the wider gap that sets a path or a command apart from its verb.
         .child(
@@ -1514,7 +1519,7 @@ fn log_row(row: &WorkRow, live: bool, theme: &Theme, handlers: &Handlers) -> Any
         .flex_col()
         .child(line)
         .when(!row.pictures.is_empty() && !inline_pictures, |column| {
-            column.child(div().pl(px(GLYPH + GLYPH_GAP)).pt(px(2.)).pb(px(6.)).child(crate::pictures::Strip {
+            column.child(div().pt(px(2.)).pb(px(6.)).child(crate::pictures::Strip {
                 pictures: row.pictures.clone(),
                 key: format!("{}-shots", row.key).into(),
                 align_end: false,
@@ -1526,20 +1531,24 @@ fn log_row(row: &WorkRow, live: bool, theme: &Theme, handlers: &Handlers) -> Any
 
 /// A thought: the duck, then "Thought for 12.3s", grey, its chevron after. While the model is
 /// having it, the duck paddles and "Thinking" shines, its clock counting. Either opens to the
-/// thought itself, plain grey words under the line.
-fn thought_line(row: &WorkRow, live: bool, theme: &Theme, handlers: &Handlers) -> AnyElement {
+/// thought itself, plain grey words under the line. `kind` is its line's type: a thought on its
+/// own between the model's words is a group's line ([`Type::WorkLine`]); one among an opened
+/// group's rows is a row ([`Type::Step`]).
+fn thought_line(row: &WorkRow, live: bool, kind: Type, theme: &Theme, handlers: &Handlers) -> AnyElement {
     let streaming = matches!(row.target, Target::Stream(_));
     let openable = row.detail.is_some();
     let toggle = handlers.toggle.clone();
     let key = row.key.clone();
-    let (hover, bright) = (theme.hover, theme.text_soft);
+    let alone = kind == Type::WorkLine;
+    let (ink, bright) = if alone { (theme.text_soft, theme.text) } else { (theme.text_dim, theme.text_soft) };
+    let hover = theme.hover;
     let label = if streaming {
         let id = SharedString::from(format!("{}-thinking", row.key));
-        crate::motion::shining_text(id, "Thinking".into(), theme.text_dim, theme.accent_text, handlers.still)
+        crate::motion::shining_text(id, "Thinking".into(), ink, theme.accent_text, handlers.still)
     } else {
         row.verb.clone().into_any_element()
     };
-    let duck = div().flex_none().child(Icon::Duck.view(px(13.), if streaming { theme.text_soft } else { theme.text_dim }));
+    let duck = div().flex_none().child(Icon::Duck.view(px(if alone { 14. } else { 13. }), if streaming { bright } else { ink }));
     let duck = if streaming { crate::motion::paddling(duck) } else { duck };
     let clock = match &row.meta {
         Meta::Clock(time) => Some(time.clone()),
@@ -1559,10 +1568,10 @@ fn thought_line(row: &WorkRow, live: bool, theme: &Theme, handlers: &Handlers) -
         .px(px(HOVER_PAD))
         .flex()
         .items_center()
-        .gap(px(6.))
+        .gap(px(if alone { 7. } else { 6. }))
         .rounded(px(7.))
-        .typography(Type::Step)
-        .text_color(theme.text_dim)
+        .typography(kind)
+        .text_color(ink)
         .when(openable, |line| {
             line.cursor_pointer().on_click(move |_, window, cx| toggle(key.clone(), window, cx))
         })
@@ -1575,8 +1584,8 @@ fn thought_line(row: &WorkRow, live: bool, theme: &Theme, handlers: &Handlers) -
             // Wide enough for "88.8s", so what follows holds still as it counts.
             line.child(div().flex_none().min_w(px(CLOCK_WIDTH)).typography(Type::Meta).text_color(theme.text_faint).child(time))
         })
-        .when_some(words, |line, words| line.child(thought_stream(&row.key, words, theme, handlers.still)))
-        .when(openable, |line| line.child(chevron(&row.key, row.open, theme.text_faint, handlers)))
+        .when_some(words, |line, words| line.child(thought_stream(&row.key, words, kind, theme, handlers.still)))
+        .when(openable, |line| line.child(chevron_sized(&row.key, row.open, theme.text_faint, if alone { LINE_CHEVRON } else { 11. }, handlers)))
         .tag("thought-line");
     let line = div().flex().child(line);
     let line = if live && streaming { crate::motion::land(SharedString::from(format!("{}-land", row.key)), line, handlers.still) } else { line.into_any_element() };
@@ -1597,10 +1606,10 @@ const STREAM_SOFT: f32 = 0.7;
 /// each new word slides the line left and the oldest drift out through a fade at the left edge;
 /// dim old words brighten towards the accent at a blinking caret, the write head. The line is
 /// shaped as it is painted, so each letter's colour comes from where it lands.
-fn thought_stream(key: &SharedString, text: SharedString, theme: &Theme, still: bool) -> AnyElement {
+fn thought_stream(key: &SharedString, text: SharedString, kind: Type, theme: &Theme, still: bool) -> AnyElement {
     let (dim, soft) = (theme.text_dim, theme.text_soft);
     let head = theme.text.blend(Hsla { a: 0.6, ..theme.accent_text });
-    let style = Type::Step.style();
+    let style = kind.style();
     let stream = gpui::canvas(
         |_, _, _| (),
         move |bounds, (), window, cx| {
@@ -1791,7 +1800,7 @@ fn detail_view(detail: &Detail, key: &SharedString, theme: &Theme, handlers: &Ha
                 handlers,
             ))
             .into_any_element(),
-        Detail::Asked(asked) => div().pl(px(GLYPH + GLYPH_GAP)).py(px(4.)).child(crate::question::asked_view(asked, theme)).into_any_element(),
+        Detail::Asked(asked) => div().py(px(4.)).child(crate::question::asked_view(asked, theme)).into_any_element(),
         Detail::Thought { blocks, live, .. } => thought_body(blocks, *live, key, theme, handlers),
         Detail::File(lines) => file_sheet(lines, key, theme, handlers).into_any_element(),
         Detail::Markdown(blocks) => sheet(theme)
@@ -1808,7 +1817,6 @@ fn detail_view(detail: &Detail, key: &SharedString, theme: &Theme, handlers: &Ha
             ))
             .into_any_element(),
         Detail::Text(text) => div()
-            .pl(px(GLYPH + GLYPH_GAP))
             .typography(Type::Step)
             .text_color(theme.text_dim)
             .child(handlers.selectable_plain(text.clone(), Join::Paragraph, theme))

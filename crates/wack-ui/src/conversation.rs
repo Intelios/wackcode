@@ -191,9 +191,9 @@ pub struct Thought {
     pub text: String,
     /// When its first words came, while it is live (milliseconds since 1970).
     pub started: Option<u64>,
-    /// How long the model thought, once known: measured by the agent from the request to the
-    /// first words or call after it (`Event::Thought`, saved with the reply), or here from its
-    /// first words to whatever came next.
+    /// How long the model thought, once known: measured by the agent from its first reasoning
+    /// tokens to the first words or call after it (`Event::Thought`, saved with the reply), or
+    /// here from its first words to whatever came next.
     pub ms: Option<u64>,
 }
 
@@ -379,7 +379,17 @@ impl Turn {
         self.reply.push_str(text);
     }
 
+    /// Whether the model is currently streaming reasoning tokens.
+    pub fn is_thinking(&self) -> bool {
+        self.thinking_open
+    }
+
     fn push_thinking(&mut self, text: &str, streaming: bool, now: Option<u64>) {
+        // Ignore leading whitespace-only deltas so they neither open an empty row nor start the
+        // live thinking clock before actual reasoning arrives.
+        if streaming && !self.thinking_open && text.trim().is_empty() {
+            return;
+        }
         self.clear_compacting();
         self.retrying = None;
         self.settle_reply();
@@ -703,6 +713,9 @@ impl Conversation {
     /// Ends the current turn as finished, unless it already ended.
     fn close_turn(&mut self, at: Option<u64>) {
         if let Some(turn) = self.current() {
+            if let Some(now) = at {
+                turn.close_thought(now);
+            }
             turn.clear_compacting();
             turn.live = false;
             turn.thinking_open = false;
@@ -1572,5 +1585,24 @@ mod tests {
             &conversation.pictures,
         );
         assert_eq!(resolved.picture.unwrap().data.as_str(), "BBBB", "the newest read wins");
+    }
+
+    #[test]
+    fn leading_whitespace_thinking_does_not_start_the_clock_and_stopping_closes_it() {
+        let mut conversation = Conversation::default();
+        conversation.send("go", 1_000);
+        conversation.apply(&Event::Thinking("  \n".into()), 2_000);
+        assert!(conversation.last_turn().unwrap().steps.is_empty(), "leading whitespace opens no thought");
+        assert!(!conversation.last_turn().unwrap().is_thinking());
+
+        conversation.apply(&Event::Thinking("Make it readonly".into()), 10_000);
+        let turn = conversation.last_turn().unwrap();
+        assert!(turn.is_thinking());
+        assert!(matches!(&turn.steps[0], Step::Thought(t) if t.started == Some(10_000) && t.ms.is_none()));
+
+        conversation.finish(&Ok(Outcome::Stopped), 10_700);
+        let turn = conversation.last_turn().unwrap();
+        assert!(!turn.is_thinking());
+        assert!(matches!(&turn.steps[0], Step::Thought(t) if t.ms == Some(700)));
     }
 }

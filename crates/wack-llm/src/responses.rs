@@ -154,8 +154,18 @@ pub struct Decoder {
 impl Decoder {
     pub fn event(&mut self, data: &Value, deltas: DeltaSink<'_>) -> Result<(), LlmError> {
         match data["type"].as_str().unwrap_or_default() {
-            "response.output_text.delta" => deltas(Delta::Text(text(&data["delta"]))),
-            "response.reasoning_summary_text.delta" => deltas(Delta::Thinking(text(&data["delta"]))),
+            "response.output_text.delta" => {
+                let piece = text(&data["delta"]);
+                if !piece.is_empty() {
+                    deltas(Delta::Text(piece));
+                }
+            }
+            "response.reasoning_summary_text.delta" => {
+                let piece = text(&data["delta"]);
+                if !piece.is_empty() {
+                    deltas(Delta::Thinking(piece));
+                }
+            }
             "response.output_item.added" => {
                 let item = &data["item"];
                 if item["type"] == "function_call" {

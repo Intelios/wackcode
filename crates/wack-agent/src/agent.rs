@@ -318,8 +318,8 @@ pub enum Event {
     ToolUpdate { id: String, name: String, text: String },
     /// `images` are the viewing copies the model is sent (each with its saved original's id).
     ToolResult { id: String, name: String, content: String, is_error: bool, images: Vec<Image> },
-    /// The reply that is ending reasoned for this long, from its request until its first words
-    /// or call. Comes just before its `Reply`.
+    /// The reply that is ending reasoned for this long, from its first reasoning tokens until its
+    /// first words or call after them. Comes just before its `Reply`.
     Thought { ms: u64 },
     /// One reply from the model is complete and saved.
     Reply { usage: Option<Usage> },
@@ -632,20 +632,11 @@ impl Agent {
                 }
                 let written = Mutex::new(String::new());
                 let had_partial = AtomicBool::new(false);
-                // When reasoning first came, and when the first words or call after it did.
-                let thinking = Mutex::new((None::<Instant>, None::<Instant>));
-                let attempt_started = Instant::now();
+                // Active reasoning time only: starts at the first reasoning tokens so request/prefill
+                // wait before generation is not counted as thinking.
+                let thinking = Mutex::new(ThinkingClock::default());
                 let sink = |delta: Delta| {
-                    {
-                        let mut thinking = thinking.lock().unwrap();
-                        match &delta {
-                            Delta::Thinking(_) => {
-                                thinking.0.get_or_insert_with(Instant::now);
-                            }
-                            _ if thinking.0.is_some() && thinking.1.is_none() => thinking.1 = Some(Instant::now()),
-                            _ => {}
-                        }
-                    }
+                    thinking.lock().unwrap().on_delta(&delta, Instant::now());
                     events(match delta {
                         Delta::Text(text) => {
                             written.lock().unwrap().push_str(&text);
@@ -758,10 +749,7 @@ impl Agent {
                     }
                     Some(Ok(response)) => {
                         self.record(Purpose::Chat, started, CallOutcome::Completed, response.usage);
-                        let thought_ms = {
-                            let (first, end) = *thinking.lock().unwrap();
-                            first.map(|_| end.unwrap_or_else(Instant::now).duration_since(attempt_started).as_millis() as u64)
-                        };
+                        let thought_ms = thinking.lock().unwrap().finish(Instant::now());
                         break AttemptOutcome::Response(response, thought_ms);
                     }
                 }
@@ -1178,6 +1166,42 @@ impl Agent {
         let (tokens_before, tokens_after) = self.session.compact(summary.clone(), keep, response.usage)?;
         events(Event::Compacted { usage: response.usage, summary, tokens_before, tokens_after });
         Ok(true)
+    }
+}
+
+/// Measures active reasoning time within one model reply: starts on the first non-whitespace
+/// thinking delta (excluding HTTP/queue/prefill wait before generation), pauses when a non-empty
+/// reply or tool-call delta begins, and accumulates across multiple thinking blocks in one reply.
+#[derive(Default)]
+struct ThinkingClock {
+    open_since: Option<Instant>,
+    elapsed: std::time::Duration,
+    saw_thinking: bool,
+}
+
+impl ThinkingClock {
+    fn on_delta(&mut self, delta: &Delta, now: Instant) {
+        match delta {
+            Delta::Thinking(text) => {
+                if self.open_since.is_none() && !text.trim().is_empty() {
+                    self.open_since = Some(now);
+                    self.saw_thinking = true;
+                }
+            }
+            Delta::Text(text) if text.is_empty() => {}
+            Delta::Text(_) | Delta::ToolStart { .. } | Delta::ToolInput { .. } => {
+                if let Some(since) = self.open_since.take() {
+                    self.elapsed += now.saturating_duration_since(since);
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self, now: Instant) -> Option<u64> {
+        if let Some(since) = self.open_since.take() {
+            self.elapsed += now.saturating_duration_since(since);
+        }
+        self.saw_thinking.then_some(self.elapsed.as_millis() as u64)
     }
 }
 
@@ -2859,5 +2883,125 @@ mod tests {
         let saved = std::fs::read_to_string(rig.agent.session().path()).unwrap();
         assert!(!saved.contains("step 1") && !saved.contains("step 2"));
         assert!(saved.contains("all done"));
+    }
+
+    #[test]
+    fn thinking_clock_counts_only_active_reasoning_not_wait_or_output() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+
+        // Pre-thinking wait (0..10_000ms) and post-thinking tool streaming (10_600..15_000ms)
+        // must not inflate a 600ms thought.
+        let mut clock = ThinkingClock::default();
+        clock.on_delta(&Delta::Thinking("   \n".into()), ms(2_000));
+        clock.on_delta(&Delta::Thinking("Make ".into()), ms(10_000));
+        clock.on_delta(&Delta::Text(String::new()), ms(10_200));
+        clock.on_delta(&Delta::Thinking("it readonly".into()), ms(10_500));
+        clock.on_delta(&Delta::ToolStart { id: "t1".into(), name: "edit".into() }, ms(10_600));
+        clock.on_delta(&Delta::ToolInput { id: "t1".into(), json: "{\"path\":\"a.rs\"}".into() }, ms(14_000));
+        assert_eq!(clock.finish(ms(15_000)), Some(600));
+
+        // Pure whitespace thinking never counts as a thought.
+        let mut blank = ThinkingClock::default();
+        blank.on_delta(&Delta::Thinking(" \n\t ".into()), ms(1_000));
+        blank.on_delta(&Delta::Text("Done.".into()), ms(2_000));
+        assert_eq!(blank.finish(ms(3_000)), None);
+
+        // Interleaved thinking within one reply sums only the reasoning intervals.
+        let mut interleaved = ThinkingClock::default();
+        interleaved.on_delta(&Delta::Thinking("First".into()), ms(1_000));
+        interleaved.on_delta(&Delta::Text("Note".into()), ms(1_400));
+        interleaved.on_delta(&Delta::Thinking("Second".into()), ms(4_000));
+        interleaved.on_delta(&Delta::ToolStart { id: "t2".into(), name: "bash".into() }, ms(4_700));
+        assert_eq!(interleaved.finish(ms(5_000)), Some(1_100));
+
+        // Thinking cut off before any text or call still records up to stream end.
+        let mut cutoff = ThinkingClock::default();
+        cutoff.on_delta(&Delta::Thinking("Still thinking".into()), ms(3_000));
+        assert_eq!(cutoff.finish(ms(4_250)), Some(1_250));
+    }
+
+    #[tokio::test]
+    async fn thought_ms_excludes_pre_thinking_request_wait_and_post_thinking_streaming() {
+        struct DelayedThought;
+
+        #[async_trait]
+        impl Provider for DelayedThought {
+            async fn stream(&self, _request: &Request, deltas: wack_llm::DeltaSink<'_>) -> Result<Response, LlmError> {
+                // Simulate 160ms of provider queue / prompt prefill before any reasoning starts.
+                tokio::time::sleep(Duration::from_millis(160)).await;
+                deltas(Delta::Thinking("Make it ".into()));
+                tokio::time::sleep(Duration::from_millis(35)).await;
+                deltas(Delta::Thinking("readonly".into()));
+                deltas(Delta::Text("Done.".into()));
+                // Simulate 160ms of remaining reply streaming after reasoning ended.
+                tokio::time::sleep(Duration::from_millis(160)).await;
+                Ok(Response {
+                    message: Message {
+                        role: Role::Assistant,
+                        content: vec![
+                            Block::Thinking { text: "Make it readonly".into(), signature: None },
+                            Block::Text { text: "Done.".into() },
+                        ],
+                    },
+                    stop: StopReason::EndTurn,
+                    usage: None,
+                })
+            }
+        }
+
+        let folder = tempfile::tempdir().unwrap();
+        let session_path = folder.path().join("chat.jsonl");
+        let session = Session::create(&session_path, folder.path()).unwrap();
+        let settings = Settings {
+            model: "test-model".into(),
+            effort: None,
+            output_limit: None,
+            context_window: None,
+            accepts_images: true,
+            ultra: false,
+            ultra_prompt: None,
+            compaction_prompt: None,
+            model_name: None,
+            commit_attribution: false,
+            session_id: None,
+            auto_retry: false,
+        };
+        let mut agent = Agent::new(
+            Arc::new(DelayedThought),
+            Arc::new(Registry::new(vec![]).unwrap()),
+            session,
+            &Profile::code(),
+            settings,
+        );
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink_events = events.clone();
+        let outcome = agent
+            .run("go", &Control::new(), &move |event| sink_events.lock().unwrap().push(event))
+            .await;
+        assert_eq!(outcome, Ok(Outcome::Done));
+
+        let emitted = events
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|event| match event {
+                Event::Thought { ms } => Some(*ms),
+                _ => None,
+            })
+            .expect("Event::Thought emitted");
+        assert!(
+            (25..130).contains(&emitted),
+            "thought_ms should measure only active reasoning (~35ms), not prefill/output wait: got {emitted}ms"
+        );
+
+        let saved_ms = crate::session::history(&session_path)
+            .unwrap()
+            .into_iter()
+            .find_map(|entry| match entry {
+                crate::session::HistoryEntry::Message { thought_ms: Some(ms), .. } => Some(ms),
+                _ => None,
+            });
+        assert_eq!(saved_ms, Some(emitted));
     }
 }

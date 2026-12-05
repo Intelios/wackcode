@@ -67,8 +67,8 @@ enum Entry {
         /// transcript shows in place of the expanded text the model got.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         command: Option<CommandUse>,
-        /// A reply that reasoned: how long the model thought, from the request until its first
-        /// words or call, in milliseconds. Display only ("Thought for 12s").
+        /// A reply that reasoned: how long the model reasoned, from its first thinking tokens
+        /// until its first words or call after them, in milliseconds. Display only ("Thought for 12s").
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thought_ms: Option<u64>,
     },

@@ -348,8 +348,8 @@ fn turn_work_items(
                     .filter(|(_, step)| !matches!(step, Step::Tool(tool) if tool.name == wack_core::todo::TODO))
                     .map(|(step_index, step)| {
                         // The thought the model is having now: the last step of a live group, with
-                        // no words after it yet.
-                        let thinking_now = group_live && Some(*step_index) == last_step && turn.reply.trim().is_empty();
+                        // its thinking stream still open and no words after it yet.
+                        let thinking_now = group_live && turn.is_thinking() && Some(*step_index) == last_step && turn.reply.trim().is_empty();
                         step_row(step, &format!("{key}-{step_index}"), cwd, group_live, thinking_now, open, agents, now)
                     })
                     .collect();
@@ -373,6 +373,7 @@ fn turn_work_items(
                     "Worked".to_string()
                 };
                 let thinking = group_live
+                    && turn.is_thinking()
                     && turn.reply.trim().is_empty()
                     && matches!(steps.last().map(|(_, step)| *step), Some(Step::Thought(_)));
                 // A live group shows its newest rows; the earlier ones fold until asked for.
@@ -2436,9 +2437,13 @@ mod tests {
         conversation.send("Why?", 1);
         conversation.apply(&wack_core::Event::Thinking("Let me see".into()), 2);
         assert_eq!(thinking(&conversation), Some(true));
-        conversation.apply(&wack_core::Event::Text("Because.".into()), 3);
+        conversation.apply(&wack_core::Event::Reply { usage: None }, 3);
+        assert_eq!(thinking(&conversation), Some(false), "a settled reply stops ticking even while the turn stays live");
+        conversation.apply(&wack_core::Event::Thinking("More".into()), 4);
+        assert_eq!(thinking(&conversation), Some(true));
+        conversation.apply(&wack_core::Event::Text("Because.".into()), 5);
         assert_eq!(thinking(&conversation), Some(false), "the reply has begun");
-        conversation.finish(&Ok(wack_core::Outcome::Done), 4);
+        conversation.finish(&Ok(wack_core::Outcome::Done), 6);
         assert_eq!(thinking(&conversation), Some(false), "a finished turn thinks no more");
     }
 

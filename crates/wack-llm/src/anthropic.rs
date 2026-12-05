@@ -220,13 +220,17 @@ impl Decoder {
                 match (delta["type"].as_str().unwrap_or_default(), partial) {
                     ("text_delta", Partial::Text(buffer)) => {
                         let piece = text(&delta["text"]);
-                        buffer.push_str(&piece);
-                        deltas(Delta::Text(piece));
+                        if !piece.is_empty() {
+                            buffer.push_str(&piece);
+                            deltas(Delta::Text(piece));
+                        }
                     }
                     ("thinking_delta", Partial::Thinking { text: buffer, .. }) => {
                         let piece = text(&delta["thinking"]);
-                        buffer.push_str(&piece);
-                        deltas(Delta::Thinking(piece));
+                        if !piece.is_empty() {
+                            buffer.push_str(&piece);
+                            deltas(Delta::Thinking(piece));
+                        }
                     }
                     ("signature_delta", Partial::Thinking { signature, .. }) => {
                         signature.get_or_insert_with(String::new).push_str(&text(&delta["signature"]));

@@ -803,9 +803,60 @@ pub fn working_turn() -> Vec<Item> {
         Some("Edited."),
         now,
     );
-    call(&mut conversation, "bash-2", "bash", json!({ "command": "cargo test -p wack-llm retry" }), None, now);
+    started_call(&mut conversation, "bash-2", "bash", json!({ "command": "cargo test -p wack-llm retry" }), None, now - 6_000);
     conversation.apply(&Event::Text("Retry-After is now read from both 429 and 503 responses. Running the retry tests to check the date form".into()), now);
     items(&conversation, &[], now)
+}
+
+/// A live turn focused on running commands: completed reads/edits above, then an undescribed
+/// running command with its timer, a described running command with live streaming output, and a
+/// freshly started command (<1s).
+pub fn running_commands_turn(open: &[&str]) -> Vec<Item> {
+    let mut conversation = Conversation::default();
+    let now = START + 120_000;
+    conversation.send("Run the test suite and verify the retry module compiles cleanly.", now - 48_000);
+    started_call(&mut conversation, "rc-1", "read", json!({ "path": "crates/wack-llm/src/retry.rs" }), Some(&"x\n".repeat(142)), now - 46_000);
+    started_call(
+        &mut conversation,
+        "rc-2",
+        "edit",
+        json!({ "path": "crates/wack-llm/src/retry.rs", "edits": [{ "old_text": "a\nb", "new_text": "a\nB\nC" }] }),
+        Some("Edited."),
+        now - 44_000,
+    );
+    started_call(
+        &mut conversation,
+        "rc-3",
+        "bash",
+        json!({ "command": "cargo test -p wack-llm -- --nocapture" }),
+        None,
+        now - 14_000,
+    );
+    started_call(
+        &mut conversation,
+        "rc-4",
+        "bash",
+        json!({ "command": "cargo test --workspace --test integration_retry", "description": "Run the integration test suite" }),
+        None,
+        now - 42_000,
+    );
+    conversation.apply(
+        &Event::ToolUpdate {
+            id: "rc-4".into(),
+            name: "bash".into(),
+            text: "   Compiling wack-llm v3.0.0\n   Compiling wack-agent v3.0.0\nrunning 12 tests\ntest retry::honours_retry_after_seconds ... ok\ntest retry::honours_retry_after_http_date ... ok".into(),
+        },
+        now - 1_000,
+    );
+    started_call(
+        &mut conversation,
+        "rc-5",
+        "bash",
+        json!({ "command": "cargo clippy --workspace --all-targets -- -D warnings", "description": "Check lints across workspace" }),
+        None,
+        now - 300,
+    );
+    items(&conversation, open, now)
 }
 
 /// A call the model streams first, as a real reply does, so its row knows when it began.

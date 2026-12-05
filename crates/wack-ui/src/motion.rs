@@ -11,9 +11,10 @@
 //!   page and the stage arrive from the side of the switch's segment while its pill glides.
 //! - **Between states** ([`Ease`]): the picture clears on a new chat and frosts over once the
 //!   first message is sent.
-//! - **At work** ([`paddling`], [`sheen_band`], [`shining_text`], [`breathing`]): the duck
-//!   paddles while the agent works, a light crosses its chat's tab and runs along "Working", and
-//!   the step under way breathes.
+//! - **At work** ([`paddling`], [`sheen_band`], [`shining_text`], [`sweeping_text`], [`spinner`],
+//!   [`breathing`]): the duck paddles while the agent works, a light crosses its chat's tab and
+//!   runs along "Working", the step under way breathes, and a running command shows a chasing
+//!   spinner and a continuous accent sweep across its text.
 //! - **Landing** ([`land`]): each work-log row drops into place as its step starts.
 //! - **Folding** (`transcript::unfolding`, `transcript::chevron`): a group of steps, a row's
 //!   diff or output, a commit or a changed file grows open under its line and folds shut again,
@@ -50,11 +51,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use std::f32::consts::PI;
+use std::f32::consts::{PI, TAU};
 
 use gpui::{
-    AnimationExt, AnyElement, Animation, App, ElementId, HighlightStyle, Hsla, IntoElement, ParentElement, SharedString, Styled, StyledText, div,
-    linear_color_stop, linear_gradient, px, relative,
+    AnimationExt, AnyElement, Animation, App, Bounds, ElementId, HighlightStyle, Hsla, IntoElement, ParentElement, SharedString, Styled, StyledText, div,
+    linear_color_stop, linear_gradient, point, px, relative, size,
 };
 
 /// How long an arrival takes.
@@ -343,6 +344,98 @@ pub fn sheen_band(id: impl Into<ElementId>, light: Hsla, radius: f32, still: boo
     Some(band.into_any_element())
 }
 
+/// One rotation of the chasing dot spinner beside a running command.
+pub const SPINNER: Duration = Duration::from_millis(900);
+/// Dots around the chasing spinner ring.
+const SPINNER_DOTS: usize = 8;
+/// One continuous pass of the accent wave sweeping across a running command's text.
+pub const SWEEP: Duration = Duration::from_millis(1500);
+/// Half-width of the cosine highlight wave in [`sweeping_text`], as a share of the full span.
+const SWEEP_BAND: f32 = 0.28;
+
+/// One dot of [`spinner`] at `t` (0–1) around the ring: `(x, y)` in unit-circle coordinates,
+/// relative size (`0.72..=1.0`), and relative opacity (`0.18..=1.0`).
+pub fn spinner_dots(t: f32) -> [(f32, f32, f32, f32); SPINNER_DOTS] {
+    let t = t.rem_euclid(1.);
+    let n = SPINNER_DOTS as f32;
+    let head = t * n;
+    std::array::from_fn(|i| {
+        let angle = i as f32 * TAU / n - PI / 2.;
+        // Clockwise lag behind the bright head: 0 at the head, approaching 1 at the tail.
+        let behind = (head - i as f32).rem_euclid(n) / n;
+        let tail = 1. - behind;
+        let light = 0.18 + 0.82 * tail * tail;
+        let scale = 0.72 + 0.28 * tail;
+        (angle.cos(), angle.sin(), scale, light)
+    })
+}
+
+fn painted_spinner(size_px: f32, colour: Hsla, t: f32) -> gpui::Canvas<()> {
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let middle = bounds.center();
+            let max_dot = (size_px * 0.095).max(1.1);
+            let orbit = size_px / 2. - max_dot - 0.6;
+            for (x, y, scale, light) in spinner_dots(t) {
+                let radius = max_dot * scale;
+                let at = point(middle.x + px(x * orbit - radius), middle.y + px(y * orbit - radius));
+                let circle = Bounds::new(at, size(px(radius * 2.), px(radius * 2.)));
+                window.paint_quad(gpui::fill(circle, Hsla { a: colour.a * light, ..colour }).corner_radii(px(radius)));
+            }
+        },
+    )
+    .flex_none()
+    .size(px(size_px))
+}
+
+/// A chasing circular dot spinner in `colour` (pure quads, no paths), sized to sit cleanly in a
+/// work row's icon slot. With Reduce Motion it holds still with its bright head at the top.
+pub fn spinner(id: impl Into<ElementId>, size_px: f32, colour: Hsla, still: bool) -> AnyElement {
+    if still {
+        return painted_spinner(size_px, colour, 0.).into_any_element();
+    }
+    painted_spinner(size_px, colour, 0.)
+        .with_animation(id, Animation::new(SPINNER).repeat(), move |_, t| painted_spinner(size_px, colour, t))
+        .into_any_element()
+}
+
+/// `text` with a smooth cosine highlight wave at `head` (spanning `span.0..span.1` of a wider
+/// phrase so verb and command share one seamless pass).
+pub fn sweep_text_at(text: SharedString, head: f32, span: (f32, f32), colour: Hsla, light: Hsla) -> StyledText {
+    let count = text.chars().count().max(1) as f32;
+    let width = (span.1 - span.0).max(0.01);
+    let highlights: Vec<_> = text
+        .char_indices()
+        .enumerate()
+        .filter_map(|(index, (at, letter))| {
+            let place = span.0 + ((index as f32 + 0.5) / count) * width;
+            let dist = (place - head).abs();
+            (dist < SWEEP_BAND).then(|| {
+                let weight = 0.5 * (1. + (PI * dist / SWEEP_BAND).cos());
+                let lit = colour.blend(Hsla { a: light.a * weight, ..light });
+                (at..at + letter.len_utf8(), HighlightStyle { color: Some(lit), ..Default::default() })
+            })
+        })
+        .collect();
+    StyledText::new(text).with_highlights(highlights)
+}
+
+/// Continuously sweeps a wide accent wave across `text` with no resting gap, for a running
+/// command. `span` places `text` within a shared `0.0..=1.0` pass so a verb and its command sweep
+/// as one continuous wave. With Reduce Motion it renders plain `text`.
+pub fn sweeping_text(id: impl Into<ElementId>, text: SharedString, span: (f32, f32), colour: Hsla, light: Hsla, still: bool) -> AnyElement {
+    if still {
+        return text.into_any_element();
+    }
+    StyledText::new(text.clone())
+        .with_animation(id, Animation::new(SWEEP).repeat(), move |_, t| {
+            let head = -SWEEP_BAND + (1. + 2. * SWEEP_BAND) * t;
+            sweep_text_at(text.clone(), head, span, colour, light)
+        })
+        .into_any_element()
+}
+
 /// How long the composer's send moment lasts: it lifts and settles while a glint crosses it.
 pub const SEND: Duration = Duration::from_millis(720);
 /// How far the composer lifts as a message leaves, in points.
@@ -419,6 +512,19 @@ mod tests {
         assert_eq!(breath(0.), 1.);
         assert!((breath(1.) - 1.).abs() < 1e-5);
         assert!((breath(0.5) - BREATH_LOW).abs() < 1e-5);
+    }
+
+    #[test]
+    fn the_spinner_chases_smoothly_around_its_ring() {
+        let start = spinner_dots(0.);
+        let end = spinner_dots(1.);
+        for (a, b) in start.iter().zip(end.iter()) {
+            assert!((a.2 - b.2).abs() < 1e-5 && (a.3 - b.3).abs() < 1e-5, "loop closes seamlessly");
+        }
+        assert!((start[0].3 - 1.).abs() < 1e-5, "dot 0 leads at t = 0");
+        assert!(start[0].3 > start[7].3 && start[7].3 > start[6].3 && start[6].3 > start[1].3, "tail tapers behind clockwise head");
+        let quarter = spinner_dots(0.25);
+        assert!((quarter[2].3 - 1.).abs() < 1e-5, "head advances clockwise to dot 2 at a quarter turn");
     }
 
     #[test]

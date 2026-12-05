@@ -16,8 +16,10 @@
 //!   grows under its line as its chevron turns ([`unfolding`]).
 //! - Live, a group's line is the flocking working mark (`flock.rs`) and what it is doing now,
 //!   shining; its newest rows come under it, older ones behind "N earlier steps", the step under
-//!   way shining in the present tense. Clicking the line folds the live group to it and back.
-//!   The accent is only ever on what is live and on actions.
+//!   way shining in the present tense. A running shell command keeps the same quiet, boxless row,
+//!   swapping its terminal icon for a chasing spinner, sweeping a continuous accent wave across
+//!   the whole command, and tinting its elapsed timer in the accent. Clicking the line folds the
+//!   live group to it and back. The accent is only ever on what is live and on actions.
 //! - A settled group's line names what it touched where that is short ("Read theme.rs and ran
 //!   the test suite", `work::sentence`). With Step summaries on, the small model's own line
 //!   replaces it once it comes ("Added a test and found the dev binary"), rising in lit by the
@@ -1336,10 +1338,18 @@ fn path_words(path: &SharedString, theme: &Theme) -> AnyElement {
         .into_any_element()
 }
 
+/// Verbs representing shell commands (or waits on them) that show a chasing spinner, continuous
+/// shimmer across the whole command, and an accent-tinted timer while running.
+fn is_command_verb(verb: &str) -> bool {
+    matches!(verb, "Ran" | "Watching" | "Watch" | "Waited")
+}
+
 /// A row under an opened group: its icon, faint; its verb, grey; what it acted on, lighter; then
 /// what came of it, and a chevron when it opens. No mark, no box. A step under way shines in its
-/// verb, in the present tense, and its icon takes the accent; a failure says so in danger's
-/// colour, and only there. `live`: the row is in a run still going, so it lands as it arrives.
+/// verb, in the present tense, and its icon takes the accent; a running shell command swaps its
+/// icon for a chasing spinner, sweeps continuously across the whole command, and tints its timer
+/// in the accent; a failure says so in danger's colour, and only there. `live`: the row is in a
+/// run still going, so it lands as it arrives.
 fn log_row(row: &WorkRow, live: bool, theme: &Theme, handlers: &Handlers) -> AnyElement {
     if let Some(agent) = &row.agent {
         return agent_row(&row.key, agent, theme);
@@ -1354,10 +1364,45 @@ fn log_row(row: &WorkRow, live: bool, theme: &Theme, handlers: &Handlers) -> Any
             .into_any_element();
     }
     let running = row.meta.running();
+    let running_command = running && is_command_verb(&row.verb);
     // A command the model described ("Run the test suite") says so in its own words: "Ran"
-    // before them would only repeat them. Under way, the words themselves shine.
+    // before them would only repeat them.
     let described = row.verb.as_ref() == "Ran" && matches!(row.target, Target::Words(_));
+    let present_verb = crate::work::present(&row.verb);
+    // Split a single 0..1 sweep proportionally across verb + target so the accent wave crosses
+    // "Running cargo test …" seamlessly as one motion.
+    let target_chars = match &row.target {
+        Target::Code(text) | Target::Words(text) => text.chars().count(),
+        _ => 0,
+    };
+    let verb_chars = if !row.verb.is_empty() && !described { present_verb.chars().count() } else { 0 };
+    let total_chars = (verb_chars + target_chars).max(1) as f32;
+    let verb_span = (0., verb_chars as f32 / total_chars);
+    let target_span = (verb_span.1, 1.);
+
     let target = match &row.target {
+        Target::Code(text) if running_command => {
+            let id = SharedString::from(format!("{}-cmd-sweep", row.key));
+            let base = if handlers.still { theme.text } else { theme.text_soft };
+            div()
+                .min_w_0()
+                .truncate()
+                .typography(Type::StepMono)
+                .text_color(base)
+                .child(crate::motion::sweeping_text(id, text.clone(), target_span, base, theme.accent_text, handlers.still))
+                .into_any_element()
+        }
+        Target::Words(text) if running_command => {
+            let id = SharedString::from(format!("{}-cmd-sweep", row.key));
+            let base = if handlers.still { theme.text } else { theme.text_soft };
+            div()
+                .min_w_0()
+                .truncate()
+                .typography(Type::Step)
+                .text_color(base)
+                .child(crate::motion::sweeping_text(id, text.clone(), target_span, base, theme.accent_text, handlers.still))
+                .into_any_element()
+        }
         Target::Words(text) if described && running => {
             let id = SharedString::from(format!("{}-doing", row.key));
             div().min_w_0().truncate().typography(Type::Step).child(crate::motion::shining_text(id, text.clone(), theme.text_soft, theme.accent_text, handlers.still)).into_any_element()
@@ -1376,6 +1421,16 @@ fn log_row(row: &WorkRow, live: bool, theme: &Theme, handlers: &Handlers) -> Any
         Meta::Note(text) => Some(small(text.clone(), theme.text_faint).into_any_element()),
         Meta::Success(text) => Some(marked(Icon::Check, text.clone(), theme.success).into_any_element()),
         Meta::Failed(text) => Some(marked(Icon::Close, text.clone(), theme.danger).into_any_element()),
+        Meta::Clock(time) if running_command => Some(
+            div()
+                .flex_none()
+                .typography(Type::Meta)
+                .font_family(MONO_FONT)
+                .text_color(theme.accent_text)
+                .child(time.clone())
+                .tag("running-command-timer")
+                .into_any_element(),
+        ),
         Meta::Clock(time) => Some(small(time.clone(), theme.text_faint).into_any_element()),
         Meta::Thinking { started, at } => Some(small(thinking_clock(*started, *at, handlers), theme.text_faint).into_any_element()),
         // Only the sides that moved: a new file is "+12", not "+12 −0".
@@ -1391,12 +1446,22 @@ fn log_row(row: &WorkRow, live: bool, theme: &Theme, handlers: &Handlers) -> Any
                 .into_any_element(),
         ),
     };
-    let verb = if running {
+    let verb = if running_command {
         let id = SharedString::from(format!("{}-doing", row.key));
-        let words = SharedString::from(crate::work::present(&row.verb).to_string());
+        let words = SharedString::from(present_verb.to_string());
+        let base = if handlers.still { theme.accent_text } else { theme.text_dim };
+        crate::motion::sweeping_text(id, words, verb_span, base, theme.accent_text, handlers.still)
+    } else if running {
+        let id = SharedString::from(format!("{}-doing", row.key));
+        let words = SharedString::from(present_verb.to_string());
         crate::motion::shining_text(id, words, theme.text_dim, theme.accent_text, handlers.still)
     } else {
         row.verb.clone().into_any_element()
+    };
+    let icon: Option<AnyElement> = if running_command {
+        Some(crate::motion::spinner(SharedString::from(format!("{}-spin", row.key)), GLYPH, theme.accent_text, handlers.still))
+    } else {
+        row_icon(&row.verb).map(|icon| icon.view(px(GLYPH), if running { theme.accent_text } else { theme.text_faint }).into_any_element())
     };
     let openable = row.detail.is_some();
     let inline_pictures = row.inline_pictures();
@@ -1416,7 +1481,7 @@ fn log_row(row: &WorkRow, live: bool, theme: &Theme, handlers: &Handlers) -> Any
         .when(openable, |line| {
             line.cursor_pointer().hover(move |line| line.bg(hover)).on_click(move |_, window, cx| toggle(key.clone(), window, cx))
         })
-        .children(row_icon(&row.verb).map(|icon| icon.view(px(GLYPH), if running { theme.accent_text } else { theme.text_faint })))
+        .children(icon)
         // The verb and its words read as one phrase ("Editing a file"): a space between them, not
         // the wider gap that sets a path or a command apart from its verb.
         .child(
@@ -1425,7 +1490,15 @@ fn log_row(row: &WorkRow, live: bool, theme: &Theme, handlers: &Handlers) -> Any
                 .flex()
                 .items_center()
                 .gap(px(if matches!(row.target, Target::Words(_)) { WORD_SPACE } else { GLYPH_GAP }))
-                .when(!row.verb.is_empty() && !described, |phrase| phrase.child(div().flex_none().typography(Type::Step).text_color(theme.text_dim).child(verb)))
+                .when(!row.verb.is_empty() && !described, |phrase| {
+                    phrase.child(
+                        div()
+                            .flex_none()
+                            .typography(Type::Step)
+                            .text_color(if running_command && handlers.still { theme.accent_text } else { theme.text_dim })
+                            .child(verb),
+                    )
+                })
                 .child(target),
         )
         .children(meta)
@@ -1433,7 +1506,8 @@ fn log_row(row: &WorkRow, live: bool, theme: &Theme, handlers: &Handlers) -> Any
             line.child(crate::pictures::Thumbs { pictures: row.pictures.clone(), key: format!("{}-thumbs", row.key).into() })
         })
         .when(openable, |line| line.child(chevron(&row.key, row.open, theme.text_faint, handlers)));
-    let line = div().flex().child(line);
+    let line = if running_command { line.tag("running-command").into_any_element() } else { line.into_any_element() };
+    let line = div().min_w_0().flex().child(line);
     let line = if live && running { crate::motion::land(SharedString::from(format!("{}-land", row.key)), line, handlers.still) } else { line.into_any_element() };
     div()
         .flex()

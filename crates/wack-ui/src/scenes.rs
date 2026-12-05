@@ -332,6 +332,48 @@ pub fn all() -> Vec<Scene> {
             },
         },
         Scene {
+            name: "chat-running-command",
+            description: "Running commands in the work log: chasing spinner icon, continuous sweep across the command, and accent-tinted timer.",
+            size: WINDOW,
+            build: |_, cx| {
+                cx.new(|_| {
+                    Shell::showing_tabs(
+                        fixtures::sidebar(Selected::Working),
+                        Screen::Chat {
+                            title: fixtures::WORKING_TITLE.into(),
+                            project: fixtures::project(),
+                            body: Body::Items(fixtures::running_commands_turn(&["rc-4"])),
+                            composer: fixtures::composer_foreground(),
+                        },
+                        fixtures::strip(Some(fixtures::WORKING_TITLE)),
+                    )
+                })
+                .into()
+            },
+        },
+        Scene {
+            name: "chat-running-command-backdrop",
+            description: "Running commands in the work log over a backdrop picture.",
+            size: WINDOW,
+            build: |_, cx| {
+                let picture = over(fixtures::backdrop(wack_core::Texture::None), cx);
+                cx.new(|_| {
+                    Shell::showing_tabs(
+                        fixtures::sidebar(Selected::Working),
+                        Screen::Chat {
+                            title: fixtures::WORKING_TITLE.into(),
+                            project: fixtures::project(),
+                            body: Body::Items(fixtures::running_commands_turn(&["rc-4"])),
+                            composer: fixtures::composer_foreground(),
+                        },
+                        fixtures::strip(Some(fixtures::WORKING_TITLE)),
+                    )
+                    .with_backdrop(picture)
+                })
+                .into()
+            },
+        },
+        Scene {
             name: "chat-retrying",
             description: "Auto-retry in progress after a 504 gateway timeout: inline countdown banner with progress hairline and Retry now button, plus compact retry status on the composer tab.",
             size: WINDOW,

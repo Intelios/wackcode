@@ -1,6 +1,6 @@
 //! Turns a [`Conversation`] into the rows the transcript draws: what each tool call says in the
 //! work log, the diff an edit opens into, what a live group's line says it is doing
-//! ([`now_doing`]), how long a turn took, and which groups of steps have settled, or which live
+//! ([`now_doing`], held long enough to read: [`hold_line`]), how long a turn took, and which groups of steps have settled, or which live
 //! group's burst of calls has landed, for the step-summary model to name ([`settled_groups`],
 //! [`live_burst`]; a group is known by its first call's id). Pure, so it is tested here.
 
@@ -8,8 +8,10 @@ use std::{
     collections::{HashMap, HashSet},
     path::Path,
     rc::Rc,
+    time::{Duration, Instant},
 };
 
+use gpui::SharedString;
 use serde_json::Value;
 use wack_core::agents::{AGENT, AGENT_MESSAGE, AgentInfo, Status, StoppedBy};
 
@@ -39,6 +41,9 @@ pub struct ReplyCache {
     pieces: HashMap<(usize, usize), Parsed>,
     /// Expanded compaction summaries, keyed by card toggle key.
     compactions: HashMap<String, Parsed>,
+    /// What each live group's line is showing, by group key, so its words stay up long enough
+    /// to read across rebuilds ([`hold_line`]). A group drops out as it settles.
+    lines: HashMap<String, LineHold>,
 }
 
 impl ReplyCache {
@@ -64,6 +69,13 @@ impl ReplyCache {
                 blocks
             }
         }
+    }
+
+    /// A live line is showing words held past their time, with newer ones waiting: the live turn
+    /// should be rebuilt now, so the newer ones come in on time.
+    pub fn line_due(&self) -> bool {
+        let now = Instant::now();
+        self.lines.values().any(|line| line.due(now))
     }
 
     fn get(&mut self, index: usize, text: &str) -> Rc<Vec<markdown::Block>> {
@@ -383,8 +395,19 @@ fn turn_work_items(
                     .then(|| group_id(&steps).and_then(|id| conversation.live_summaries.get(id)))
                     .flatten()
                     .filter(|live| counted_calls(&steps).last().is_some_and(|call| call.id == live.through));
-                let doing = group_live.then(|| now_doing(&rows, live_summary.map(|live| live.text.as_str())));
-                let named = if group_live { live_summary.map(|live| live.at) } else { named };
+                // Held long enough to read: newer words wait for the line's current ones to have
+                // been up [`LINE_HOLD`], and a summary rises in when the line first shows it.
+                let (doing, named) = if group_live {
+                    let (wanted, step) = line_now(&rows, live_summary.map(|live| live.text.as_str()));
+                    let line = hold_line(cache.lines.get(&group_key), wanted, step, Instant::now(), now);
+                    let named = matches!(line.doing, Doing::Summary(_)).then_some(line.since);
+                    let doing = line.doing.clone();
+                    cache.lines.insert(group_key.clone(), line);
+                    (Some(doing), named)
+                } else {
+                    cache.lines.remove(&group_key);
+                    (None, named)
+                };
                 // Folded to its line until the reader opens it, live or settled, Claude Desktop's
                 // way; but open while agents it started are out, their rows being where they are
                 // opened. Opened live, it stays open as it settles: it is the same key.
@@ -699,6 +722,13 @@ pub fn is_command_verb(verb: &str) -> bool {
 /// 4. the newest finished step, as its own line would say it ("Read retry.rs");
 /// 5. "Working", before there is anything to name.
 pub fn now_doing(rows: &[WorkRow], summary: Option<&str>) -> Doing {
+    line_now(rows, summary).0
+}
+
+/// [`now_doing`], and the row it is about: the step under way, the thought, or the step done
+/// (`None` for a summary, which is about the group, and before any step). The line's hold
+/// relabels in place while that row stays the same ([`hold_line`]).
+fn line_now(rows: &[WorkRow], summary: Option<&str>) -> (Doing, Option<SharedString>) {
     let running = rows.iter().rev().find(|row| row.meta.running());
     if let Some(row) = running.filter(|row| !row.is_thought()) {
         let words = if row.agent.is_some() {
@@ -707,7 +737,7 @@ pub fn now_doing(rows: &[WorkRow], summary: Option<&str>) -> Doing {
                 agents => format!("Waiting on {agents} agents"),
             }
         } else if row.verb.as_ref() == "Asked" {
-            "Waiting for your answer".to_string()
+            WAITING_FOR_ANSWER.to_string()
         } else {
             activity(std::slice::from_ref(row)).unwrap_or_else(|| "Working".into())
         };
@@ -715,16 +745,17 @@ pub fn now_doing(rows: &[WorkRow], summary: Option<&str>) -> Doing {
             Meta::Clock(time) => Some(time.clone()),
             _ => None,
         };
-        return Doing::Step { words: words.into(), command: is_command_verb(&row.verb), clock };
+        return (Doing::Step { words: words.into(), command: is_command_verb(&row.verb), clock }, Some(row.key.clone()));
     }
     if let Some(summary) = summary {
-        return Doing::Summary(summary.to_string().into());
+        return (Doing::Summary(summary.to_string().into()), None);
     }
     if let Some(row) = running {
-        return match row.meta {
+        let thinking = match row.meta {
             Meta::Thinking { started, at } => Doing::Thinking { started: Some(started), at },
             _ => Doing::Thinking { started: None, at: 0 },
         };
+        return (thinking, Some(row.key.clone()));
     }
     for row in rows.iter().rev() {
         let failed = matches!(row.meta, Meta::Failed(_));
@@ -732,10 +763,71 @@ pub fn now_doing(rows: &[WorkRow], summary: Option<&str>) -> Doing {
         let unfailed = WorkRow { meta: Meta::None, ..row.clone() };
         let words = sentence(std::slice::from_ref(&unfailed));
         if !words.is_empty() {
-            return Doing::Done { words: words.into(), failed };
+            return (Doing::Done { words: words.into(), failed }, Some(row.key.clone()));
         }
     }
-    Doing::Starting
+    (Doing::Starting, None)
+}
+
+/// The live line while a question waits on the user: never held back ([`hold_line`]).
+const WAITING_FOR_ANSWER: &str = "Waiting for your answer";
+
+/// How long a live line's words stay up before it says something newer, as Claude Desktop holds
+/// its busy label: a step that came and went sooner is passed over, and the line reads rather
+/// than flickers.
+pub const LINE_HOLD: Duration = Duration::from_secs(2);
+
+/// What a live group's line is showing ([`hold_line`]): its words, the row they are about,
+/// since when, and whether newer ones are waiting for the hold to end.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LineHold {
+    pub doing: Doing,
+    pub step: Option<SharedString>,
+    pub since: Instant,
+    pub waiting: bool,
+}
+
+impl LineHold {
+    /// Newer words are waiting and the hold is over: the line should be built again.
+    pub fn due(&self, now: Instant) -> bool {
+        self.waiting && now.saturating_duration_since(self.since) >= LINE_HOLD
+    }
+}
+
+/// What a live line shows, given what it was showing (`held`) and what it would say now
+/// (`wanted`, about the row `step`: [`line_now`]); `now_ms` is the transcript's clock. The same
+/// words carry on (their clock moving) without starting the hold again, and the same step
+/// relabels in place as it moves on ("Preparing a command", "Running cargo test", "Ran cargo
+/// test"), as Claude Desktop's line does. Another step's words wait until the line's have been
+/// up [`LINE_HOLD`], and the newest then comes in, those between passed over; but "Working"
+/// gives way at once, having nothing to read, and so does a question waiting on the user. A
+/// thought held past its end keeps the time it stopped at.
+pub fn hold_line(held: Option<&LineHold>, wanted: Doing, step: Option<SharedString>, now: Instant, now_ms: u64) -> LineHold {
+    let Some(held) = held else { return LineHold { doing: wanted, step, since: now, waiting: false } };
+    if same_words(&held.doing, &wanted) || (step.is_some() && step == held.step) {
+        return LineHold { doing: wanted, step, since: held.since, waiting: false };
+    }
+    let urgent = matches!(&wanted, Doing::Step { words, .. } if words.as_ref() == WAITING_FOR_ANSWER);
+    if matches!(held.doing, Doing::Starting) || urgent || now.saturating_duration_since(held.since) >= LINE_HOLD {
+        return LineHold { doing: wanted, step, since: now, waiting: false };
+    }
+    let doing = match (&held.doing, held.waiting) {
+        // Held from the moment the thought ended: its clock stops there.
+        (Doing::Thinking { started, .. }, false) => Doing::Thinking { started: *started, at: now_ms },
+        _ => held.doing.clone(),
+    };
+    LineHold { doing, step: held.step.clone(), since: held.since, waiting: true }
+}
+
+/// Whether two of a live line's sayings are the same words, their clocks aside.
+fn same_words(a: &Doing, b: &Doing) -> bool {
+    match (a, b) {
+        (Doing::Starting, Doing::Starting) | (Doing::Thinking { .. }, Doing::Thinking { .. }) => true,
+        (Doing::Step { words: a, command: x, .. }, Doing::Step { words: b, command: y, .. }) => a == b && x == y,
+        (Doing::Summary(a), Doing::Summary(b)) => a == b,
+        (Doing::Done { words: a, failed: x }, Doing::Done { words: b, failed: y }) => a == b && x == y,
+        _ => false,
+    }
 }
 
 /// A step's verb in the present tense, for a step under way: "Edited" is "Editing".
@@ -2949,6 +3041,80 @@ mod tests {
         conversation.finish(&Ok(wack_core::Outcome::Done), 4_000);
         let settled = work(&conversation, &["turn-1"]);
         assert!(!settled.live && settled.open && settled.doing.is_none(), "opened live, it stays open as it settles");
+    }
+
+    #[test]
+    fn a_live_line_holds_its_words_long_enough_to_read() {
+        let start = Instant::now();
+        let at = |seconds: f32| start + Duration::from_secs_f32(seconds);
+        let row = |key: &str| Some(SharedString::from(key.to_string()));
+        let done = |words: &str| Doing::Done { words: words.into(), failed: false };
+        let running = |clock: &str| Doing::Step { words: "Running the tests".into(), command: true, clock: Some(clock.into()) };
+
+        let line = hold_line(None, done("Read retry.rs"), row("r1"), at(0.), 0);
+        assert_eq!((&line.doing, line.waiting), (&done("Read retry.rs"), false), "a line's first words come at once");
+
+        // Another step's words wait out the hold; then the newest comes in, those between
+        // passed over.
+        let line = hold_line(Some(&line), done("Edited retry.rs"), row("e1"), at(0.5), 500);
+        assert_eq!(line.doing, done("Read retry.rs"));
+        assert!(line.waiting && !line.due(at(1.9)) && line.due(at(2.0)), "due as the hold ends");
+        let line = hold_line(Some(&line), running("0s"), row("b1"), at(1.2), 1_200);
+        assert_eq!((&line.doing, &line.step), (&done("Read retry.rs"), &row("r1")));
+        let line = hold_line(Some(&line), running("1s"), row("b1"), at(2.0), 2_000);
+        assert_eq!((&line.doing, line.since, line.waiting), (&running("1s"), at(2.0), false));
+
+        // The same words carry on, their clock moving, without starting the hold again; and the
+        // same step relabels in place as it moves on.
+        let line = hold_line(Some(&line), running("3s"), row("b1"), at(2.5), 2_500);
+        assert_eq!((&line.doing, line.since), (&running("3s"), at(2.0)));
+        let line = hold_line(Some(&line), done("Ran the tests"), row("b1"), at(2.6), 2_600);
+        assert_eq!((&line.doing, line.since), (&done("Ran the tests"), at(2.0)), "the step it was about, done");
+        let preparing = hold_line(None, Doing::Step { words: "Preparing the next step".into(), command: false, clock: None }, row("r2"), at(0.), 0);
+        let line = hold_line(Some(&preparing), done("Read README.md"), row("r2"), at(0.2), 200);
+        assert_eq!(line.doing, done("Read README.md"), "a call written, then made: one step");
+
+        // "Working" gives way at once, having nothing to read, and so does a question for the user.
+        let line = hold_line(Some(&hold_line(None, Doing::Starting, None, at(0.), 0)), done("Read retry.rs"), row("r1"), at(0.3), 300);
+        assert_eq!(line.doing, done("Read retry.rs"));
+        let asked = Doing::Step { words: WAITING_FOR_ANSWER.into(), command: false, clock: None };
+        assert_eq!(hold_line(Some(&line), asked.clone(), row("q1"), at(0.4), 400).doing, asked);
+
+        // A thought held past its end keeps the time it stopped at.
+        let thinking = hold_line(None, Doing::Thinking { started: Some(1_000), at: 1_300 }, row("t1"), at(0.), 1_300);
+        let held = hold_line(Some(&thinking), done("Edited retry.rs"), row("e1"), at(0.4), 1_400);
+        assert_eq!(held.doing, Doing::Thinking { started: Some(1_000), at: 1_400 });
+        let held = hold_line(Some(&held), done("Edited retry.rs"), row("e1"), at(1.0), 2_000);
+        assert_eq!(held.doing, Doing::Thinking { started: Some(1_000), at: 1_400 }, "still where it ended");
+    }
+
+    #[test]
+    fn a_live_line_is_held_across_rebuilds_and_let_go_as_it_settles() {
+        let mut conversation = Conversation::default();
+        conversation.send("Look around", 1_000);
+        call(&mut conversation, "r0", "read", json!({ "path": "/w/a.rs" }), Some("x"));
+        let doing = |conversation: &Conversation, cache: &mut ReplyCache| {
+            items(conversation, Path::new("/w"), &HashSet::new(), 3_000, cache).into_iter().find_map(|item| match item {
+                Item::Work(work) => work.doing,
+                _ => None,
+            })
+        };
+        let read = |name: &str| Some(Doing::Done { words: format!("Read {name}").into(), failed: false });
+        let mut cache = ReplyCache::default();
+        assert_eq!(doing(&conversation, &mut cache), read("a.rs"));
+        call(&mut conversation, "r1", "read", json!({ "path": "/w/b.rs" }), Some("x"));
+        assert_eq!(doing(&conversation, &mut cache), read("a.rs"), "up only a moment: held");
+        assert!(!cache.line_due());
+
+        let line = cache.lines.get_mut("turn-1").unwrap();
+        line.since = line.since.checked_sub(LINE_HOLD).unwrap();
+        assert!(cache.line_due(), "the chat is told to build it again as the hold ends");
+        assert_eq!(doing(&conversation, &mut cache), read("b.rs"));
+        assert!(!cache.line_due());
+
+        conversation.finish(&Ok(wack_core::Outcome::Done), 4_000);
+        assert_eq!(doing(&conversation, &mut cache), None);
+        assert!(cache.lines.is_empty(), "a settled group holds nothing");
     }
 
     #[test]

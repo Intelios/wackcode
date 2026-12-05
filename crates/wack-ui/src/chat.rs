@@ -1472,7 +1472,8 @@ impl ChatSession {
         if self.run.is_none() || self.compacting() {
             return;
         }
-        if second || (self.retrying_now() && !cx.reduce_motion()) {
+        // A live line holding its words past their time lets the newer ones in on time.
+        if second || (self.retrying_now() && !cx.reduce_motion()) || self.cache.line_due() {
             self.refresh_from(self.conversation.entries.len().saturating_sub(1));
             cx.notify();
         } else if self.thinking_now() {

@@ -22,9 +22,12 @@
 //!   shining ([`Doing`], `work::now_doing`), never a bare "Working" once there is a step to name:
 //!   the step under way in the present tense ("Reading retry.rs"); between bursts of calls, the
 //!   step-summary model's live words for them; "Thinking" and its clock; else the newest step
-//!   done ("Read retry.rs"). A running shell command names itself on the line, sweeping a
-//!   continuous accent wave across the words, its elapsed timer in the accent; its row, opened,
-//!   does the same. The accent is only ever on what is live and on actions.
+//!   done ("Read retry.rs"). As Claude Desktop's does, it relabels in place while it is about
+//!   the same step ("Preparing a command", then "Running cargo test"), and another step's words
+//!   wait until its own have been up two seconds, so a step that came and went is passed over
+//!   rather than flickering past (`work::hold_line`). A running shell command names itself on the
+//!   line, sweeping a continuous accent wave across the words, its elapsed timer in the accent;
+//!   its row, opened, does the same. The accent is only ever on what is live and on actions.
 //! - A settled group's line names what it touched where that is short ("Read theme.rs and ran
 //!   the test suite", `work::sentence`). With Step summaries on, the small model's own line
 //!   replaces it once it comes ("Added a test and found the dev binary"), rising in lit by the
@@ -210,7 +213,8 @@ pub struct Work {
     /// (`work::sentence`).
     pub label: SharedString,
     pub live: bool,
-    /// What a live group's line says (`work::doing`); `None` once it settles.
+    /// What a live group's line says (`work::now_doing`, held long enough to read by
+    /// `work::hold_line`); `None` once it settles.
     pub doing: Option<Doing>,
     /// The model is reasoning now: its last row is a thought still coming, before any reply.
     pub thinking: bool,
@@ -233,7 +237,8 @@ pub enum Doing {
     /// The step-summary model's line for the work so far: "Found where Retry-After is parsed".
     Summary(SharedString),
     /// The model reasoning now: "Thinking" and its clock, counted from `started` (`at`: when the
-    /// row was built, the time a scene shows).
+    /// row was built, the time a scene shows). Held on the line past the thought's end
+    /// (`work::hold_line`), `at` is when it ended and the clock stays there.
     Thinking { started: Option<u64>, at: u64 },
     /// Between steps: the newest finished one as its own line would say it ("Read retry.rs"),
     /// `failed` when it failed.
@@ -1106,10 +1111,14 @@ fn live_line(work: &Work, doing: &Doing, theme: &Theme, handlers: &Handlers) -> 
             Some(_) => (named_label(&work.key, summary, theme), None),
             None => (shining(summary), None),
         },
-        Doing::Thinking { started, at } => (
-            shining(&"Thinking".into()),
-            started.map(|started| div().flex_none().min_w(px(CLOCK_WIDTH)).child(faint(thinking_clock(started, *at, handlers))).into_any_element()),
-        ),
+        Doing::Thinking { started, at } => {
+            // Counting while the model thinks; held past the thought's end, stopped at `at`.
+            let clock = |started: u64| match work.thinking {
+                true => thinking_clock(started, *at, handlers),
+                false => crate::work::thought_time(at.saturating_sub(started)).into(),
+            };
+            (shining(&"Thinking".into()), started.map(|started| div().flex_none().min_w(px(CLOCK_WIDTH)).child(faint(clock(started))).into_any_element()))
+        }
         Doing::Done { words, failed } => (
             shining(words),
             failed.then(|| div().flex_none().typography(Type::Meta).text_color(theme.danger).child("failed").into_any_element()),

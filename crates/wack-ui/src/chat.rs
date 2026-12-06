@@ -1099,8 +1099,19 @@ impl ChatSession {
     /// Opens or closes a work log or one of its rows.
     pub fn toggle(&mut self, key: SharedString, cx: &mut Context<Self>) {
         let key = key.to_string();
-        if !self.open.remove(&key) {
-            self.open.insert(key.clone());
+        // A work group can show open without being in `open` (its agents are out), so it
+        // flips from what it shows.
+        let group = self.items.iter().find_map(|item| match item {
+            Item::Work(work) if work.key.as_ref() == key => Some(work.open),
+            _ => None,
+        });
+        match group {
+            Some(shown) => crate::work::toggle_group(&mut self.open, &key, shown),
+            None => {
+                if !self.open.remove(&key) {
+                    self.open.insert(key.clone());
+                }
+            }
         }
         self.toggles += 1;
         let folds = std::rc::Rc::make_mut(&mut self.folds);

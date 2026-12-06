@@ -278,6 +278,24 @@ pub fn entry_items(
     }
 }
 
+/// The mark a reader's fold leaves on a work group, so agents still out no longer hold it open.
+fn shut_key(key: &str) -> String {
+    format!("{key}-shut")
+}
+
+/// Opens or folds work group `key`, which is `shown` now. A fold is remembered as well as an
+/// opening, since a group whose agents are out shows open without being in `open`.
+pub fn toggle_group(open: &mut HashSet<String>, key: &str, shown: bool) {
+    let shut = shut_key(key);
+    if shown {
+        open.remove(key);
+        open.insert(shut);
+    } else {
+        open.remove(&shut);
+        open.insert(key.to_string());
+    }
+}
+
 /// Emits the work logs, standalone commit milestone rows, and mid-turn compaction cards for
 /// `turn`, splitting work groups wherever a `git commit` or compaction lands so each stands
 /// visible in chronological order outside folded work.
@@ -410,8 +428,9 @@ fn turn_work_items(
                 };
                 // Folded to its line until the reader opens it, live or settled, Claude Desktop's
                 // way; but open while agents it started are out, their rows being where they are
-                // opened. Opened live, it stays open as it settles: it is the same key.
-                let shown = open.contains(&group_key) || agents_out;
+                // opened, unless the reader folded it ([`toggle_group`]). Opened live, it stays
+                // open as it settles: it is the same key.
+                let shown = !open.contains(&shut_key(&group_key)) && (open.contains(&group_key) || agents_out);
                 items.push(Item::Work(Work {
                     open: shown,
                     summary: group_summary.into(),
@@ -2552,6 +2571,38 @@ mod tests {
         assert_eq!(lines[1].tier, Some(wack_core::agents::Tier::Lead));
         assert_eq!(lines[3].files.as_ref(), "backoff.rs, http.rs +2");
         assert!(lines[3].words.contains("2 changed"));
+    }
+
+    #[test]
+    fn toggling_a_shown_group_shuts_it_and_a_shut_one_opens() {
+        let mut open = HashSet::new();
+        toggle_group(&mut open, "turn-1", false);
+        assert_eq!(open, HashSet::from(["turn-1".to_string()]));
+        toggle_group(&mut open, "turn-1", true);
+        assert_eq!(open, HashSet::from(["turn-1-shut".to_string()]));
+        toggle_group(&mut open, "turn-1", false);
+        assert_eq!(open, HashSet::from(["turn-1".to_string()]));
+    }
+
+    #[test]
+    fn a_reader_can_fold_a_group_its_agents_keep_open() {
+        let (mut conversation, now) = crate::fixtures::agent_conversation();
+        let shown = |conversation: &Conversation, open: &HashSet<String>| {
+            items(conversation, Path::new("/"), open, now, &mut ReplyCache::default())
+                .iter()
+                .find_map(|item| if let Item::Work(work) = item { Some(work.open) } else { None })
+                .expect("a work log")
+        };
+        let mut open = HashSet::new();
+        assert!(shown(&conversation, &open), "agents out hold it open");
+        toggle_group(&mut open, "turn-1", true);
+        assert!(!shown(&conversation, &open), "the reader's fold wins");
+        for info in conversation.agents.values_mut() {
+            info.status = Status::Done;
+        }
+        assert!(!shown(&conversation, &open), "still folded once they are back");
+        toggle_group(&mut open, "turn-1", false);
+        assert!(shown(&conversation, &open));
     }
 
     #[test]

@@ -2616,6 +2616,26 @@ pub fn all() -> Vec<Scene> {
             },
         },
         Scene {
+            name: "chat-agents-shut",
+            description: "chat-agents with its work group folded by the reader while the agents are still out.",
+            size: WINDOW,
+            build: |_, cx| {
+                cx.new(|_| {
+                    Shell::showing_tabs(
+                        fixtures::sidebar(Selected::Working),
+                        Screen::Chat {
+                            title: fixtures::WORKING_TITLE.into(),
+                            project: fixtures::project(),
+                            body: Body::Items(fixtures::agent_turn_with(&["turn-1-shut"])),
+                            composer: fixtures::composer_agents(),
+                        },
+                        fixtures::strip(Some(fixtures::WORKING_TITLE)),
+                    )
+                })
+                .into()
+            },
+        },
+        Scene {
             name: "chat-team",
             description: "A Team at work: Explore and the shared type back, crew Generals on their own files (one in the background), one queued; the lead waiting, the crew pill.",
             size: size(px(1180.), px(1000.)),

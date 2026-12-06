@@ -1712,6 +1712,17 @@ pub fn agents(now: u64, session: std::path::PathBuf) -> Vec<wack_core::agents::A
 
 /// A turn that sent four agents out together, with the first one back.
 pub fn agent_turn() -> Vec<Item> {
+    agent_turn_with(&[])
+}
+
+/// [`agent_turn`] with the keys in `open` opened, or folded by the reader (`turn-1-shut`).
+pub fn agent_turn_with(open: &[&str]) -> Vec<Item> {
+    let (conversation, now) = agent_conversation();
+    items(&conversation, open, now)
+}
+
+/// [`agent_turn`]'s chat, and the time it is drawn at.
+pub fn agent_conversation() -> (Conversation, u64) {
     let mut conversation = Conversation::default();
     let now = START + 90_000;
     conversation.send("Before I change the retry logic: find everything that depends on how we back off, and check the tests cover the date form.", START);
@@ -1729,7 +1740,7 @@ pub fn agent_turn() -> Vec<Item> {
     );
     call(&mut conversation, "agent-4", "agent", agent("general", "Draft the date parser"), None, START + 6_000);
     conversation.agents = agents(now, "/nowhere/a2.jsonl".into()).into_iter().map(|info| (info.call_id.clone(), info)).collect();
-    items(&conversation, &[], now)
+    (conversation, now)
 }
 
 /// Agents that ended badly, and a report from the background waking the chat.

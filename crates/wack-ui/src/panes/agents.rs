@@ -222,10 +222,10 @@ impl AgentsPane {
         let mut items = work::items(conversation, &self.cwd, &self.open, wack_core::tasks::now_millis(), cache);
         // Sub-agent views show every work log open; omit the per-turn Changes card.
         items.retain(|item| !matches!(item, Item::Changes(_)));
-        // Its work is the point here: logs show open unless folded.
+        // Its work is the point here: logs show open, live or settled, unless folded.
         for item in &mut items {
             if let Item::Work(log) = item {
-                log.open = log.live || !self.folded.contains(log.key.as_ref());
+                log.open = !self.folded.contains(log.key.as_ref());
             }
         }
         items

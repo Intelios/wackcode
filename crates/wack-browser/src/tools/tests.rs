@@ -277,6 +277,16 @@ fn every_tool_is_deferred_and_only_lookers_are_safe() {
     assert_eq!(safe, ["browser_tabs", "browser_navigate", "browser_snapshot", "browser_screenshot", "browser_wait", "browser_text", "browser_console", "browser_network"]);
 }
 
+#[test]
+fn a_search_for_a_headless_browser_finds_the_built_in_one() {
+    let (tabs, _) = tabs_with(page_answers);
+    let registry = wack_agent::registry::Registry::new(super::tools(tabs, Some(Arc::new(Server::default())))).unwrap();
+    for query in ["playwright", "puppeteer", "headless browser"] {
+        let found: Vec<&str> = registry.search(query).iter().map(|spec| spec.name.as_str()).collect();
+        assert!(found.contains(&"browser_navigate") && found.contains(&"browser_preview"), "{query}: {found:?}");
+    }
+}
+
 /// A dev server that is always running, counting how often it was asked for.
 #[derive(Default)]
 struct Server {

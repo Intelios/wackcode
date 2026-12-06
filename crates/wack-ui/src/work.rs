@@ -368,6 +368,16 @@ pub fn key_entry(key: &str) -> Option<usize> {
     rest[..digits].parse().ok()
 }
 
+/// The lines a group's edits added and removed between them, for its folded line: `None` when
+/// none changed. Failed and unfinished edits count nothing.
+fn edited_lines(rows: &[WorkRow]) -> Option<(u32, u32)> {
+    let (added, removed) = rows.iter().fold((0u32, 0u32), |(added, removed), row| match row.meta {
+        Meta::Lines { added: more, removed: fewer } => (added.saturating_add(more), removed.saturating_add(fewer)),
+        _ => (added, removed),
+    });
+    (added > 0 || removed > 0).then_some((added, removed))
+}
+
 /// The mark a reader's fold leaves on a work group, so agents still out no longer hold it open.
 fn shut_key(key: &str) -> String {
     format!("{key}-shut")
@@ -416,6 +426,7 @@ fn turn_work_items(
                 rows: Vec::new(),
                 key: key.to_string().into(),
                 named: None,
+                lines: None,
             }));
         }
         return;
@@ -483,6 +494,7 @@ fn turn_work_items(
                 let summarised = group_id(&steps).and_then(|id| conversation.summaries.get(id));
                 let named = group_id(&steps).and_then(|id| conversation.named.get(id)).copied();
                 let (group_tally, group_label) = (tally(&rows), summarised.cloned().unwrap_or_else(|| sentence(&rows)));
+                let lines = edited_lines(&rows);
                 let rows = gather_pictures(rows, open);
                 // Agents still out keep their work group open, live or settled.
                 let agents_out = rows.iter().any(|row| row.agent.as_ref().is_some_and(|agent| agent.state.working()));
@@ -532,6 +544,7 @@ fn turn_work_items(
                     rows,
                     key: group_key.into(),
                     named,
+                    lines,
                 }));
             }
         }
@@ -2906,6 +2919,20 @@ mod tests {
             false,
         );
         assert!(matches!(&grep_files.meta, Meta::Note(note) if note.as_ref() == "2 files"));
+    }
+
+    #[test]
+    fn a_group_line_counts_the_lines_its_edits_changed() {
+        let edit = |id: &str, result: &str, is_error: bool| {
+            let mut step = tool("edit", json!({ "path": "src/app.rs", "edits": [{ "old_text": "old();", "new_text": "new_a();\nnew_b();" }] }), Some((result, is_error)));
+            step.id = id.into();
+            tool_row(&step, Path::new("/w"), false)
+        };
+        let done = |id: &str| edit(id, "Edited src/app.rs (1 change, +2 −1).\n@@ -40,4 +40,5 @@\n fn run() {\n-    old();\n+    new_a();\n+    new_b();\n }", false);
+        let read = tool_row(&tool("read", json!({ "path": "src/app.rs" }), Some(("x", false))), Path::new("/w"), false);
+        assert_eq!(edited_lines(&[done("e1"), read.clone(), done("e2")]), Some((4, 2)));
+        assert_eq!(edited_lines(&[edit("e3", "No match for old_text.", true)]), None, "a failed edit changed nothing");
+        assert_eq!(edited_lines(&[read]), None);
     }
 
     #[test]

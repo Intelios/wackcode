@@ -224,6 +224,9 @@ pub struct Work {
     /// When the step-summary model's words for it arrived this session, so its line can show
     /// them coming in ([`NAMED`]): its settled summary, or while live, its live one.
     pub named: Option<std::time::Instant>,
+    /// The lines its edits added and removed, shown on its folded line once it settles; `None`
+    /// when its edits changed none (`work::edited_lines`).
+    pub lines: Option<(u32, u32)>,
 }
 
 /// What a live group's line says it is doing (`work::doing`), Claude Desktop's way: never a bare
@@ -910,7 +913,7 @@ fn work_log(work: &Work, theme: &Theme, handlers: &Handlers) -> AnyElement {
             work.rows.iter().filter(|row| row.inline_pictures()).flat_map(|row| row.pictures.iter().cloned()).collect()
         };
         let named = work.named.filter(|at| at.elapsed() < NAMED && !handlers.still);
-        Some(fold_line_with(&work.key, &work.label, work.open, pictures, named, theme, handlers))
+        Some(fold_line_with(&work.key, &work.label, work.open, LineExtras { pictures, named, lines: work.lines }, theme, handlers))
     };
     let indented = head.is_some();
     // Its rows are drawn while it is open, and while it folds shut.
@@ -1021,7 +1024,33 @@ fn head_less(work: &Work) -> bool {
 
 /// A settled group's line, or an earlier turn's: what it did, grey, the chevron after the words.
 fn fold_line(key: &SharedString, label: &SharedString, open: bool, theme: &Theme, handlers: &Handlers) -> AnyElement {
-    fold_line_with(key, label, open, Vec::new(), None, theme, handlers)
+    fold_line_with(key, label, open, LineExtras::default(), theme, handlers)
+}
+
+/// What a settled group's line carries after its words.
+#[derive(Default)]
+struct LineExtras {
+    /// Pictures it read, as thumbnails.
+    pictures: Vec<crate::pictures::Picture>,
+    /// When its words were named a moment ago, so they come in.
+    named: Option<std::time::Instant>,
+    /// The lines its edits added and removed.
+    lines: Option<(u32, u32)>,
+}
+
+/// Lines added and removed, "+12 −3", in the diff's fixed colours: only the sides that moved, so
+/// a new file is "+12", not "+12 −0". Nothing when neither did.
+fn line_counts(added: u32, removed: u32, style: Type, theme: &Theme) -> Option<AnyElement> {
+    (added > 0 || removed > 0).then(|| {
+        div()
+            .flex_none()
+            .flex()
+            .gap(px(5.))
+            .typography(style)
+            .when(added > 0, |lines| lines.child(div().text_color(theme.diff_added).child(format!("+{added}"))))
+            .when(removed > 0, |lines| lines.child(div().text_color(theme.diff_removed).child(format!("−{removed}"))))
+            .into_any_element()
+    })
 }
 
 /// How long a group's new summary takes to come in.
@@ -1043,18 +1072,13 @@ fn named_label(key: &SharedString, label: &SharedString, theme: &Theme) -> AnyEl
         .into_any_element()
 }
 
-/// [`fold_line`], with the thumbnails of `pictures` after the words, and its words coming in when
-/// they were `named` a moment ago.
-fn fold_line_with(
-    key: &SharedString,
-    label: &SharedString,
-    open: bool,
-    pictures: Vec<crate::pictures::Picture>,
-    named: Option<std::time::Instant>,
-    theme: &Theme,
-    handlers: &Handlers,
-) -> AnyElement {
+/// [`fold_line`], with what [`LineExtras`] carries after the words: the thumbnails of the
+/// pictures it read and the lines its edits changed. Its words come in when they were named a
+/// moment ago.
+fn fold_line_with(key: &SharedString, label: &SharedString, open: bool, extras: LineExtras, theme: &Theme, handlers: &Handlers) -> AnyElement {
+    let LineExtras { pictures, named, lines } = extras;
     let thumbs = (!pictures.is_empty()).then(|| crate::pictures::Thumbs { pictures, key: format!("{key}-line-thumbs").into() });
+    let counts = lines.and_then(|(added, removed)| line_counts(added, removed, Type::WorkLine, theme));
     let words = match named {
         Some(_) => named_label(key, label, theme),
         None => div().min_w_0().truncate().child(label.clone()).into_any_element(),
@@ -1084,6 +1108,7 @@ fn fold_line_with(
                 .on_click(move |_, window, cx| toggle(key.clone(), window, cx))
                 .child(words)
                 .children(thumbs.map(|thumbs| div().flex_none().pl(px(3.)).child(thumbs)))
+                .children(counts.map(|counts| div().flex_none().pl(px(2.)).child(counts)))
                 .child(chevron_sized(&key_for_chevron, open, theme.text_faint, LINE_CHEVRON, handlers))
                 .tag("work-line"),
         )
@@ -1454,18 +1479,7 @@ fn log_row(row: &WorkRow, live: bool, theme: &Theme, handlers: &Handlers) -> Any
         Meta::Clock(time) if running_command => Some(command_clock(time.clone(), theme)),
         Meta::Clock(time) => Some(small(time.clone(), theme.text_faint).into_any_element()),
         Meta::Thinking { started, at } => Some(small(thinking_clock(*started, *at, handlers), theme.text_faint).into_any_element()),
-        // Only the sides that moved: a new file is "+12", not "+12 −0".
-        Meta::Lines { added: 0, removed: 0 } => None,
-        Meta::Lines { added, removed } => Some(
-            div()
-                .flex_none()
-                .flex()
-                .gap(px(5.))
-                .typography(Type::Meta)
-                .when(*added > 0, |lines| lines.child(div().text_color(theme.diff_added).child(format!("+{added}"))))
-                .when(*removed > 0, |lines| lines.child(div().text_color(theme.diff_removed).child(format!("−{removed}"))))
-                .into_any_element(),
-        ),
+        Meta::Lines { added, removed } => line_counts(*added, *removed, Type::Meta, theme),
     };
     let verb = if running_command {
         let id = SharedString::from(format!("{}-doing", row.key));

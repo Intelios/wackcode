@@ -567,6 +567,9 @@ impl ChatSession {
         self.editing = None;
         self.rewind_card = None;
         self.resend = None;
+        // What was opened under entries a rewind took away must not open what takes their place.
+        let len = self.conversation.entries.len();
+        self.open.retain(|key| crate::work::key_entry(key).is_none_or(|index| index < len));
         let from = match &job {
             Job::Resume => self.conversation.entries.len().saturating_sub(1),
             _ => self.conversation.entries.len(),
@@ -1121,6 +1124,14 @@ impl ChatSession {
         if let Some(index) = self.entry_holding(&key) {
             self.refresh_entry(index);
         }
+        // Opening a finished turn's work at the foot of the chat would push its line up out of
+        // sight: the work reads down from it.
+        if self.open.contains(&key)
+            && self.list.is_following_tail()
+            && let Some(line) = self.items.iter().position(|item| matches!(item, Item::Earlier { key: fold, .. } if fold.as_ref() == key))
+        {
+            self.list.scroll_to(gpui::ListOffset { item_ix: line, offset_in_item: px(0.) });
+        }
         cx.notify();
     }
 
@@ -1188,6 +1199,10 @@ impl ChatSession {
         if refresh_changes {
             self.panes.refresh_changes(cx);
             self.count_changes(cx);
+        }
+        // A finished run folds every turn of it, back over the messages that steered it.
+        if finished.is_some() {
+            from = from.min(crate::work::run_start(&self.conversation.entries));
         }
         // A plan that stopped awaiting a decision loses its actions, wherever it is.
         if self.conversation.awaiting != awaiting_before

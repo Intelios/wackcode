@@ -507,9 +507,15 @@ pub fn all() -> Vec<Scene> {
         },
         Scene {
             name: "chat-groups",
-            description: "A finished turn as it reads: thought and reading folded into a line, the model's words between groups, edits and checks folded, the answer and its changes.",
+            description: "A finished turn as it reads: its work folded behind \"Worked for\" over the answer and its changes.",
             size: WINDOW,
             build: |_, cx| chat_scene(fixtures::grouped_turn(&[]), cx),
+        },
+        Scene {
+            name: "chat-groups-unfolded",
+            description: "The same turn with its work unfolded: thought and reading folded into a line, the model's words between groups, edits and checks folded, the answer and its changes.",
+            size: WINDOW,
+            build: |_, cx| chat_scene(fixtures::grouped_turn(&["turn-1-fold"]), cx),
         },
         Scene {
             name: "chat-groups-summarised",
@@ -521,7 +527,7 @@ pub fn all() -> Vec<Scene> {
             name: "chat-groups-open",
             description: "The same turn with its first group opened and its thought's body open: capped, scrolling inside.",
             size: WINDOW,
-            build: |_, cx| chat_scene(fixtures::grouped_turn(&["turn-1", "turn-1-1"]), cx),
+            build: |_, cx| chat_scene(fixtures::grouped_turn(&["turn-1-fold", "turn-1", "turn-1-1"]), cx),
         },
         Scene {
             name: "chat-thinking",
@@ -539,13 +545,13 @@ pub fn all() -> Vec<Scene> {
             name: "transcript-reads",
             description: "A skill and a file the agent read, each opened to what it read: the skill as Markdown, the file as numbered lines; mentions in the message.",
             size: WINDOW,
-            build: |_, cx| chat_scene(fixtures::reads_turn(&["turn-1", "r-1", "r-2"]), cx),
+            build: |_, cx| chat_scene(fixtures::reads_turn(&["turn-1-fold", "turn-1", "r-1", "r-2"]), cx),
         },
         Scene {
             name: "transcript-web",
             description: "Web search and page fetch details opened in the work log: styled search results with site monograms and snippets, a Markdown page snippet, a JSON fetch snippet, and a collapsed fetched page.",
             size: size(px(1180.), px(1480.)),
-            build: |_, cx| chat_scene(fixtures::web_turn(&["turn-1", "ws-1", "wf-1", "wf-2"]), cx),
+            build: |_, cx| chat_scene(fixtures::web_turn(&["turn-1-fold", "turn-1", "ws-1", "wf-1", "wf-2"]), cx),
         },
         Scene {
             name: "transcript-web-backdrop",
@@ -553,7 +559,7 @@ pub fn all() -> Vec<Scene> {
             size: size(px(1180.), px(1480.)),
             build: |_, cx| {
                 let picture = over(fixtures::backdrop(wack_core::Texture::None), cx);
-                let items = fixtures::web_turn(&["turn-1", "ws-1", "wf-1", "wf-2"]);
+                let items = fixtures::web_turn(&["turn-1-fold", "turn-1", "ws-1", "wf-1", "wf-2"]);
                 let composer = fixtures::composer_after_turn(crate::composer::Input::Drawn {
                     text: None,
                     placeholder: crate::chat::FOLLOW_UP_PLACEHOLDER.into(),
@@ -580,7 +586,7 @@ pub fn all() -> Vec<Scene> {
             size: WINDOW,
             build: |_, cx| {
                 let picture = over(fixtures::backdrop(wack_core::Texture::None), cx);
-                let mut items = fixtures::grouped_turn(&[]);
+                let mut items = fixtures::grouped_turn(&["turn-1-fold"]);
                 items.extend(fixtures::thinking_turn(&[]).into_iter().skip(1));
                 let composer = fixtures::composer_after_turn(crate::composer::Input::Drawn { text: None, placeholder: "Reply, or ask for the next change".into() });
                 cx.new(|_| {

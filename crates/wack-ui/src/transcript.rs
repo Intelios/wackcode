@@ -37,8 +37,9 @@
 //!   its clock counts and its newest words run past beside it, version 2's stream. Opened, its
 //!   words are plain grey text under the line in a body of capped height that scrolls inside,
 //!   live too, following the newest words until the reader scrolls up.
-//! - A turn the user has since answered folds all its work behind "Worked for 1m 12s ›" over
-//!   its answer (`Item::Earlier`); the latest turn stays open.
+//! - A turn folds all its work behind "Worked for 1m 12s ›" over its answer (`Item::Earlier`)
+//!   as soon as its run finishes with one, or once the user has answered it. A run stopped,
+//!   failed or cut off stays open until then, and so does a turn whose agents are still out.
 //! - A call still being written says what is coming ("Writing the plan", "Editing a file"), never
 //!   how many characters have come: a count reads as work the model is doing.
 //! - Diffs, output and code are sheets: rounded, a hairline round the code's own ground. A

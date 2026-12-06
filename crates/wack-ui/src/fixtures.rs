@@ -658,7 +658,7 @@ pub fn chat_start_turn() -> Vec<Item> {
 pub fn finished_turn() -> Vec<Item> {
     let mut conversation = Conversation::default();
     finished(&mut conversation);
-    items(&conversation, &["turn-1", "edit-1"], START + 30_000)
+    items(&conversation, &["turn-1-fold", "turn-1", "edit-1"], START + 30_000)
 }
 
 /// A live turn paused on an automatic retry after a gateway timeout: shows the prior read step,
@@ -982,7 +982,7 @@ pub fn summarised_turn() -> Vec<Item> {
     ] {
         conversation.summaries.insert(group.into(), summary.into());
     }
-    items(&conversation, &[], now)
+    items(&conversation, &["turn-1-fold"], now)
 }
 
 /// [`grouped_turn`]'s conversation, and when it is looked at.
@@ -1345,7 +1345,7 @@ pub fn asked_record() -> Vec<Item> {
     );
     conversation.apply(&Event::Text("Drafts of every chat will be kept in the Keychain, encrypted. Here's the plan.".into()), now - 5_000);
     conversation.finish(&Ok(Outcome::Done), now - 4_000);
-    items(&conversation, &["turn-1", "ask-1"], now)
+    items(&conversation, &["turn-1-fold", "turn-1", "ask-1"], now)
 }
 
 fn questions_json() -> serde_json::Value {
@@ -2121,7 +2121,7 @@ pub fn pictures_turn() -> Vec<Item> {
     );
     conversation.apply(&Event::Reply { usage: None }, START + 9_000);
     conversation.finish(&Ok(wack_core::Outcome::Done), START + 9_000);
-    items(&conversation, &["turn-1"], START + 10_000)
+    items(&conversation, &["turn-1-fold", "turn-1"], START + 10_000)
 }
 
 /// A chat's canvases for the canvas scenes, in a fresh folder under `dir`: "Settings", two rows
@@ -2615,7 +2615,7 @@ pub fn commits_turn() -> Vec<Item> {
     );
     conversation.apply(&Event::Reply { usage: Some(Usage { input: 1_800, output: 1_200, cache_read: 14_200, cache_write: 0 }) }, START + 18_000);
     conversation.finish(&Ok(Outcome::Done), START + 19_000);
-    items(&conversation, &["commit-2"], START + 25_000)
+    items(&conversation, &["turn-1-fold", "commit-2"], START + 25_000)
 }
 
 /// Every commit milestone edge state in one transcript: a refused commit (plain error look), a
@@ -2835,7 +2835,7 @@ pub fn compaction_turn() -> Vec<Item> {
     conversation.apply(&Event::Compacted { usage: None, summary: collapsed_summary, tokens_before: 48_200, tokens_after: 9_400 }, t2 + 22_000);
     conversation.finish_compaction(&Ok(Outcome::Done));
 
-    items(&conversation, &["turn-1-compact-1"], t2 + 25_000)
+    items(&conversation, &["turn-1-fold", "turn-1-compact-1"], t2 + 25_000)
 }
 
 /// A Chat area conversation with both a collapsed and an expanded compaction summary.

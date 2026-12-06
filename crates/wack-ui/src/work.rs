@@ -93,8 +93,8 @@ impl ReplyCache {
     }
 }
 
-/// Every transcript item for a conversation. `open` holds the keys of expanded rows and work
-/// logs; a live turn's log is always open.
+/// Every transcript item for a conversation. `open` holds the keys of expanded rows, work logs
+/// and folded turns, and the marks of work logs the reader folded ([`toggle_group`]).
 pub fn items(conversation: &Conversation, cwd: &Path, open: &HashSet<String>, now: u64, cache: &mut ReplyCache) -> Vec<Item> {
     let mut items = Vec::new();
     for index in 0..conversation.entries.len() {
@@ -166,10 +166,10 @@ pub fn entry_items(
             }
             Entry::Turn(turn) => {
                 let key = format!("turn-{index}");
-                // A turn the user has since answered folds its work behind one line; the latest
-                // stays open. A steered message is part of the turn it steered, so not an answer.
-                let earlier = !turn.steps.is_empty()
-                    && conversation.entries[index + 1..].iter().any(|entry| matches!(entry, Entry::Prompt { steered: false, .. }));
+                // A turn folds its work behind one line over its answer once the user has answered
+                // it, or once its run finished with an answer to show ([`finished`]).
+                let rescued = rescued_answer(conversation, index, turn);
+                let earlier = !turn.steps.is_empty() && (answered(conversation, index) || finished(conversation, index, turn, rescued.is_some()));
                 let shown = !earlier || {
                     let fold = format!("{key}-fold");
                     let unfolded = open.contains(&fold);
@@ -201,6 +201,11 @@ pub fn entry_items(
                     let blocks = cache.get(index, &reply);
                     let images: Vec<_> = crate::pictures::referenced(&blocks).iter().map(|reference| crate::pictures::ReplyImage::resolved(reference, &conversation.pictures)).collect();
                     items.push(Item::Reply { key: format!("reply-{index}").into(), blocks, images, live: turn.live, source: turn.live.then(|| reply.trim_end().to_string().into()) });
+                } else if !shown && let Some((step_index, text)) = rescued {
+                    // Unfolded, the work shows these words where they were written.
+                    let blocks = cache.piece(index, step_index, text.trim());
+                    let images: Vec<_> = crate::pictures::referenced(&blocks).iter().map(|reference| crate::pictures::ReplyImage::resolved(reference, &conversation.pictures)).collect();
+                    items.push(Item::Reply { key: format!("reply-{index}-{step_index}").into(), blocks, images, live: false, source: None });
                 }
                 if let Some(proposal) = &turn.proposal {
                     let current = conversation.awaiting == Some(index);
@@ -276,6 +281,91 @@ pub fn entry_items(
             }
         }
     }
+}
+
+/// Whether a later message of the user's answered turn `index`. A steered message is part of
+/// the run it steered, so not an answer.
+fn answered(conversation: &Conversation, index: usize) -> bool {
+    conversation.entries[index + 1..].iter().any(|entry| matches!(entry, Entry::Prompt { steered: false, .. }))
+}
+
+/// Whether turn `index`'s run is over, done, with something to show under the fold: an answer,
+/// a plan, or (for a turn a message steered) the turns after it. The reader then sees the answer
+/// as soon as it lands, its work behind "Worked for". A run stopped, failed or cut off stays open
+/// to show where it ended, and so does a turn whose agents are still out (their rows are where
+/// they are opened). A sub-agent's own view keeps its work open ([`Conversation::keep_finished_open`]).
+fn finished(conversation: &Conversation, index: usize, turn: &Turn, rescued: bool) -> bool {
+    let entries = &conversation.entries;
+    let Some(last) = chain_last(entries, index) else {
+        return false;
+    };
+    let steered_on = matches!(entries.get(index + 1), Some(Entry::Prompt { steered: true, .. }));
+    let shows = !turn.reply.trim().is_empty() || rescued || turn.proposal.is_some() || steered_on;
+    !conversation.keep_finished_open && !last.live && last.end == Some(TurnEnd::Done) && shows && !agents_out(turn, &conversation.agents)
+}
+
+/// The last turn of the run turn `index` is in: steered messages carry a run on into a new turn.
+fn chain_last(entries: &[Entry], index: usize) -> Option<&Turn> {
+    let Some(Entry::Turn(first)) = entries.get(index) else {
+        return None;
+    };
+    let mut last = first;
+    let mut at = index;
+    while let (Some(Entry::Prompt { steered: true, .. }), Some(Entry::Turn(next))) = (entries.get(at + 1), entries.get(at + 2)) {
+        last = next;
+        at += 2;
+    }
+    Some(last)
+}
+
+/// The entry the run ending at the last entry began with: back over steered messages to the turn
+/// they steered, so a finished run refolds every turn of it.
+pub fn run_start(entries: &[Entry]) -> usize {
+    let mut at = entries.len().saturating_sub(1);
+    while at >= 2
+        && matches!(entries[at], Entry::Turn(_))
+        && matches!(entries[at - 1], Entry::Prompt { steered: true, .. })
+        && matches!(entries[at - 2], Entry::Turn(_))
+    {
+        at -= 2;
+    }
+    at
+}
+
+/// Whether any agent `turn` started is still out.
+fn agents_out(turn: &Turn, agents: &HashMap<String, AgentInfo>) -> bool {
+    turn.steps.iter().any(|step| match step {
+        Step::Tool(tool) => is_agent_row(tool, agents) && agents.get(&tool.id).is_some_and(|info| agent_state(info).working()),
+        _ => false,
+    })
+}
+
+/// A settled turn's answer when a bookkeeping call or a thought after it moved it into the work
+/// (`Turn::settle_reply`): its last words, when all that came after was a todo update, a
+/// suggested task or thinking. Never words a steered message cut into.
+fn rescued_answer<'a>(conversation: &Conversation, index: usize, turn: &'a Turn) -> Option<(usize, &'a str)> {
+    let steered_on = matches!(conversation.entries.get(index + 1), Some(Entry::Prompt { steered: true, .. }));
+    if turn.live || steered_on || !turn.reply.trim().is_empty() {
+        return None;
+    }
+    let (at, text) = turn.steps.iter().enumerate().rev().find_map(|(at, step)| match step {
+        Step::Note(text) if !text.trim().is_empty() => Some((at, text.as_str())),
+        _ => None,
+    })?;
+    let bookkeeping = turn.steps[at + 1..].iter().all(|step| match step {
+        Step::Thought(_) => true,
+        Step::Tool(tool) => tool.name == wack_core::todo::TODO || tool.name == wack_core::suggest::SUGGEST_TASK,
+        _ => false,
+    });
+    bookkeeping.then_some((at, text))
+}
+
+/// The entry a transcript key belongs to (`turn-3`, `turn-3.1-shut`, `turn-3-12`, `prompt-4`),
+/// or `None` for keys named by a call's id, which never repeat.
+pub fn key_entry(key: &str) -> Option<usize> {
+    let rest = ["turn-", "prompt-", "news-", "compact-", "plan-", "reply-"].iter().find_map(|prefix| key.strip_prefix(prefix))?;
+    let digits = rest.find(|character: char| !character.is_ascii_digit()).unwrap_or(rest.len());
+    rest[..digits].parse().ok()
 }
 
 /// The mark a reader's fold leaves on a work group, so agents still out no longer hold it open.
@@ -2705,8 +2795,10 @@ mod tests {
 
     #[test]
     fn a_log_is_thinking_while_its_last_step_is_a_thought_and_no_reply_has_come() {
+        // Opened, so the finished turn's work still shows.
+        let open = HashSet::from(["turn-1-fold".to_string()]);
         let thinking = |conversation: &Conversation| {
-            items(conversation, Path::new("/"), &HashSet::new(), 5, &mut ReplyCache::default())
+            items(conversation, Path::new("/"), &open, 5, &mut ReplyCache::default())
                 .iter()
                 .find_map(|item| if let Item::Work(work) = item { Some(work.thinking) } else { None })
         };
@@ -2974,17 +3066,18 @@ mod tests {
         conversation.apply(&wack_core::Event::ToolResult { id: "b1".into(), name: "bash".into(), content: "boom".into(), is_error: true, images: Vec::new() }, 5_000);
         conversation.apply(&wack_core::Event::Text("Fixed.".into()), 6_000);
         conversation.finish(&Ok(wack_core::Outcome::Done), 7_000);
-        let items = items(&conversation, Path::new("/w"), &HashSet::new(), 8_000, &mut ReplyCache::default());
+        let items = items(&conversation, Path::new("/w"), &HashSet::from(["turn-1-fold".to_string()]), 8_000, &mut ReplyCache::default());
         let shapes: Vec<String> = items
             .iter()
             .map(|item| match item {
                 Item::Prompt { .. } => "prompt".to_string(),
+                Item::Earlier { .. } => "worked for".to_string(),
                 Item::Work(work) => format!("work: {}", work.label),
                 Item::Reply { .. } => "reply".to_string(),
                 other => format!("{other:?}"),
             })
             .collect();
-        assert_eq!(shapes, ["prompt", "work: Read a.rs", "reply", "work: Ran cargo test (1 failed)", "reply"], "one file read twice counts once");
+        assert_eq!(shapes, ["prompt", "worked for", "work: Read a.rs", "reply", "work: Ran cargo test (1 failed)", "reply"], "one file read twice counts once");
         assert!(items.iter().all(|item| !matches!(item, Item::Work(work) if work.open)), "settled groups fold");
     }
 
@@ -3350,8 +3443,8 @@ mod tests {
         conversation.apply(&wack_core::Event::Text("Done.".into()), 20_000);
         conversation.apply(&wack_core::Event::Thought { ms: 19_000 }, 20_000);
         conversation.finish(&Ok(wack_core::Outcome::Done), 21_000);
-        let settled = items(&conversation, Path::new("/w"), &HashSet::new(), 30_000, &mut ReplyCache::default());
-        let Some(Item::Work(work)) = settled.get(1) else { panic!("{settled:?}") };
+        let settled = items(&conversation, Path::new("/w"), &HashSet::from(["turn-1-fold".to_string()]), 30_000, &mut ReplyCache::default());
+        let Some(Item::Work(work)) = settled.get(2) else { panic!("{settled:?}") };
         assert!(work.only_thoughts());
         assert_eq!(work.rows[0].verb.as_ref(), "Thought for 19.0s");
         assert!(matches!(&work.rows[0].detail, Some(Detail::Thought { live: false, .. })));
@@ -3503,7 +3596,9 @@ mod tests {
         conversation.apply(&wack_core::Event::Text("All committed.".into()), 4_000);
         conversation.finish(&Ok(wack_core::Outcome::Done), 12_000);
 
-        let items = items(&conversation, Path::new("/"), &HashSet::new(), 20_000, &mut ReplyCache::default());
+        // Opened: a finished turn folds its work.
+        let mut items = items(&conversation, Path::new("/"), &HashSet::from(["turn-1-fold".to_string()]), 20_000, &mut ReplyCache::default());
+        assert!(matches!(items.remove(1), Item::Earlier { open: true, .. }));
         assert!(matches!(&items[0], Item::Prompt { .. }));
         let Item::Work(before) = &items[1] else { panic!("expected work group before commit: {items:?}") };
         assert_eq!(before.key.as_ref(), "turn-1");
@@ -3562,9 +3657,13 @@ mod tests {
 
         conversation.finish(&Ok(wack_core::Outcome::Done), 10_000);
         let settled = items(&conversation, Path::new("/"), &HashSet::new(), 11_000, &mut ReplyCache::default());
-        assert!(matches!(&settled[1], Item::Commit(_)));
+        assert!(matches!(&settled[1], Item::Earlier { open: false, .. }), "the commit folds with the work");
         assert!(matches!(&settled[2], Item::Reply { live: false, .. }));
         assert_eq!(settled.len(), 3);
+        let opened = items(&conversation, Path::new("/"), &HashSet::from(["turn-1-fold".to_string()]), 11_000, &mut ReplyCache::default());
+        assert!(matches!(&opened[2], Item::Commit(_)));
+        assert!(matches!(&opened[3], Item::Reply { live: false, .. }));
+        assert_eq!(opened.len(), 4);
     }
 
     #[test]
@@ -3614,7 +3713,7 @@ mod tests {
         conversation.finish(&Ok(wack_core::Outcome::Done), 10_000);
         let settled = items(&conversation, Path::new("/repo"), &HashSet::new(), 12_000, &mut ReplyCache::default());
         assert!(matches!(&settled[0], Item::Prompt { .. }));
-        assert!(matches!(&settled[1], Item::Work(_)));
+        assert!(matches!(&settled[1], Item::Earlier { .. }), "its work folds as it finishes");
         assert!(matches!(&settled[2], Item::Reply { live: false, .. }));
         let Item::Changes(card) = &settled[3] else { panic!("expected changes card: {settled:?}") };
         assert_eq!(card.heading.as_ref(), "Edited 1 file");
@@ -3659,14 +3758,165 @@ mod tests {
         // Its answer and what it changed stay in view.
         assert!(matches!(&folded[2], Item::Reply { .. }));
         assert!(matches!(&folded[3], Item::Changes(_)));
-        // The latest turn stays as it was.
+        // The latest folds too, having finished with an answer.
         assert!(matches!(&folded[4], Item::Prompt { .. }));
-        assert!(matches!(&folded[5], Item::Work(_)));
+        assert!(matches!(&folded[5], Item::Earlier { key, open: false, .. } if key.as_ref() == "turn-3-fold"));
+        assert!(matches!(&folded[6], Item::Reply { .. }));
 
         let opened = items(&conversation, Path::new("/repo"), &HashSet::from(["turn-1-fold".to_string()]), 40_000, &mut ReplyCache::default());
         assert!(matches!(&opened[1], Item::Earlier { open: true, .. }));
         assert!(matches!(&opened[2], Item::Work(_)));
         assert!(matches!(&opened[3], Item::Reply { .. }));
+    }
+
+    /// The kinds of `items`, short, to compare a transcript's shape.
+    fn shape(items: &[Item]) -> Vec<&'static str> {
+        items
+            .iter()
+            .map(|item| match item {
+                Item::Prompt { .. } => "prompt",
+                Item::Earlier { open: false, .. } => "folded",
+                Item::Earlier { open: true, .. } => "unfolded",
+                Item::Work(_) => "work",
+                Item::Reply { .. } => "reply",
+                Item::Changes(_) => "changes",
+                Item::Plan(_) => "plan",
+                Item::Notice { .. } => "notice",
+                Item::Failed { .. } => "failed",
+                _ => "other",
+            })
+            .collect()
+    }
+
+    fn shown(conversation: &Conversation, open: &[&str]) -> Vec<Item> {
+        let open: HashSet<String> = open.iter().map(|key| key.to_string()).collect();
+        items(conversation, Path::new("/repo"), &open, 60_000, &mut ReplyCache::default())
+    }
+
+    #[test]
+    fn a_finished_turn_folds_its_work_over_its_answer() {
+        let mut conversation = Conversation::default();
+        conversation.send("Update sse.rs.", 1_000);
+        call(&mut conversation, "r1", "read", json!({ "path": "/repo/src/sse.rs" }), Some("x"));
+        conversation.apply(&wack_core::Event::Text("Done.".into()), 3_000);
+        assert_eq!(shape(&shown(&conversation, &[])), ["prompt", "work", "reply"], "live, the work shows");
+        conversation.finish(&Ok(wack_core::Outcome::Done), 9_000);
+        let folded = shown(&conversation, &[]);
+        assert_eq!(shape(&folded), ["prompt", "folded", "reply"]);
+        assert!(matches!(&folded[1], Item::Earlier { label, .. } if label.as_ref() == "Worked for 8s"));
+        assert_eq!(shape(&shown(&conversation, &["turn-1-fold"])), ["prompt", "unfolded", "work", "reply"]);
+    }
+
+    #[test]
+    fn stopped_failed_and_unanswered_turns_stay_open() {
+        let ended = |end: Result<wack_core::Outcome, String>, text: Option<&str>| {
+            let mut conversation = Conversation::default();
+            conversation.send("Go.", 1_000);
+            call(&mut conversation, "r1", "read", json!({ "path": "/repo/a.rs" }), Some("x"));
+            if let Some(text) = text {
+                conversation.apply(&wack_core::Event::Text(text.into()), 3_000);
+            }
+            conversation.finish(&end, 9_000);
+            shown(&conversation, &[])
+        };
+        let folded = |items: &[Item]| items.iter().any(|item| matches!(item, Item::Earlier { .. }));
+        assert!(!folded(&ended(Ok(wack_core::Outcome::Stopped), Some("Half"))), "stopped");
+        assert!(!folded(&ended(Err("The connection dropped.".into()), Some("Half"))), "failed");
+        assert!(!folded(&ended(Ok(wack_core::Outcome::CutOff), Some("Half"))), "cut off");
+        assert!(!folded(&ended(Ok(wack_core::Outcome::Done), None)), "nothing to show under the fold");
+        assert!(folded(&ended(Ok(wack_core::Outcome::Done), Some("Done."))));
+    }
+
+    #[test]
+    fn a_steered_run_folds_once_its_last_turn_finishes() {
+        let mut conversation = Conversation::default();
+        conversation.send("Fix it.", 1_000);
+        call(&mut conversation, "r1", "read", json!({ "path": "/repo/a.rs" }), Some("x"));
+        conversation.apply(&wack_core::Event::Steered("And the tests.".into()), 4_000);
+        call(&mut conversation, "b1", "bash", json!({ "command": "cargo test" }), Some("ok"));
+        conversation.apply(&wack_core::Event::Text("Fixed, tests pass.".into()), 6_000);
+        assert_eq!(run_start(&conversation.entries), 1);
+        assert!(!shown(&conversation, &[]).iter().any(|item| matches!(item, Item::Earlier { .. })), "the run goes on");
+        conversation.finish(&Ok(wack_core::Outcome::Done), 9_000);
+        assert_eq!(shape(&shown(&conversation, &[])), ["prompt", "folded", "prompt", "folded", "reply"]);
+    }
+
+    #[test]
+    fn run_start_finds_the_steered_chain() {
+        let mut conversation = Conversation::default();
+        assert_eq!(run_start(&conversation.entries), 0);
+        conversation.send("One.", 1_000);
+        conversation.finish(&Ok(wack_core::Outcome::Done), 2_000);
+        conversation.send("Two.", 3_000);
+        assert_eq!(run_start(&conversation.entries), 3);
+        conversation.apply(&wack_core::Event::Steered("Also this.".into()), 4_000);
+        conversation.apply(&wack_core::Event::Steered("And that.".into()), 5_000);
+        assert_eq!(run_start(&conversation.entries), 3);
+    }
+
+    #[test]
+    fn an_answer_demoted_by_bookkeeping_shows_once_under_the_fold() {
+        let mut conversation = Conversation::default();
+        conversation.send("Fix it.", 1_000);
+        call(&mut conversation, "r1", "read", json!({ "path": "/repo/a.rs" }), Some("x"));
+        conversation.apply(&wack_core::Event::Text("Fixed: the cap now holds.".into()), 3_000);
+        call(&mut conversation, "t1", wack_core::todo::TODO, json!({ "todos": [] }), Some("ok"));
+        conversation.finish(&Ok(wack_core::Outcome::Done), 9_000);
+        assert!(last_turn(&conversation).reply.is_empty(), "the todo call moved the answer into the work");
+        assert_eq!(shape(&shown(&conversation, &[])), ["prompt", "folded", "reply"]);
+        assert_eq!(shape(&shown(&conversation, &["turn-1-fold"])), ["prompt", "unfolded", "work", "reply"], "in place, once");
+    }
+
+    #[test]
+    fn a_proposed_plan_folds_its_work_behind_the_card() {
+        let mut conversation = Conversation::default();
+        conversation.send("Plan it.", 1_000);
+        call(&mut conversation, "r1", "read", json!({ "path": "/repo/a.rs" }), Some("x"));
+        if let Some(Entry::Turn(turn)) = conversation.entries.last_mut() {
+            turn.proposal = Some(crate::conversation::Proposal { text: "1. Do it".into(), ultra: false });
+        }
+        conversation.finish(&Ok(wack_core::Outcome::Done), 9_000);
+        assert_eq!(shape(&shown(&conversation, &[])), ["prompt", "folded", "plan"]);
+    }
+
+    #[test]
+    fn a_turn_stays_open_while_its_agents_are_out() {
+        let (mut conversation, now) = crate::fixtures::agent_conversation();
+        conversation.apply(&wack_core::Event::Text("They are out; I'll report back.".into()), now);
+        conversation.finish(&Ok(wack_core::Outcome::Done), now);
+        let folded = |conversation: &Conversation| shown(conversation, &[]).iter().any(|item| matches!(item, Item::Earlier { .. }));
+        assert!(!folded(&conversation), "agents out");
+        for info in conversation.agents.values_mut() {
+            info.status = Status::Done;
+        }
+        assert!(folded(&conversation), "all back");
+    }
+
+    #[test]
+    fn a_turn_before_a_wake_folds_on_its_own() {
+        let mut conversation = Conversation::default();
+        edited_turn(&mut conversation, 1_000);
+        conversation.wake(30_000);
+        let items = shown(&conversation, &[]);
+        assert!(matches!(&items[1], Item::Earlier { key, .. } if key.as_ref() == "turn-1-fold"), "{items:?}");
+    }
+
+    #[test]
+    fn the_agents_pane_keeps_finished_work_open() {
+        let mut conversation = Conversation::default();
+        edited_turn(&mut conversation, 1_000);
+        conversation.keep_finished_open = true;
+        assert_eq!(shape(&shown(&conversation, &[])), ["prompt", "work", "reply", "changes"]);
+    }
+
+    #[test]
+    fn keys_name_their_entry() {
+        for (key, entry) in [("turn-3", 3), ("turn-3.1-shut", 3), ("turn-12-4", 12), ("turn-3-fold", 3), ("turn-3-compact-2", 3), ("prompt-4", 4), ("compact-7", 7), ("reply-2-5", 2), ("plan-9", 9), ("news-1", 1)] {
+            assert_eq!(key_entry(key), Some(entry), "{key}");
+        }
+        for key in ["toolu_01abc", "c1", "turn-", "e1000"] {
+            assert_eq!(key_entry(key), None, "{key}");
+        }
     }
 
     #[test]
@@ -3707,15 +3957,16 @@ mod tests {
         conversation.apply(&wack_core::Event::Text("All fixed.".into()), 7_000);
         conversation.finish(&Ok(wack_core::Outcome::Done), 10_000);
 
-        let closed = items(&conversation, Path::new("/"), &HashSet::new(), 12_000, &mut ReplyCache::default());
-        let Item::Compacted(card) = &closed[2] else { panic!("expected mid-turn compaction card: {closed:?}") };
+        // The finished turn's work opened, the card among it.
+        let mut open = HashSet::from(["turn-1-fold".to_string()]);
+        let closed = items(&conversation, Path::new("/"), &open, 12_000, &mut ReplyCache::default());
+        let Item::Compacted(card) = &closed[3] else { panic!("expected mid-turn compaction card: {closed:?}") };
         assert_eq!(card.key.as_ref(), "turn-1-compact-1");
         assert!(!card.open && card.blocks.is_empty());
 
-        let mut open = HashSet::new();
         open.insert(card.key.to_string());
         let expanded = items(&conversation, Path::new("/"), &open, 12_000, &mut ReplyCache::default());
-        let Item::Compacted(card) = &expanded[2] else { panic!("expected expanded compaction card") };
+        let Item::Compacted(card) = &expanded[3] else { panic!("expected expanded compaction card") };
         assert!(card.open && !card.blocks.is_empty());
         assert!(card.text.contains("Keep the stream decoding clean."));
         assert!(card.text.contains("`src/sse.rs`"));

@@ -353,6 +353,9 @@ pub struct Conversation {
     /// of calls settles: what a live group's line says between steps. Never saved: the group's
     /// own summary replaces it once it settles.
     pub live_summaries: std::collections::HashMap<String, LiveSummary>,
+    /// Finished turns keep their work open rather than folding it behind "Worked for" over their
+    /// answer: a sub-agent's view, whose work is the point.
+    pub keep_finished_open: bool,
 }
 
 /// The step-summary model's words for a live group's latest burst of calls.

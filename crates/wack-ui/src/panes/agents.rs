@@ -256,6 +256,7 @@ struct Reading {
 fn read_work(session: &std::path::Path, active: bool) -> Conversation {
     let history = wack_core::history(session).unwrap_or_default();
     let mut conversation = Conversation::from_history(&own_work(history));
+    conversation.keep_finished_open = true;
     if active && let Some(crate::conversation::Entry::Turn(turn)) = conversation.entries.last_mut() {
         turn.live = true;
     }

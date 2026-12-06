@@ -311,7 +311,7 @@ const LIGHT: Ramp = Ramp {
     text: step(0.150, 0.022),
     text_body: step(0.230, 0.024),
     text_soft: step(0.390, 0.028),
-    text_dim: step(0.500, 0.030),
+    text_dim: step(0.470, 0.030),
     text_faint: step(0.640, 0.026),
     code_ground: step(0.945, 0.016),
 };
@@ -830,7 +830,8 @@ mod tests {
                 ("text", theme.text, 12.),
                 ("text_body", theme.text_body, 9.),
                 ("text_soft", theme.text_soft, 6.),
-                ("text_dim", theme.text_dim, 3.5),
+                // Work lines are 16-point text in it, so it holds the full 4.5:1.
+                ("text_dim", theme.text_dim, 4.5),
                 ("accent_text", theme.accent_text, 4.5),
             ] {
                 for (ground_name, ground) in

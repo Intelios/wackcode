@@ -78,7 +78,7 @@ fn type_column(theme: &Theme) -> impl IntoElement {
              event without its blank line is delivered instead of dropped.",
             theme.text_body,
         ))
-        .child(sample(Type::WorkLine, "WorkLine · SF Pro 16 / 24", "Read retry.rs and ran the retry tests", theme.text_soft))
+        .child(sample(Type::WorkLine, "WorkLine · SF Pro 16 / 24", "Read retry.rs and ran the retry tests", theme.text_dim))
         .child(sample(Type::Step, "Step · SF Pro 14", "Read sse.rs crates/wack-llm/src 142 lines", theme.text_soft))
         .child(sample(Type::StepStrong, "StepStrong · SF Pro 14 medium", "Edited 1 file", theme.text))
         .child(sample(Type::StepMono, "StepMono · SF Mono 13", "cargo test -p wack-llm sse", theme.text_soft))

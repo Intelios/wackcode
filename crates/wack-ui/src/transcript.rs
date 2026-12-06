@@ -1059,7 +1059,7 @@ pub const NAMED: Duration = Duration::from_millis(700);
 /// A summary coming in: it rises into place from a touch below and fades up, lit in the accent
 /// at first and settling to the line's own colour.
 fn named_label(key: &SharedString, label: &SharedString, theme: &Theme) -> AnyElement {
-    let (from, to) = (theme.accent_text, theme.text_soft);
+    let (from, to) = (theme.accent_text, theme.text_dim);
     div()
         .min_w_0()
         .truncate()
@@ -1103,7 +1103,7 @@ fn fold_line_with(key: &SharedString, label: &SharedString, open: bool, extras: 
                 .rounded(px(7.))
                 .cursor_pointer()
                 .typography(Type::WorkLine)
-                .text_color(theme.text_soft)
+                .text_color(theme.text_dim)
                 .hover(move |line| line.bg(hover).text_color(bright))
                 .on_click(move |_, window, cx| toggle(key.clone(), window, cx))
                 .child(words)
@@ -1123,7 +1123,7 @@ fn live_line(work: &Work, doing: &Doing, theme: &Theme, handlers: &Handlers) -> 
     let id = SharedString::from(format!("{}-doing", work.key));
     let toggle = handlers.toggle.clone();
     let key = work.key.clone();
-    let (hover, bright, base) = (theme.hover, theme.text, theme.text_soft);
+    let (hover, bright, base) = (theme.hover, theme.text, theme.text_dim);
     let shining = |words: &SharedString| crate::motion::shining_text(id.clone(), words.clone(), base, theme.accent_text, handlers.still);
     let faint = |text: SharedString| div().flex_none().typography(Type::Meta).text_color(theme.text_faint).child(text).into_any_element();
     let (words, after): (AnyElement, Option<AnyElement>) = match doing {
@@ -1366,9 +1366,9 @@ fn starting(work: &Work, theme: &Theme, handlers: &Handlers) -> AnyElement {
         .items_center()
         .gap(px(7.))
         .typography(Type::WorkLine)
-        .text_color(theme.text_soft)
+        .text_color(theme.text_dim)
         .child(live_dot(&work.key, theme, handlers))
-        .child(crate::motion::shining_text(id, "Working".into(), theme.text_soft, theme.accent_text, handlers.still))
+        .child(crate::motion::shining_text(id, "Working".into(), theme.text_dim, theme.accent_text, handlers.still))
         .tag("work-starting")
         .into_any_element()
 }
@@ -1564,7 +1564,7 @@ fn thought_line(row: &WorkRow, live: bool, kind: Type, theme: &Theme, handlers: 
     let toggle = handlers.toggle.clone();
     let key = row.key.clone();
     let alone = kind == Type::WorkLine;
-    let (ink, bright) = if alone { (theme.text_soft, theme.text) } else { (theme.text_dim, theme.text_soft) };
+    let (ink, bright) = if alone { (theme.text_dim, theme.text) } else { (theme.text_dim, theme.text_soft) };
     let hover = theme.hover;
     let label = if streaming {
         let id = SharedString::from(format!("{}-thinking", row.key));

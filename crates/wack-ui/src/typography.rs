@@ -19,7 +19,9 @@
 //! 2026-11-30), so reading a chat can grow without the sidebar, settings and menus growing with it.
 //! A group of steps' own line (`WorkLine`) is the reply's size, as Claude Desktop draws its
 //! activity lines at its prose size (the owner's pick, 2026-12-05): the work reads as part of the
-//! document, only greyer, and its rows sit a step smaller under it. Version 2's
+//! document, only greyer, and its rows sit a step smaller under it. Its ink is `text_dim`, two
+//! steps under the reply's `text_body`, so a work line never passes for prose (in Mono, where no
+//! hue tells them apart, `text_soft` did; the owner's pick, 2026-12-06). Version 2's
 //! replies were SF Pro at 14 points: its stylesheet named Inter first, but Inter was never
 //! installed or bundled. What read small in version 3 was the work log, its clocks and the
 //! working mark (`flock`), which now grow with the replies.

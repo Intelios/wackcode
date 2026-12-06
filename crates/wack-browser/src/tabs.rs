@@ -33,6 +33,9 @@ pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// How long the pane's ring around a page outlasts the agent's last action in it.
+const RING_HOLD: std::time::Duration = std::time::Duration::from_millis(800);
+
 /// Who opened a tab. Sub-agents' tabs carry their id, so one cannot close another's.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -90,6 +93,13 @@ pub struct Tab {
     popups: Mutex<Option<PopupSink>>,
     /// What the agent's tools know of the page: its refs and the last screenshot's frame.
     pub(crate) agent: Mutex<crate::tools::AgentView>,
+    /// The newest frame of a screencast `browser_screenshot` started (`Page.screencastFrame`'s
+    /// params), until the screenshot takes it. Kept out of `TabState`: it is a picture, not
+    /// something the pane shows, and its arrival redraws nothing.
+    screencast: Mutex<Option<serde_json::Value>>,
+    /// Counts the agent's actions in the page, so the ring they show outlasts one action only
+    /// until the next begins (`hold_ring`).
+    acting: AtomicU64,
     /// The files this tab's page is served from, for a site's tab (`Owner::Canvas`): the engine
     /// then holds it to the site's offline rule (`site::rule`) instead of the agent's address rule.
     site: Option<Arc<dyn crate::site::Site>>,
@@ -120,8 +130,49 @@ impl Tab {
             notify: Mutex::new(None),
             popups: Mutex::new(None),
             agent: Mutex::default(),
+            screencast: Mutex::new(None),
+            acting: AtomicU64::new(0),
             site,
         })
+    }
+
+    /// A screencast frame arrived from the engine.
+    pub fn put_screencast_frame(&self, params: serde_json::Value) {
+        *self.screencast.lock().unwrap_or_else(|e| e.into_inner()) = Some(params);
+    }
+
+    /// The screencast frame that arrived since the last take, if any.
+    pub(crate) fn take_screencast_frame(&self) -> Option<serde_json::Value> {
+        self.screencast.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// An agent's action in the page begins: the pane rings the page. Returns the action's
+    /// number, for [`Tab::hold_ring`].
+    pub(crate) fn begin_acting(&self) -> u64 {
+        let number = self.acting.fetch_add(1, Ordering::AcqRel) + 1;
+        self.update(|state| state.agent_acting = true);
+        number
+    }
+
+    /// Action `number` ended: the ring stays up a moment longer, so steps that follow one another
+    /// (click, then look) read as one stretch of work rather than a blinking ring, and comes down
+    /// unless another action began meanwhile. Off the async runtime it comes down at once.
+    pub(crate) fn hold_ring(self: &Arc<Self>, number: u64) {
+        let clear = move |tab: &Tab| {
+            if tab.acting.load(Ordering::Acquire) == number {
+                tab.update(|state| state.agent_acting = false);
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                let tab = self.clone();
+                runtime.spawn(async move {
+                    tokio::time::sleep(RING_HOLD).await;
+                    clear(&tab);
+                });
+            }
+            Err(_) => clear(self),
+        }
     }
 
     /// The site this tab's page is served from, if it is a site's tab.

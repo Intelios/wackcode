@@ -559,8 +559,20 @@ impl Browser {
             }
             None => (json!({ "x": scroll_x, "y": scroll_y, "width": width, "height": height, "scale": shot::capture_scale(width, ratio) }), None),
         };
-        let answer = self.cdp(&tab, "Page.captureScreenshot", json!({ "format": "jpeg", "quality": 80, "clip": clip })).await?;
-        let data = answer["data"].as_str().ok_or("The page sent no picture.")?.to_string();
+        // A full screenshot copies what the pane shows. A zoom asks the engine to draw part of
+        // the page again at more detail than the screen has, which redraws the page in the pane
+        // for a moment: a zoom is asked for, so that is the price of the detail.
+        let still = match zoom {
+            None => self.still(&tab, width, height).await,
+            Some(_) => None,
+        };
+        let data = match still {
+            Some(data) => data,
+            None => {
+                let answer = self.cdp(&tab, "Page.captureScreenshot", json!({ "format": "jpeg", "quality": 80, "clip": clip })).await?;
+                answer["data"].as_str().ok_or("The page sent no picture.")?.to_string()
+            }
+        };
         let bytes = base64::engine::general_purpose::STANDARD.decode(&data).map_err(|_| "The picture came back damaged.".to_string())?;
         let (image_w, image_h) = shot::jpeg_size(&bytes).ok_or("The picture came back damaged.")?;
         let state = tab.state();
@@ -582,6 +594,35 @@ impl Browser {
             ),
         };
         Ok(ToolOutput::with_images(text, vec![Image::new("image/jpeg", data).labelled(label)]))
+    }
+
+    /// The page as the pane shows it, `width` × `height` CSS pixels, without disturbing it: one
+    /// frame of a screencast, which copies what the page's view already shows. A clipped
+    /// `Page.captureScreenshot` makes the engine lay the page's view out again at the capture's
+    /// size and scale for a frame or two, and under a fixed size (emulation) even an unclipped
+    /// one does, so the page in the pane visibly shrank or zoomed while the agent looked.
+    /// `None` when no frame comes (a hidden window draws none): the caller captures instead.
+    async fn still(&self, tab: &Arc<Tab>, width: f64, height: f64) -> Option<String> {
+        let (max_width, max_height) = shot::still_size(width, height);
+        // A frame left over from an earlier look is not this one.
+        tab.take_screencast_frame();
+        let params = json!({ "format": "jpeg", "quality": 80, "maxWidth": max_width, "maxHeight": max_height, "everyNthFrame": 1 });
+        self.cdp(tab, "Page.startScreencast", params).await.ok()?;
+        let deadline = std::time::Instant::now() + shot::STILL_WAIT;
+        let frame = loop {
+            if let Some(frame) = tab.take_screencast_frame() {
+                break Some(frame);
+            }
+            if std::time::Instant::now() >= deadline {
+                break None;
+            }
+            tokio::time::sleep(Duration::from_millis(8)).await;
+        };
+        if let Some(session) = frame.as_ref().and_then(|frame| frame.get("sessionId").cloned()) {
+            let _ = self.cdp(tab, "Page.screencastFrameAck", json!({ "sessionId": session })).await;
+        }
+        let _ = self.cdp(tab, "Page.stopScreencast", json!({})).await;
+        frame.and_then(|frame| frame["data"].as_str().map(str::to_string))
     }
 
     /// Where a ref's element is, scrolled into view.

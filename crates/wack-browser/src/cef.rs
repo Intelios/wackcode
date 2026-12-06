@@ -830,7 +830,12 @@ wrap_dev_tools_message_observer! {
             } else if let Some(method) = message["method"].as_str()
                 && let Some(tab) = tab_of(self.tab)
             {
-                tab.update(|state| state.apply_cdp(method, &message["params"]));
+                // A screencast frame is a picture for `browser_screenshot`, not page state.
+                if method == "Page.screencastFrame" {
+                    tab.put_screencast_frame(message["params"].clone());
+                } else {
+                    tab.update(|state| state.apply_cdp(method, &message["params"]));
+                }
             }
             // Handled here: CEF need not parse it again.
             1

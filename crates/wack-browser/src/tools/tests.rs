@@ -82,6 +82,9 @@ fn ascii_is_keyed_and_the_rest_inserted() {
 
 #[test]
 fn screenshots_are_capped_and_points_map_back() {
+    assert_eq!(shot::still_size(1280., 800.), (1280, 800));
+    assert_eq!(shot::still_size(2560., 1600.), (1280, 800), "capped at the width a model reads");
+    assert_eq!(shot::still_size(390., 844.), (390, 844), "one pixel per CSS pixel, never more");
     assert_eq!(shot::capture_scale(1280., 2.), 0.5);
     assert_eq!(shot::capture_scale(2560., 2.), 0.25);
     assert_eq!(shot::capture_scale(390., 3.), 1. / 3.);
@@ -253,6 +256,23 @@ async fn coordinates_wait_for_a_screenshot_and_go_stale_with_a_resize() {
     *size.lock().unwrap() = json!([900, 800]);
     let error = act.run(json!({ "action": "click", "x": 10, "y": 10 }), &context).await.unwrap_err();
     assert!(error.contains("size changed"), "{error}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_ring_holds_across_steps_that_follow_one_another() {
+    use std::time::Duration;
+    let (tabs, _) = tabs_with(page_answers);
+    let tab = tabs.open(Owner::Agent, "http://localhost:5173/").await.unwrap();
+    let first = tab.begin_acting();
+    tab.hold_ring(first);
+    assert!(tab.state().agent_acting, "held as the step ends");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let second = tab.begin_acting();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(tab.state().agent_acting, "the first step's hold leaves the next step's ring up");
+    tab.hold_ring(second);
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert!(!tab.state().agent_acting, "down once the steps stop");
 }
 
 #[test]

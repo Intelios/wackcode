@@ -168,19 +168,20 @@ fn dialog_open_message() -> String {
     "The page has a dialog open and does nothing else until it is answered: use browser_dialog.".into()
 }
 
-/// Shows the pane's ring around the page while an agent's tool works in it.
-struct Acting(Arc<Tab>);
+/// Shows the pane's ring around the page while an agent's tool works in it, and a moment after
+/// ([`Tab::hold_ring`]), so the ring holds across steps that follow one another.
+struct Acting(Arc<Tab>, u64);
 
 impl Acting {
     fn new(tab: &Arc<Tab>) -> Self {
-        tab.update(|state| state.agent_acting = true);
-        Self(tab.clone())
+        let number = tab.begin_acting();
+        Self(tab.clone(), number)
     }
 }
 
 impl Drop for Acting {
     fn drop(&mut self) {
-        self.0.update(|state| state.agent_acting = false);
+        self.0.hold_ring(self.1);
     }
 }
 

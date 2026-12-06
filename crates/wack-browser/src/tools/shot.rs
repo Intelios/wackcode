@@ -1,7 +1,9 @@
 //! `browser_screenshot`'s pictures, and turning a point in one back into the page's coordinates.
 //!
 //! A screenshot is the page's viewport as JPEG, at most `MAX_WIDTH` pixels wide (a model reads
-//! detail no finer, and every pixel costs tokens). Its frame (`Frame`: the page's size and the
+//! detail no finer, and every pixel costs tokens), and no larger than the page in CSS pixels. It
+//! is one frame of a screencast, a copy of what the pane shows, so taking it never disturbs the
+//! page (`Browser::still`). Its frame (`Frame`: the page's size and the
 //! image's) is kept, so `browser_act` can map `x, y` in the image back to the page. A zoom shows
 //! part of the page larger and keeps the full screenshot's frame: coordinates always refer to the
 //! last full screenshot.
@@ -9,6 +11,16 @@
 use super::Frame;
 
 pub const MAX_WIDTH: f64 = 1280.;
+
+/// How long a screenshot waits for the page's screencast frame before it captures instead.
+pub const STILL_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The largest a screencast frame of a `width` × `height` CSS-pixel page may be: one pixel per
+/// CSS pixel, and at most `MAX_WIDTH` wide, keeping its shape.
+pub fn still_size(width: f64, height: f64) -> (u32, u32) {
+    let scale = (MAX_WIDTH / width.max(1.)).min(1.);
+    ((width.max(1.) * scale).round() as u32, (height.max(1.) * scale).round() as u32)
+}
 
 /// The size of a JPEG, read from its frame header.
 pub fn jpeg_size(bytes: &[u8]) -> Option<(u32, u32)> {

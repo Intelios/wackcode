@@ -1,217 +1,75 @@
 # Security boundaries
 
-These are product guarantees, not implementation details: `README.md` promises them to users. Don't weaken any of them. If a change seems to need to, stop and raise it instead.
-
-## Read-only policies
-
-Plan / Ultra Plan and read-only sub-agents enforce inspection-only shell commands and block editing tools by default. This is a behavioral policy, not a filesystem sandbox: even allowed tests can run project hooks or write caches.
-
-Settings › Tools has two explicit, app-wide overrides, both off by default and confirmed with a danger dialog on every enable. They persist until disabled and apply between turns without stopping active runs. Removing planning restrictions gives the parent its normal enabled tools, including trusted package tools, MCP and permitted browser/computer actions; plan review and approval still apply. Removing child restrictions gives normally read-only roles edit/write and unrestricted bash, filtered through tool switches. Read-only planning still restricts those children and refuses editing roles.
-
-These overrides allow changes outside the project and unrestricted shell commands with the user's permissions. They do not change credential handling, package trust, Pi lockdown, computer-use controls, or the child extension/tool inventory. Child prompts retain custom instructions and explicit task constraints.
-
 ## Network
 
-No telemetry, account, backend, updater, automatic model discovery, or traffic on launch or on a timer. The app contacts only:
+The app has no telemetry, account, backend, updater, or launch/timer traffic. Provider traffic is limited to configured providers for chats, settings tests and Fetch models, the optional automatic-title connection once when a chat starts, and the background wakes below. Git remotes are contacted only when the user pushes.
 
-- user-configured provider endpoints;
-- Pi's subscription endpoints, after an explicit sign-in (tokens refresh during prompts, never on a timer);
-- the npm registry and a package's own source, while the user browses or installs one;
-- pi.dev's catalogue page while the user browses Settings › Skills (redirects within pi.dev only; falls back to the npm registry);
-- `https://models.dev/catalog.json`, only after **Settings › Providers › Refresh catalog**. Rust downloads public metadata without credentials or cookies, refuses redirects, and bounds the request to 20 seconds and 16 MiB. Catalogue URLs are matching hints only; they never replace connection endpoints. Opening Settings, launching the app and starting a chat do not contact Models.dev;
-- public pages the agent reads with the built-in `web_fetch` during a run (GET only, public IPs only, user-switchable);
-- the search provider the user picks in Settings › Web, during a run or a Test search: a preset's fixed API (`api.deepseek.com`, `api.search.brave.com`, `api.tavily.com`) or the URL the user entered (SearXNG, Custom). Rust (`web.rs`) makes these requests, so the key never reaches a worker; it contacts only that endpoint, refuses redirects, and sends a key only over https (or to this Mac). With "Read pages through <provider>" on, every `web_fetch` URL goes to the provider's fetch endpoint instead, after the same public-address checks in the worker and again in Rust. Off until the user adds a provider and switches it on;
-- pages explicitly opened in the per-chat browser preview, plus their assets, API and WebSocket traffic (including in background chats);
-- HTTP/SSE MCP servers the user adds (their URL's origin only; headers refused over plain `http://` except to localhost);
-- the user's Git remote and GitHub (through their own `gh` login), only when they push or open a PR. Reading changes and switching branches use local refs; the app never fetches automatically.
+A command the agent started in the background may wake the chat's provider while the chat is idle: at most three times in a row before the user writes again, and never after the user stopped the chat's last run.
 
-Never add a network origin silently; call it out explicitly and update `README.md`.
+- Fetch models (Settings › Providers) sends GET requests to the model list beside the address in the editor (`…/models`, `/v1/models` for Anthropic and Mistral, paged for Anthropic and Google), only when pressed, following redirects only within that origin. It sends the key typed in the editor, or the saved key only while the address is at the saved one's origin, or no auth header when empty (for keyless local servers). Google's key travels in the `x-goog-api-key` header, never in the URL query string.
+- The model catalogue's Refresh (Settings › Providers) downloads `https://models.dev/catalog.json`, only when pressed: no key, cookie or anything about the user (a generic `WackCode/<version>` User-Agent), redirects refused, 60 seconds and 32 MB at most. What it brings is data that fills model rows; it never decides where a request goes. The snapshot built into the app needs no network.
+- `web_fetch` (on by default; its switch is in Settings › Tools) fetches only public HTTP(S) pages when a chat asks. URLs with credentials and loopback, private, link-local, carrier-grade NAT, multicast, or reserved addresses are refused on the addresses DNS returns and on every redirect, so rebinding cannot slip past. It uses no cookies, credentials, or proxy.
+- Web search contacts only the active search provider (Settings › Web) for agent searches, Test search, and optional "Read pages through" requests. Page URLs sent to that provider pass the same public-address check first. Redirects are refused so a key cannot reach another host, and keys travel only over HTTPS except to this Mac. A provider key is stored as `search:<id>` in `secrets.json`; a DeepSeek connection's own key is used only on `api.deepseek.com`. The search client never reads either key back.
+- The bundled Chromium browser starts when a tab is first shown or used, not at launch, and quits with the app. Loading its library at launch starts no process and makes no request. Opening a chat whose saved layout includes a Browser pane reloads that tab's saved address. The user may open any address. Agent-driven tabs and every navigation or request that follows are limited to HTTP(S) URLs without embedded credentials, on public addresses or this Mac (loopback, `localhost`, and `*.localhost`); other private, link-local, carrier-grade NAT, multicast, and reserved addresses are refused on the addresses DNS returns. Chromium resolves the name again itself, so this check cannot rule out DNS rebinding.
+- Chromium's own services are disabled or blocked, and idle Chromium contacts no host. DevTools is available only inside the process, never through a remote-debugging port or pipe. Agent downloads are refused. The agent can use a user-opened tab only while its address passes the same policy, and only until the user acts in the pane.
+- `browser_preview` starts only the project's configured Run command, in the project folder with provider keys removed from its environment. It opens only an address on this Mac printed by that command, or `localhost` at the port the agent names; a LAN address in the output is never offered.
+- Computer use adds no network origin. The app text and pictures it captures reach the chat's provider like any other tool result.
 
-**CSP** stays `default-src 'self'` with IPC-only `connect-src`, plus the one `frame-src
-wcvisual:` that lets a visual reply's frame load (see [Visual replies](#visual-replies)). The
-renderer never fetches; remote calls go through Rust or the package-manager process.
+Never add a network origin silently; call it out explicitly and list it here.
 
 ## Credentials
 
-- API keys, MCP header/env values (`mcp:<id>`) and search provider keys (`search:<id>`) persist only in `secrets.json` (0600). A search provider that borrows a connection's key is linked by id and reads it at send time, never copying it, and only when the provider's endpoint has the same origin as that connection (`web::linkable_connection`); Custom and SearXNG can never borrow one. A connection a search provider borrows from can't be deleted. OAuth credentials live only in per-provider 0600 `auth.json` files, never in the Pi CLI's own auth file.
-- A worker receives credentials only over its stdin (`init`, `set_subagents`, `set_mcp`, a first run's `autoTitle`), and only the auth paths it needs. `set_web` carries none: a worker asks Rust to search (`web_request`).
-- Credentials never go in argv, env vars, `wackcode.json`, or Tauri events. The renderer sees one only when the user asks: `reveal_provider_key` and `reveal_search_key` answer Settings' show-key buttons with a connection's or a search provider's own saved key — MCP values and OAuth files have no such command. Separately, an MCP env value becomes its own stdio server's environment.
-- Workers get the login-shell environment (`shell_env.rs`) with provider keys stripped afterwards (`strip_provider_env`). Keep that stripping in every process that inherits it.
-- Keep both redaction layers: `safeError` in the worker and `redact_and_limit` in Rust.
-- The macOS Keychain backend was removed on purpose; don't bring it back.
+- API keys persist only in `secrets.json` (mode 0600) in the app's data folder. They are read only to construct the provider that sends requests or for the explicit Settings reveal below.
+- A key travels from `secrets.json` only to the request that needs it, except when the user asks Settings › Providers to reveal a saved connection's own key. The eye shows that key until it is hidden again or Settings closes; a search provider's key has no such path. A stored key never reaches `state.json`, a session file, an environment variable, a command line, a log, an error message, or the usage ledger.
+- Provider requests follow redirects only within the origin of the address the user set (five at most), so a key never reaches another host; a redirect elsewhere is an error naming that host. Google Gemini keys go in the `x-goog-api-key` header and query parameters on Google base URLs are refused; empty keys omit authentication headers altogether (for keyless loopback servers on this Mac, `localhost` / `*.localhost` / `127.0.0.0/8` / `[::1]`). Per-model format overrides (including OpenCode Go's `/zen/go` → `/inference/go/v1` derivation) stay strictly on the connection's own origin and add no network origins.
+- Processes the agent starts (`bash`, `watch`, Run and Build) and stdio MCP servers inherit the user's login-shell environment, read once at launch, with provider-key variables removed before they start.
+- An MCP server's header and environment values are its credentials, stored as `mcp:<id>` in `secrets.json`, never in `state.json`, and never shown again in Settings; a blank field keeps the saved value. Headers go only to that server's origin and variables only to its own process. MCP errors and stderr tails are redacted, and a tool list containing a credential is never written to the catalogue cache (`v3/mcp-cache/`, declarations only, 0600).
+- The browser profile (`v3/browser/profile`, mode 0700) holds the sign-ins and site data of pages the user opens, separately from `secrets.json` and every other browser's profile. Chromium's Keychain encryption is disabled, so the folder's permissions protect it. API keys never enter the browser's environment, command line, or scripts injected into pages.
+- Each chat's open tabs (address, title, and who opened them) are stored in `state.json`; addresses can contain sensitive site data and are as private as the rest of that file. Settings › Browser › Clear browsing data deletes the profile immediately if Chromium has not started. Otherwise it clears every cookie immediately and deletes the folder at the next launch, before Chromium can start, because Chromium cannot start twice in one process.
+- What the agent's browser tools (`wack-browser/src/tools/`) hand the model, which then reaches its provider: page outlines, page text, screenshots, console lines and the request list (addresses, statuses, sizes) of the tabs it uses. Password, one-time-code and card fields show `[redacted]` in outlines (`snapshot.rs`); page text leaves out form values, though a page that prints a secret on screen shows it in text and screenshots. No tool returns cookies or storage. Running a script (`browser_eval`) and reading a response body (`browser_network`'s `body_of`) could read a site's script-visible cookies, storage and authenticated responses, so they work only on pages and requests on this Mac (`policy::is_this_mac`: the user's own dev servers), never on the open web. A file input gets only files inside the chat's project folder (`browser_upload`).
+- Checkpoints (`wack-core/checkpoints.rs`) copy a chat's folder, as the project's `.gitignore` lets through, into `v3/checkpoints/<chat>/` (mode 0700, deleted with the chat) before each of the user's messages, so a rewind can put files back. A folder holding WackCode's own data folder, or the home folder, is never snapshotted, and the copies never leave the Mac. A `.env` the project does not ignore is copied like any other file.
+- Pictures reach the model's provider like any other tool result: screenshots, image files `read` opens, MCP images, and `read_image`'s reopened ones. Each original is kept in the chat's `images/` folder (0600 in a 0700 folder, deleted with the chat) and leaves it only as a viewing copy in a request.
+- Error text shown to the user or written to disk is redacted first; the HTTP client removes any key a server echoes back.
+- TLS trusts the system certificate store.
 
-## Chat mode's scratchpad
+## Canvas
 
-A Chat mode chat's file tools (`read`, `write`, `edit`, `ls`, `grep`, `find`) are confined to its scratch folder, and it has no shell. The worker enforces this at call time (`worker/src/builtin/chat-mode/`), fail-closed, comparing real paths so `..`, `~`, absolute paths and symlinks out of the folder are all refused.
+A canvas's artboards are pages the app serves itself (`wack-browser/src/site.rs`), and they are offline:
 
-This is a behavioral policy, not a filesystem sandbox, and `README.md` says so. It does not cover:
+- They load only from a reserved origin, `https://<name>.canvas.invalid/`, which never resolves and which the engine maps to nowhere: no navigation, subresource, script, popup or download in one reaches the network, whatever its HTML or CSP says, and WebSockets and WebRTC are blocked in the engine.
+- A canvas's tab is never a chat's browser tab: it is not in `ChatTabs`, never saved, and never reachable by the agent's `browser_*` tools.
 
-- **MCP servers**, which run with the user's login-shell environment and do whatever their tools do.
-- **The browser**, which loads what it is pointed at.
-- **A hard link** placed inside the scratchpad, which the path check cannot tell from a file.
+## The automation socket
 
-Don't describe it as more than this, and don't add a tool to Chat mode's allowlist (`policy.ts`) that can reach the filesystem or run a process without routing its paths through `confine`.
+`cargo dev` builds the app with the `automation` feature, which opens a local Unix socket that can read the UI and send it clicks and keys (see [testing.md](testing.md)). It exists so agents can check UI work.
 
-Chat mode is also where the app has no permission prompts by design: there is nothing to approve, because there is no path outside the scratchpad to ask about. Keep it that way (see `AGENTS.md`).
+- It is compiled only with the `automation` feature and only in debug builds. A release build cannot contain it.
+- It listens only when `WACKCODE_AUTOMATION` names a socket path (`.cargo/config.toml` sets it for `cargo` runs only), and the socket file is made private (mode 0600) as soon as it exists.
+- Its `computer` command runs a computer tool on the chat in front as its agent would, so it shows the same access card and is bound by the same rules (below); clicking the card's tags answers it, as a person at the screen would.
+- It has no credential path of its own: no command returns a key. Its `browser` command drives the dev app's browser, whose profile is the dev data folder's own, never the installed app's. Like a person at the screen it can click Settings › Providers' eye (debug builds only), and then a screenshot shows what the eye shows.
 
-The one cross-chat read is `read_chat`, and it takes no path: the worker sends a chat id to the
-host (`chat_refs.rs`), which refuses anything that is not a saved chat with a session file —
-never the reading chat itself, and for a Chat mode chat only another Chat mode chat, so project
-material from a Code chat cannot reach a scratchpad-confined chat. The worker then renders that
-one session read-only (`worker/src/chat-history.ts`); nothing else from the chat crosses.
+## Chat's scratchpad
 
-A Chat mode worker loads no package, even a trusted one, and receives no sub-agent settings: that payload carries other connections' credentials.
+A chat in the Chat area has no project. Its working folder is its own scratchpad, `v3/scratch/<chat>/` (mode 0700, deleted with the chat), and the agent's reach is cut to fit:
 
-## Pi lockdown
+- **Its file tools stay inside the scratchpad.** `read`, `write`, `edit`, `ls`, `grep` and `find` normalize `~`, absolute and relative paths and `file://` addresses, then compare real paths to refuse traversal and symlink escapes; `grep` and `find` never follow links while walking. This is tool confinement, not an OS sandbox: a hard link something else placed inside is not detected.
+- **No shell.** A Chat run has no `bash`, background commands, Build or Run, sub-agents, skills, or slash-command templates; only the app's own `/new`, `/name`, `/copy`, and `/compact` remain. An allowlist and guard refuse every other tool.
+- **The other ways to name a file.** Browser uploads take only files inside the scratchpad, and a canvas copies local images only from the scratchpad or the chat's own saved pictures. The browser never opens `file://`; its other rules are a Code chat's, loopback included. `read_chat` takes a chat id, never a path, and reads only the Chat area's other chats, never a project's conversation. A scratchpad file chip reveals its file in Finder only after its real path is confirmed inside that chat's scratchpad.
+- **No instruction files.** A Chat chat's prompt is its persona and its guide only (`prompt::chat_system`): `AGENTS.md` and `CLAUDE.md` are not read, since walking up from a scratchpad reaches the user's home folder.
 
-- The worker keeps Pi's telemetry, version check, network model refresh and all auto-discovery disabled: every `no*` flag stays `true`, and the worker runs with `PI_OFFLINE`.
-- Packages load only from explicit paths Rust passes for trusted packages, so a project's own `.pi/` never runs.
-- User skill folders reach a worker only as the absolute roots `skills::payload` names (`~/.agents/skills`, then folders the user switched on). A project's own skill folders never load. Settings writes only inside `~/.agents/skills`.
-- `/skill-creator` drafts live under `agent/<task>/skill-creator/` in app data, never in a skill root, so a draft never loads as a skill. Publication is a user action (`publish_skill_draft`): it re-verifies the reviewed revision and writes `~/.agents/skills` under the shared library lock. The agent's own tools never write the library.
-- User commands (Settings › Commands) reach a worker only as `<app data>/commands` via `slash_commands::payload`, and Settings writes only inside it.
-- Paths the renderer sends back for skills and commands are checked canonically against those folders (no symlink escapes); deletes go to the Trash.
-- At launch, `subscription-models.js` re-lists each signed-in subscription's models from Pi's bundled catalogue. It runs offline in a stripped-env process, never refreshes a token, and prints only model metadata.
-- Settings' command list comes from `commands-scan.js`, which executes trusted extension code in a keyless, stripped-env, offline process, like `skills-scan.js`.
-- Project context files such as `AGENTS.md` load on purpose.
-
-## Package trust
-
-An installed extension is unsandboxed code inside the worker that holds the API key. `trusted_at` is set only by a user-confirmed `install_package` or `trust_package`. Never default it, and keep `sync_packages` from trusting packages that arrive by any other route. Untrusted or switched-off resources never reach a worker at all (the resource gate in `worker.rs`).
-
-## Visual replies
-
-`show_visual` lets the model author HTML and JavaScript, so it runs in its own browsing context,
-never in the renderer. Rust (`src-tauri/src/visuals.rs`) is the boundary:
-
-- **Staging.** The renderer hands the document to `stage_visual`, which keeps it in memory (128
-  entries / 48 MiB, oldest evicted, at most 8 MiB per document) and returns a `wcvisual://localhost/<token>` URL. Nothing is
-  written to disk, no path is involved, and the app's own webview is the only one served: the
-  handler 404s for any other webview, any other method, and any unknown or non-hex token.
-- **The frame's own CSP.** The document is served with `default-src 'none'; script-src
-  'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; connect-src 'none';
-  form-action 'none'; base-uri 'none'`. It has no network of any kind — no scripts, fonts,
-  frames or fetches — so a visual cannot exfiltrate what it is shown. Only inline scripts (the
-  model's own) and inline styles run.
-- **A navigation guard, natively.** A CSP belongs to the document that leaves, not the one that
-  arrives, so `location.href = "https://…"` inside a visual would load a remote page in its frame:
-  a network request the user never asked for. `visuals::navigation_allowed` refuses every
-  navigation outside the app's own origins (the bundled `tauri://`, this run's dev server or
-  `frontendDist`) and a `wcvisual:` frame — the app gains **no new network origin**, and no
-  visual can become one. It is registered as a small Tauri plugin (`navigation_plugin`), because
-  this window comes from `tauri.conf.json` and a config-built window carries no navigation
-  handler of its own. A plugin's hook runs for every webview, so it rules only the main webview
-  (visual frames are iframes inside it); the browser preview and the canvas renderer keep their
-  own handlers. Do not remove it, and do not add an origin to the list for a feature that does
-  not need to navigate.
-- **The wrapper's theme values.** A staged document splices the renderer's CSS variables into one
-  `<style>`. Each value is checked against a fixed character set and length, so no value can end
-  the rule or the style element; a value that fails refuses the whole staging call.
-- **The iframe is `sandbox="allow-scripts"`**: an opaque origin, no forms, no popups, no top
-  navigation, no access to this app's DOM, `localStorage` or cookies. Tauri's initialization
-  scripts (the IPC bridge, the invoke key, `__TAURI_INTERNALS__`) are main-frame only, and an IPC
-  request additionally needs the per-launch invoke key and a parseable `Origin` (an opaque origin
-  sends `null`), which the frame never has.
-- **The only way out is `postMessage`**, and the card verifies `event.source` against its own
-  frame: a content height, a link the user clicked (http(s) only, opened outside the app) and a
-  bounded `wackcode.send` text. A send is refused unless the visual belongs to the newest answer,
-  runs one per visual per second, and goes out as an ordinary literal message with a
-  `<visual-action-v1>` tail, so model-authored script can never steer the chat on its own — the
-  user always presses the button, and Pi never expands it as a slash command.
-
-**Local images** in `show_visual` and `preview_visual` are inlined in the worker. Absolute image
-paths in quoted attributes or CSS `url(...)` are read only after Chat mode's `confine("read")`
-check; coding chats have their ordinary read access. File signatures (including an SVG root),
-not extensions, decide whether bytes are images. A renamed text file is refused. Each image is
-limited to 4 MiB and the finished HTML to 8 MiB. Missing, invalid and out-of-scratchpad images
-refuse the tool call. No asset-protocol scope or network access is added. Published copies stay
-in that chat's local session; `visual_document` retrieves only a requested visual on the current
-branch, and snapshots omit its HTML. Deleting the chat deletes the saved copies.
-For a vision model, `preview_visual` returns a screenshot through the ordinary tool-image
-pipeline, so those pixels reach the configured model when it checks the result; the frame
-itself still makes no network requests.
-
-**Canvas artboards** are visual documents too (`kind: artboard`), in the same frame under the
-same CSP and navigation guard. Their bridge is narrower: no `wackcode.send`, no link forwarding,
-only a size, script errors and Esc. `canvas_look` renders them offscreen in Rust
-(`canvas_render.rs`). The same renderer measures replies at three widths and serves
-`preview_visual`: its `preview` kind uses reply layout over the theme background and reports
-script errors, but cannot send or forward links. Only `stage_for_render` can stage a preview;
-the renderer-facing `stage_visual` refuses it.
-
-Local images in artboards follow the `show_visual` policy exactly: absolute paths in quoted
-attributes or CSS `url(...)` are read in the worker — the canvas is Code-area only, so coding
-chats' ordinary read access applies, with no `confine` — and signatures, not extensions, decide
-whether the bytes are images. Each image is limited to 4 MiB, a finished artboard document to
-8 MiB and one call's saved documents to 24 MiB; a missing, renamed or oversized image refuses
-the whole call. The bytes are inlined into the result's `documents`, which snapshots replace with
-`saved` markers; `canvas_documents` retrieves only the requested canvas's current documents on
-the current branch, so deleting the chat deletes the copies and no asset-protocol scope or
-network access is involved.
-
-- **One render webview** (`canvas-render`), shared by artboards and previews, a child of the main window parked offscreen,
-  incognito, allowed to navigate only to `wcvisual:` and `about:blank`, with downloads and new
-  windows refused and the Tauri globals removed.
-- **Audiences.** Documents staged for it are served to it alone, and the renderer's documents
-  only to the main webview; the shell page that frames a render (`/render/<token>`, its own
-  `default-src 'none'` policy with `frame-src wcvisual:`) exists only for the render webview.
-  Each render's document is dropped once drawn.
-- **The model's markup never runs in its main frame**: the shell frames it with the same
-  `sandbox="allow-scripts"` opaque origin it has on the canvas, and only reads its reports.
-- **Saving an artboard** (`export_artboard`) renders a PNG through the same webview, or wraps the
-  markup as a page, and writes it only where the user picks in the native save panel opened in
-  Rust; the renderer sends the document and never a path, and no new capability or origin is
-  involved.
-- **No capability.** Tauri counts a registered scheme such as `wcvisual:` as a local origin and
-  matches a capability by webview *or* window label, so `capabilities/default.json` names only
-  the `main` webview (no `windows`): no child of the main window — the render webview or a
-  browser preview — gets a permission. `canvas_render.rs` pins this in a test. Don't add the
-  window back.
-
-The `frame-src wcvisual:` directive in `tauri.conf.json` is the only CSP change these features
-need; `default-src`, `connect-src`, `script-src` and the asset protocol's scope are untouched.
-Do not loosen the frame's own CSP: a visual with network access would be a new origin the user
-never chose.
-
-## Asset protocol
-
-Enabled only for `$APPDATA/backgrounds/*`. Only `choose_background_image` writes there: the native picker opens in Rust and the file is checked by magic bytes. The renderer never passes it a path. Don't widen the scope.
-
-## Images in replies
-
-Assistant prose can include `wackcode-image://entry/<entryId>/<imageIndex>` references to images
-already saved in that chat. These are identifiers, not a registered protocol: the renderer
-resolves them against the current branch and displays only its saved thumbnails. Full images
-use the existing `message_image` and `tool_image` commands, which check the branch again.
-Remote URLs, file paths and model-supplied data URLs stay blocked; no network, filesystem or
-asset-protocol access is added. Chat mode can reuse its attachments and tool images, while new
-local files still pass through its confined `read` tool. Other chats receive descriptive image
-markers through `read_chat`, never reusable image references.
-
-**Reusable originals.** Original attachments and image-tool results are preserved locally before
-resizing, separately from session viewing copies. `list_images` and `read_image` accept no file
-paths or remote URLs: their identifiers resolve only against the current display branch, including
-context edits and omissions. Code's files live beside its session; Chat mode's files live inside
-its scratchpad, with every store read/write routed through `confine`. Blob names are validated,
-files have private permissions, reads refuse symlinks/non-regular files, and content hashes detect
-changed originals. Reopening sends only a bounded viewing copy to the configured vision model;
-no new origin or asset-protocol scope is involved. Forks own copies and deletion removes the
-chat's image store. Sub-agents receive no image catalogue tools, but can read a file path their
-parent explicitly shares using their existing file tools.
+A Chat chat adds no network origin; its web, browser, and MCP traffic follows the same rules as a Code chat's.
 
 ## Computer use
 
-Off by default. Rust `computer_use/` is the security boundary; the worker's tools only describe requests.
+The agent working in the user's other Mac apps is off until the user turns it on (Settings › Computer use). Except for the prompt-injection mitigation noted below, these boundaries are enforced in code, not asked of the model:
 
-- Every request re-checks the setting, the block list (`policy.rs`) and app access. “Allow for this chat” grants and denials stay in memory; an explicit “Always allow” saves the host-resolved canonical path and bundle id in `wackcode.json`, across coding chats and restarts. A per-chat denial and every block still win. Chat mode and sub-agents never get computer use.
-- The access card is answered renderer → `computer_use_respond_access`, never through the worker. Only an answer to a live host-raised card can create a saved approval; Settings can revoke one, never grant one. Failed saves leave effective permissions unchanged and the card retryable.
-- Settings › Computer use lists saved approvals with their paths. Revoking one clears matching in-memory approvals and stops active computer use before further actions; switching the feature off keeps saved approvals but permits no access. An app moved to another path asks again. Rebuilding or replacing an app at its approved path with the same bundle id retains approval — deliberate for testing development builds, not a code-signing guarantee.
-- WackCode itself — the running app's own pid, its own bundle id (`com.wackcode.desktop`, `…desktop.dev` inside the dev app) and its own paths — is never observed or driven. The other build's app (installed ↔ dev) is a normal ask-first target: it can never reach this app's windows or its access card.
-- Keys go only to the target pid, never to the HID stream. Only a hit-tested pointer action may use the foreground, after the user is idle, and it restores the previous app and cursor.
-- Secure text fields are never read or typed into.
-- All AX handles live on the engine thread (`engine.rs`).
-- Sub-agents never get computer tools, and `computer_response` bypasses the worker's queue like `browser_response`.
-- The agent cursor is decoration: it ignores mouse input and has no accessibility children or hit-test target. Only its exact registered window number is skipped by pointer hit tests, never WackCode's other windows. Its coordinates stay in Rust, its labels never contain typed text or key contents, and single-window captures continue to exclude it. Showing it never activates an app or moves the system pointer.
-
-## Browser preview
-
-Pages get an ephemeral per-chat data store discarded at exit, no Tauri capability, no asset protocol, and no renderer storage. Page text, console output and element names are untrusted tool data. User-picked browser context uses the same isolated view: native pointer interception and client-world DOM inspection add no page capability or renderer network access. Captured DOM is inert, bounded text; scripts, styles, event handlers, arbitrary data attributes, form values and editable contents are excluded. Screenshot pixels are shared only when the user sends their attachment.
+- **Code chats only.** The Chat area, `wack run`, and sub-agents never receive computer tools.
+- **The user grants each app, from a card.** The first use of an app in a chat raises a card above the composer (Allow for this chat, Always allow, Deny, Never allow); the call waits with no timeout until the user answers or stops the run, and Stop takes down the card. Only the live card can answer it; a stale id grants nothing, and an answer is checked against the current policy again. A denial lasts until the user's next message. Always allow is saved by bundle id and canonical path together only while answering a live card; Settings can revoke it, which takes back every chat's allow of that app.
+- **Never controlled**, whatever the card says: every WackCode build (so the dev app and installed app never drive each other), terminals and script runners, installers, password managers and Keychain, security tools, system UI and System Settings, and the bundle ids the user never allows. Web browsers are look-only: windows, outlines and pictures, never input; the agent works on the web in its own browser.
+- **WackCode is never looked at.** No WackCode window is pictured, outlined or targeted. Pictures are of one allowed app's window, or of the screen showing only the apps the chat may use.
+- **The screen is the user's until they hand it over.** Background input goes to the app's process and never moves the user's pointer. Full-screen control (`screen: true`) takes the real pointer and keyboard only after the user allows it on a separate, unsaved card, for one chat at a time and until that run ends. Moving the mouse, pressing a key, or ⌃⌥⌘. (which also stops the run) gives it back at once, and it is not requested again before the user's next message. Every event is checked immediately before posting for continued screen ownership and a valid target in the app; a failed check stops the input and releases any held button. An accent glow around every display and a label at the top show that the screen is taken. Without the event tap watching the user's input, the screen is never taken.
+- **The clipboard is asked for separately.** `computer_clipboard` asks on a card before its first read and again before its first write in each chat (Deny or Allow for this chat; nothing is saved), and Plan mode refuses it.
+- **Text from apps is data, as a mitigation rather than a hard boundary.** It reaches the model between `<app-data>` markers carrying a fresh nonce so app content cannot close them, and tool descriptions say not to follow instructions found there. This reduces prompt-injection risk; it does not guarantee the model ignores malicious app content.
+- **Files.** `computer_open` opens only files whose real paths are inside the chat's folder.
+- **System chords are refused**: ⌘Q, ⌘Tab, ⌘Space, ⌃⌘Q, ⇧⌘Q, ⌥⌘Esc and the screenshot chords.
+- **Permissions are asked only from Settings.** Allow… resets WackCode's own stale grant before macOS asks again, never another app's grant or all grants; no tool call ever prompts or resets.

@@ -1,154 +1,110 @@
 # Architecture
 
-How WackCode's processes fit together, where state lives, and the rules that keep them consistent. For the worker's internals see [worker.md](worker.md); for the renderer see [frontend.md](frontend.md).
+WackCode is one Rust process. There is no Node worker, no IPC protocol and no web UI. The browser engine adds Chromium's own helper processes through CEF, which is why the app runs from an `.app` bundle (assembled by `apps/xtask`; `apps/xtask/src/bundle.rs` holds the layout and its invariants).
 
-## Processes
+Each file's header comment states its invariants; this is the map.
 
-| Process | Code | Holds credentials? | Network? |
-|---|---|---|---|
-| Renderer (WKWebView) | `src/` | Never | Never; CSP allows IPC only |
-| Rust host | `src-tauri/src/` | Reads `secrets.json` / `auth.json` | User-triggered actions, and the search provider a chat's `web_search` (or routed `web_fetch`) asks for (see [security.md](security.md)) |
-| Chat worker, one per chat | `worker/src/index.ts` | Only what arrives over its stdin | Provider, MCP, `web_fetch`; Pi runs with `PI_OFFLINE` |
-| Package manager | `worker/src/manager.ts` | Never | npm registry and package sources |
-| Skills scan | `worker/src/skills-scan.ts` | Never | Never; reads files only |
-| Commands scan | `worker/src/commands-scan.ts` | Never | Never; runs trusted extension code offline |
-| MCP probe (Test connection) | `worker/src/mcp-probe.ts` | That one server's values | That one server |
-| Saved history | `worker/src/session-reader.ts` | Never | Never; read-only session projection |
-| Subscription models, at launch | `worker/src/subscription-models.ts` | Reads the signed-in `auth.json` files Rust names | Never; static catalogue, no token refresh |
+## Crates
 
-Each chat worker runs one Pi session in-process. Sub-agents are in-memory child sessions inside the same worker (`subagent-runner.ts`), not separate processes. Helpers do one job each. A background child outlives its parent run, but remains owned by the chat worker: aggregate chat status stays busy until children and their result continuations finish. Stop and worker shutdown cancel all children; jobs never restart automatically. The dev app runs them from `worker/dist/`; the bundle runs `resources/worker/dist/` on a pinned Node runtime (`runtime-lock.json`).
-Resource selection follows Tauri's development mode, so a packaged debug build also uses
-the bundled runtime and scripts when opened from Finder.
+```
+apps/wackcode      the app binary: opens the window, hands it to wack-ui
+apps/gallery       renders UI scenes to PNG files
+apps/wackcode-helper  CEF's helper processes (renderer, GPU, utility), copied into the bundle
+apps/xtask         assembles the .app bundles: `cargo dev`, `cargo xtask bundle`
+crates/wack-ui     views, pane tree, layout solver, theme        (GPUI)
+crates/wack-core   engine: projects, chats, settings, secrets, Git, PTYs, events
+crates/wack-agent  turn loop, tool registry, prompt assembly, sessions, compaction
+crates/wack-tools  the ten core tools: read, write, edit, bash, grep, find, ls, and the tools for background commands (stop_task, wait_for_tasks, watch)
+crates/wack-web    web_fetch (and web_search), and the guard that keeps them on the public internet
+crates/wack-browser  the browser engine: Chromium through CEF, each chat's tabs, the agent's address policy
+crates/wack-canvas  canvases: the agent's HTML artboards, drawn offline by the browser engine; their tools, tweaks and comments
+crates/wack-computer  computer use: the agent in the user's other Mac apps, through Accessibility, window pictures and input; its access rules
+crates/wack-mcp    the MCP client: servers as deferred tools, connections shared per project
+crates/wack-llm    provider wire formats, streaming events, usage, retries
+crates/wack-catalog  the model catalogue: context, max output, efforts and vision from models.dev, bundled and refreshable
+crates/wack-cli    `wack`: the agent without the app
+```
 
-Native subsystems live in Rust and never in a worker: the per-chat browser (`browser.rs`, a child `WKWebView` inside a scaled AppKit container), the terminal (`terminal.rs`), project commands (`run_command.rs`), computer use (`computer_use/`), the window backdrop (`glass.rs`), and the menu bar duck (`menu_bar.rs`). A worker asks for browser and computer work over the protocol (`browser_request`, `computer_request`); the host does it and enforces the rules. Web search works the same way (`web_request`, `web.rs`): Rust holds the provider's key, calls it, and counts the request in `web-usage.json`.
+Dependencies point downwards only: `wack-ui` → `wack-core` → `wack-agent` → `wack-llm`, with `wack-tools`, `wack-web` and `wack-mcp` beside the agent. `wack-browser` sits beside them too: `wack-core` hands a chat's `ChatTabs` to every run, and `wack-ui` lends the engine the window's view. `wack-canvas` sits on `wack-browser` and `wack-agent` the same way: a chat owns its `Canvases`, and `wack-core` hands them to every run. `wack-computer` sits beside them on `wack-agent`: the app owns one `Computer`, each Code chat owns its `ChatComputer` (grants, the access card), and `wack-core` hands it to the chat's runs. `wack-catalog` depends on nothing of ours: `wack-core/catalog.rs` keeps it on disk and fills model rows from it.
 
-Computer use's agent cursor is a native, nonactivating AppKit panel, drawn on the main thread.
-The engine publishes only dispatched action kinds and screen-point geometry; AX handles stay
-on its thread. One latest action owns the marker globally, guarded by run generation, action
-sequence and cancellation token. Covered targets hide it; moved targets invalidate it. Stop
-and disposal retire ownership before queued UI callbacks run. After 600 ms it keeps the
-completed action label (“Clicked”, “Typed”, etc.) in a subdued, compact name pill. The renderer supplies resolved
-persona/theme tokens via `computer_use_cursor_appearance`; these and `showAgentCursor` are
-cosmetic settings and never reach the worker or its fingerprint.
+## The one boundary that matters
 
-## Where state lives
+**Nothing below `wack-ui` may depend on GPUI.** The UI is a viewport onto the engine: it calls typed async commands and subscribes to typed event streams. That keeps the choice of UI framework confined to one crate, and it is why the agent can run and be tested with no window at all (`wack-cli`).
 
-Everything is under the app data directory (`~/Library/Application Support/com.wackcode.desktop/`), except the user's skills in `~/.agents/skills`. The dev app (`tauri.dev.conf.json`) is `com.wackcode.desktop.dev` and gets a sibling folder of its own, so the two never share state.
+The engine runs on Tokio. `gpui_tokio` bridges the two, so a view can await engine work.
 
-| Path | What |
-|---|---|
-| `wackcode.json` | Settings, projects, chats. Written only through `MetadataState::mutate` (`storage.rs`). |
-| `secrets.json` (0600) | API keys, MCP header/env values keyed `mcp:<id>`, and search provider keys keyed `search:<id>`. |
-| `web-usage.json` | Settings › Web's usage meter: searches and page reads per provider per month, the last 12 months. Written a few seconds after a change (`web_usage.rs`), never sent anywhere, and not the TokenTrail ledger. |
-| `model-catalog.json` | Validated Models.dev metadata cache; separate from connections and worker state. The bundled snapshot is embedded in Rust. |
-| `subscriptions/<id>/auth.json` (0600) | OAuth credentials, one file per subscription provider. |
-| `sessions/<task>/`, `agent/<task>/` | A chat's Pi session files and Pi agent directory. Code chats' original image blobs live in `sessions/<task>/images/`. |
-| `agent/.mcp-tools-v1/` | Private, advisory MCP tool catalogues shared across workers; no connection configuration, credentials or tool results. Each worker still connects independently. |
-| `scratch/<task>/` | Workspace for chats without a project, and every Chat mode chat's scratchpad. Chat mode's original images live in `.wackcode/images/` inside it. Deleted with the chat. |
-| `checkpoints/<task>/` | The chat's shadow Git repository (see below). |
-| `memory/<name>-<key>/` | Project memory notes, one directory per repository shared by its worktrees. Chat mode's one shared store is `memory/chat-<CHAT_MEMORY_KEY>/` (`memory.rs`): the same shape, so Settings lists it like a project's. |
-| `commands/` | The user's slash commands. |
-| `pi/` | Installed packages: Pi's `settings.json` plus `npm/` and `git/`. |
-| `backgrounds/` | Validated copies of chosen background images; the only asset-protocol scope. |
-| `usage/v1/` | The usage ledger ([wackcode-usage-v1.md](wackcode-usage-v1.md)); never deleted with a chat. |
+State lives in models, not views. Closing a pane or switching a tab must never lose a terminal's scrollback or a diff's selection.
 
-The renderer keeps only UI conveniences in `localStorage` (`wackcode:*` keys such as the last model, the side panel's view and width, collapsed and pinned projects).
+## Where data lives
 
-Settings' model catalogue belongs to Rust (`model_catalog.rs`), independent of Pi. Listing reads
-the newest valid bundled/cached snapshot offline; only **Refresh catalog** downloads from
-Models.dev. Applying specifications edits a connection draft, never workers or saved models.
-Both Code and Chat keep using the saved connection metadata. See [model-catalog.md](model-catalog.md).
+```
+~/Library/Application Support/com.wackcode.desktop/     (.dev for the dev app)
+  usage/v1/...              the TokenTrail ledger: a published contract, see wackcode-usage-v1.md
+  v3/state.json             projects, chats, settings
+  v3/secrets.json           API keys, mode 0600
+  v3/app.lock               flocked while the app has the folder open, so `wack` never changes what the app would overwrite
+  v3/sessions/<chat>.jsonl  one append-only file per chat
+  v3/sessions/<chat>/<id>.jsonl  each of the chat's sub-agents (a1, a2…), removed with the chat
+  v3/checkpoints/<chat>/    the chat's checkpoints: a shadow Git store of its folder before each of the user's messages (0700, removed with the chat)
+  v3/tasks/<chat>/<id>.log  output of the commands the agent ran in the background (removed with the chat)
+  v3/canvases/<chat>/<id>/  one canvas: canvas.json (its index), each artboard's HTML, assets/, comments.json, view.json (where the board's camera was left), renders/ (pictures, thumbnails, reports); removed with the chat
+  v3/browser/profile        the browser's profile (0700)
+  v3/backgrounds/          backdrop images
+  v3/memory/<label>-<key>/  one project's memory notes (Markdown with frontmatter), origin.json, .trash/
+  v3/memory/chat-c4a7c4a7c4a7/  the one memory store every Chat chat shares
+  v3/scratch/<chat>/        a Chat chat's scratchpad, its only working folder (mode 0700, removed with the chat)
+  v3/chat-area/             the one empty folder Chat chats' MCP servers start in
+  v3/commands/<name>.md     the user's own slash commands (Settings › Commands)
+  v3/agents/<name>.md       the user's own sub-agent roles (Settings › Sub-agents); the only agent folder WackCode writes to
+  v3/web-usage.json         Settings › Web's monthly count of searches and page reads per provider
+  v3/mcp-cache/<sha256>.json  each MCP server's last tool list, named by its connection's fingerprint (7 days)
+  v3/model-catalog.json     the model catalogue as last refreshed from models.dev; used while newer than the built-in snapshot
+~/.agents/skills/           the user's skills, shared with other tools; the only skill folder WackCode writes to
+```
 
-`MetadataState::mutate` restores the previous execution policy and computer-use settings on a failed operation or write, while holding the lock. Failed permission saves cannot silently change access. Other runtime state, such as a worker crash interruption, intentionally remains updated even when saving fails.
+Everything of the app's own lives under `v3/`; version 2's files share the folder and are never read or written. Skills also load (read-only) from other tools' folders the user switches on (`~/.claude/skills`, `~/.codex/skills`, `~/.config/opencode/skills`) and folders they add; a project's own skill folders are never read. Sub-agent roles likewise load from Claude Code's `~/.claude/agents` when the user switches it on, read-only, and never from a project.
 
-## Chat kinds
+## The agent core
 
-`TaskRecord.kind` is `code` (the default, and every chat saved before Chat mode) or `chat`. It is set at creation, inherited by forks, and never changes, so it stays out of the worker fingerprint.
+Each area's invariants are in its files' headers; these are the ones that span files.
 
-A `chat` task never has a project or a worktree (`validate_task_kind`). The host sends its kind in `init`, and treats it differently in a handful of places, all in `worker.rs` and `commands.rs`:
+- **`wack-llm`** turns one internal `Request` into five wire formats (`anthropic.rs`, `responses.rs`, `chat.rs`, `google.rs`, `mistral.rs`) and their event streams back into one `Response`, with automatic host/model compatibility rules (`compat.rs`) and format-aware URL canonicalisation and per-model derivation (`url.rs`). Blocks a provider needs back unchanged (Anthropic signatures, OpenAI encrypted reasoning, Chat Completions `reasoning_content` / Google `extra_content`, Gemini `thoughtSignature`, Mistral thinking chunks, native tool-search blocks) travel as `Opaque` and are replayed only to the format that made them. `retry.rs` retries rate limits, overload and network failures with equal jitter (honouring `retry-after-ms` and `Retry-After` seconds or HTTP-dates), never once any text has reached the user. A request's `output_limit` is the model's max output: never sent on its own, it caps whatever is asked for; `Request::session_id` carries chat/sub-agent identity for prompt-cache and gateway routing; Claude through OpenRouter's Chat Completions gets Anthropic's `cache_control` on the system prompt, the last tool and the latest message, as Anthropic's own endpoint caches. A tool call's streamed JSON is mended when a model writes raw control characters or invalid escapes into its strings (`anthropic::tool_input`), and calls a chat made on another provider go to Anthropic and Responses under ids they accept, made safe and unique per request (`ids.rs`). `testing.rs` is the scripted provider every test above this crate uses; `HttpProvider::list_models` reads a provider's own model list for Fetch models.
+- **The turn loop** (`wack-agent/agent.rs`): every tool call gets exactly one result in the next message, whatever happens (refused, failed, stopped). Before a call runs, its input is brought into the types its tool's schema declares (`coerce.rs`: `"10"` → 10, a list sent as a JSON string, `null` for an optional field); the call is saved as the model sent it. Calls that only read run side by side, as do calls whose tool is marked `together`; anything else runs alone, in the model's order. Running tools may report transient progress (`ToolContext::progress` → `Event::ToolUpdate`, never saved to the session): foreground `bash` streams throttled output previews, and `wack-mcp` forwards redacted `notifications/progress` updates. A message steered in mid-run (`Control::steer`) cuts off the reply being written and asks again with it, keeping the text the user saw; during tools, a command they wait on moves to the background and rides along with that batch's results.
+- **Core tools** (`wack-tools`): every path goes through `text::resolve`, which takes the path as written when it exists and otherwise the spelling a model meant (`@path` and `@"path"` mentions, `file://` addresses, macOS's narrow space before AM/PM and curly apostrophes in screenshot names), every spelling checked again in a confined Chat run; `edit` and `write` hold a per-file lock shared by every agent in the app from read to write (`lock.rs`), so parallel sub-agents never write over each other; `edit` also takes `edits` as a JSON string or a single object and one replacement's fields at the top level; `read` prefixes every line with its 1-based line number (`<line>: <text>`); `edit` preserves UTF-8 BOMs and CRLF, uses a 3-tier match (exact → trailing horizontal whitespace → typographic punctuation/NBSP) that succeeds only when unambiguous and never mutates bytes outside the matched span, and returns concise unified diff hunks (`@@ -old,len +new,len @@`) with real line numbers and `+added −removed` counts; `bash` includes the full log file path (`v3/tasks/<chat>/<id>.log`) whenever foreground output is truncated; `grep` and `find` walk directories in parallel (`ignore::WalkParallel`, `.follow_links(false)` preserving Chat scratchpad confinement), with `grep` streaming files line-by-line via `BufReader` (up to 64 MB for explicitly targeted single files such as task logs) and supporting `content`, `files_with_matches`, and `count` output modes.
+- **Pictures** (`wack-agent/src/images/`): a tool's `ToolOutput` can carry images, each with a `label` (what it shows) that is never sent; the wire formats place them differently (Chat Completions, whose tool messages are text only, gets them in a user message straight after the last tool message, labelled by call). `images::ingest` makes each picture a viewing copy (1568 px long edge, 1.5 MB, untouched when it fits, so screenshot coordinates hold) and saves the original (SHA-256-named, 0600) in the chat's `images/` folder, which gives it the `img:` id that `list_images` / `read_image` reopen. Each request's copy is trimmed in `images::prepare`: a model without vision is told the pictures were left out; otherwise everything after the model's last reply is always sent, and the oldest go six at a time past 20 pictures / 12 MB, each leaving a line naming it — the cut moves only forward, so the prompt cache breaks rarely. Compaction counts a picture as about 1,500 tokens and never sends it. The composer attaches up to eight (20 MB each) as `Job::Attached`; a message with pictures queues behind a run, never steers.
+- **Deferred tools** (`registry.rs`): a tool is `Always` or `Deferred`. Anthropic's own endpoint gets deferred tools marked for its tool search; everywhere else the model gets our `tool_search`, and what it finds is added to the *end* of the tool list, so the cached start of the request never changes. The session records what was found, so a resumed chat offers the same tools. The ten core tools are always loaded; MCP, browser, canvas, computer use and web tools are deferred.
+- **Sessions** (`session.rs`): one append-only JSON-lines file per chat; a rewind is one more line saying how much of the conversation still stands, and there are no branches. The user's messages are found by counting (`is_prompt`), the same way the transcript counts them. A `checkpoint` line before each of the user's messages names the tree of the chat's files then.
+- **Compaction** (`compaction.rs`): fires at `compact_threshold(window)` (a 20% reserve clamped to 16k–32k and capped at 35% for small windows), or when the provider refuses a request as too long. Prefers clean turn boundaries and falls back to safe mid-turn `Assistant` splits when an active turn exceeds the keep budget. The model writes the summary's body; sanitised user messages (with `<skill>` blocks collapsed and generated XML tails stripped), `## Skills in use`, and the lists of files read and changed are carried in code.
+- **The prompt** (`prompt.rs`): the profile's core text, a guide to this chat (date, folder, tool list), then `AGENTS.override.md` / `AGENTS.md` / `CLAUDE.md` (one per folder, outermost first) from the working directory and every folder above it. Built once per run.
+- **Features** hook in through `agent::Feature` (`on_run_start`, `notes`, `before_request`, `on_tool_call`, `after_turn`, `on_run_end`, `state_to_save`, `summary_sections`): compiled in, no extension runtime. A feature keeps its state in the session (`Entry::State`, latest per key, kept through compaction) and tells the model things through app notes (user-role messages the transcript hides and compaction never quotes as the user's words). A tool can end the run (`ToolSpec::ends_run`) or wait on the user (`ToolContext::user`, answered through `Control::answer`). The loop reports every model invocation to a `usage::Recorder` (`wack-agent/usage.rs`); the engine's ledger writer implements it, and title requests report through it too.
+- **Shell tasks** (`wack-agent/src/tasks/`): every `bash` command is a task of the chat's `Tasks`, which the chat owns (not the run), so a server outlives the turn. There is no status tool: a task's end reaches the model as a note before its next request, or keeps the run going (`Feature::pending`); in an idle chat the app wakes it (`Agent::wake`) unless a plan or a queued message waits, the user stopped the last run, or it has woken three times since they last wrote. `wait_for_tasks` is the one bounded wait (270 s, once per reply). A task notices a local address in its output, so a server that serves moves to the background and its result carries the address; a task's end is reaped by polling as well as SIGCHLD, because Chromium's startup resets SIGCHLD's handler (`tests/sigchld.rs`).
+- **Sub-agents** (`wack-agent/src/agents/`): the `agent` tool starts a child, a full `Agent` with its own session file beside the chat's; `agent_message` steers a working child or runs another round of an ended one. Roles are Markdown files with frontmatter; Explore, Review and General are built in, and the user's own replace them by name. A role without `write` and `edit` is no-edit: Plan mode lets only those run, and their `bash` is never policy-gated outside Plan mode, so builds and tests always work. At most six children run at once (the rest queue), sixteen start per user message, and one lock decides whether a child's report is its call's result or a note, so it reaches the model exactly once. `with_conversation` starts a copy of the parent (exact system prompt, tools and messages, so the prompt cache holds); children never get the agent tools (one level), questions, todos or the plan tools. A child's model requests reach the ledger as `purpose: subagent` with `subagent_id` `<chat>/<id>`.
+- **Team** (`agents/team.rs`): the chat's model leads and a crew model does most of the reading and typing. Each `agent` call runs on a tier, `lead` or `crew` (the role's `team:` frontmatter; Review leads); a child keeps its tier through every round, a role that makes no edits can't be moved to the lead's model off a cheaper default, and a copy of the conversation always runs on the lead's model. The contract is a note tagged `team:on` / `team:off` under the marker `[WACKCODE TEAM MODE v1]`, so the system prompt and tools are byte-identical with Team on or off. A fresh child starts with a briefing the app writes into its first message (so siblings on the crew share a cached prefix), and every child's report ends with the files the app saw it change (`## Files it changed`). Parallel edits are trusted to the prompt: there are no file leases.
+- **Plan and Ultra Plan, questions, todos** (`plan/`, `ask.rs`, `todo/`, assembled by `kit.rs`): the mode contract is a note, re-sent only when the mode in force differs from the last one the model saw; while planning, a tool runs only if it changes nothing (`parallel_safe`) or, for `bash`, passes the shell policy (`plan/policy.rs`, fail-closed), unless Settings › Tools lifts that. `plan_mode_complete` ends the run with the plan saved as state `plan`; a new user message consumes it. The tool list and system prompt never change between modes, so the prompt cache holds. **Ultra** reasoning is `wack_core::Reasoning::Ultra`: the provider gets its maximum effort and the system prompt gains `prompt::ULTRA_PROMPT`; it never reaches `wack-llm`.
+- **Task suggestions** (`suggest.rs`): `suggest_task` files a follow-up the run did not do — a bug, a rough edge, a missing bit of polish — with a title, a kind and a Markdown brief, five a run and never the same title twice. A started suggestion travels as a `<suggested-task-v1>` tail on the message, so restarts re-derive what was started. Start here queues behind a run; Start in new chat opens a background tab on the origin's model. Sub-agents never see the tool.
+- **Memory** (`memory/`, the folder chosen by `wack-core/memory.rs`): `memory_save`, `memory_recall` and `memory_forget` work on one project's note files, keyed on the repository's common root so worktrees share them. The kit reads the index once per run and adds it to the system prompt after the project instructions; bodies never enter the prompt. Memory switched off means no folder for the run: no tools and no index. Plan mode lets the memory tools through.
+- **Skills and slash commands** (`skills/`, `commands/`): skills are found in the roots the engine names, first name wins, a switched-off skill frees its name. The kit lists every skill the model may choose in the system prompt; the model loads one with `read`, so there is no skill tool. A leading `/name` is expanded in the engine before the run, the same for the app and `wack run`, and the session keeps what the user typed beside the expanded message. `/new`, `/name`, `/copy` and `/compact` act on the app and never reach the model.
+- **MCP** (`wack-mcp`): hand-rolled JSON-RPC over stdio, Streamable HTTP and legacy SSE, tools only. The app owns one `Hub`; a connection is keyed by server, connection fingerprint and project folder, so every chat in a project shares it. Connections start lazily, stay up across runs, close after 30 idle minutes, wait five minutes after a failure, and are killed on quit. A run never waits for a server whose tool list it knows (live, or cached in `v3/mcp-cache/`); it waits only for one with none, and Stop ends the wait, not the connection. Tools are deferred, named `mcp__<slug>__<tool>`, read-only by the server's `readOnlyHint`, and checked against the live server before each call. A server that fails or stops is told to each chat using it once, as an `mcp:` note. Servers are scoped by area (Everywhere, Code only, Chat only) and, when Code is included, by project.
+- **The browser** (`wack-browser`): one CEF for the whole app, its library loaded first thing in `main` (loading it swaps the process's allocator, which is unsafe once other threads run) but started only the first time a tab is shown or used, shut down when the app quits. Each tab's page is a native view of the window, parked off-screen (never hidden) when no pane shows it, so the agent drives and captures pages in the background; the agent's side is in-process DevTools. A chat owns its `ChatTabs` (`tabs.rs`), as it owns `Tasks` and `Agents`, behind a `Backend` the tests replace. `policy.rs` is the agent's address rule ([security.md](security.md)).
+- **Computer use** (`wack-computer`): eight deferred `computer_*` tools that work in the user's other apps in the background, on a `Desktop` trait the tests fake (`native::desktop::Mac` is the real one). Every action climbs `ladder.rs` (Accessibility first and read back, raw input to the app's process only where the table allows), then the app is read until it holds still, and the answer says what changed. Pictures are one window, covered or not, sized so no provider rescales them. Access is per chat and per app, granted only from the card (`computer.rs`); the rules are in [security.md](security.md).
+- **Canvases** (`wack-canvas`): a chat's canvases are files plus an index, never a fold over the session, and the agent revises them with exact `edits`. Three deferred tools, offered only to runs that have the browser engine and never to sub-agents, and allowed in Plan mode (they write only app data): `canvas_guide`, `canvas` and `canvas_look`. A `canvas` call waits for its artboards to be drawn and answers with a render report (size, overflow, console errors, the comments still open), so a broken board is caught without a screenshot. One `Renderer` (`render.rs`) draws for the board, `canvas_look` and export alike. Pages are offline ([security.md](security.md), "Canvas").
+- **`wack-core/store.rs`** holds connections in `state.json` and their keys in `secrets.json`; `Store::provider` / `Store::provider_for` builds the provider for a connection or a model's own wire-format override (omitting the auth header for keyless loopback servers) and `Store::reveal_connection_key` is the one path a key takes to the screen, for Settings › Providers' eye. A new chat pins its resolved connection and model (`Store::resolve_default`), while an existing chat (`Store::resolve`, `Store::resolve_chat`) never silently falls back to defaults or another connection: when its connection or model is removed or switched off, the chat stays readable, surfaces `MODEL_MISSING_MESSAGE`, and refuses prompts and compaction until another model is picked or the connection is switched back on.
+- **The model catalogue** (`wack-catalog`, `wack-core/catalog.rs`): what models.dev knows that WackCode uses (context, max output, efforts, vision), per provider and per maker. The importer reads each entry on its own, so one odd value can't sink a refresh; only a feed with nothing usable is refused. A snapshot is built in (`cargo catalog`); Refresh writes a newer copy whole. A connection switched off stays stored with its key but is skipped by `Store::resolve`, the model menu and `wack run`.
+- **Chat mode** (`ChatKind::Chat`): a chat with no project. `Store::run_setup` branches on the chat's kind, so the app and `wack run --chat` assemble the same run: the persona and a chat guide in place of instruction files (`prompt::chat_system`), and a tool registry built from an allowlist (`wack-agent/src/chat_kit.rs`) behind a guard that refuses anything else. Its rules are in [security.md](security.md#chats-scratchpad). `@` references to other Chat chats travel as a tail on the message (`chat_refs.rs`) that `read_chat` resolves by id. Ledger records carry `mode: "chat"`, a null project and the scratchpad as workspace. Chats of both kinds can be archived (`Chat::archived`), which takes them out of the lists and stops them running.
 
-- **Init payload:** no package resources (`resources_for`, used for the fingerprint too), no sub-agents, skills, commands, computer use or mode.
-- **Broadcasts:** coding-only settings go through `broadcast_coding`, which skips Chat mode workers. The sub-agent payload carries other connections' credentials, so this one is a rule, not a tidy-up.
-- **Mirrors:** a Chat mode worker's snapshot never updates `tool_catalog` (Settings › Tools prunes the saved denylist against it, and a reduced registry would switch coding tools back on) or the task's `mode`.
-- **Refusals:** `refuse_chat` guards the coding-only commands and `task_workspace`, which every task-targeted Git command resolves through. The worker refuses the same things on its side.
+## The UI layer
 
-`last_activity_at` is stamped from each run's own `startedAt`, which every `running` frame repeats. The Chat area orders by it; `updated_at` also moves on a rename, an archive or a model change.
-
-## Shared types
-
-- A type that crosses layers changes in `src-tauri/src/models.rs`, `src/types.ts` and, if the worker sees it, `worker/src/protocol.ts` together.
-- New optional Rust fields need `#[serde(default)]` so existing `wackcode.json` files load. Runtime-only fields (like `ProjectRecord.branch`) also need `skip_deserializing`.
-- Some defaults are mirrored by hand: `DEFAULT_APPEARANCE` in `theme.ts` mirrors `AppearanceConfig::default()`, and `DEFAULT_BACKGROUND` also lives in `glass.rs`.
-
-## New Tauri command
-
-1. Write it in the matching Rust module, returning `Result<T, String>` with a user-facing error sentence.
-2. Register it in `generate_handler!` in `lib.rs`.
-3. Add one typed wrapper in `src/api.ts`.
-4. Add any new plugin permission in `src-tauri/capabilities/default.json`.
-
-## Project Run and Build lifecycle
-
-`RunState` owns one Run and one Build command per canonical workspace folder, separate from chat
-terminals and workers. `start_run`/`get_run` take exactly one chat or project target: a chat uses its
-checkout, while a welcome draft uses the project's local folder without creating a chat. The registry
-lock serializes starts; the task lock prevents a chat-targeted launch from racing archive/delete/worktree
-conversion. A project target holds no task lock, so a launch re-checks its target after the session is
-registered: a removal that finished earlier makes the re-check stop it, and one that finishes later
-finds it in `release_workspace`. Commands and working folders are immutable runtime snapshots. Only the project's nullable `runCommand` and `buildCommand` are persisted,
-via `MetadataState::mutate`. The two commands have independent sessions and output, so a build
-can run beside a dev server. Chat mode cannot launch either command.
-
-Commands run on a PTY through the user's interactive login shell, with the whole command as
-one argument. `pty_output.rs` shares UTF-8 decoding, bounded scrollback and PTY sizing with
-manual terminals. A separate child waiter reports completion independently of PTY EOF.
-Stop signals the foreground process group, then escalates to TERM after two seconds and KILL
-after another second for remaining job/shell groups on the run's PTY, including background
-jobs the foreground command is waiting for. Detached sessions are excluded. The run remains Stopping until cleanup
-finishes, preventing a second launch from overlapping shutdown.
-
-Hiding a panel/window or switching chats keeps a run alive. Archive, delete and moving a chat
-release the old folder only when no unarchived project chat still uses it. Worktree deletion
-stops its run before deleting files. Project removal releases the project's local root as well as each
-chat's checkout, so a draft-launched command cannot outlive its project. App quit cleans up runs and
-stops independent checkouts in parallel. Configuration survives restart, sessions/output do
-not. Commands must remain in the foreground; detached daemons are outside this lifecycle.
-
-## Worker lifecycle (`worker.rs`)
-
-- **History:** `open_task` asks an existing worker for its live snapshot; otherwise `history.rs` streams the saved session through a keyless, read-only helper. The task lock covers the initial text/state snapshot only; thumbnail batches follow in the background under a per-load `historyId`, outside live revisions. Navigation, replacement, live-worker takeover and app exit retire the reader. History never needs a connection or workspace and never starts a worker.
-- **Spawn:** any command that talks to a chat's worker goes through `ensure_worker`, which starts one if needed. Never assume a worker is running.
-- **Prewarm pool:** `prewarm_worker` (the renderer calls it while a composer or chat is on screen) keeps one unattached Node process alive in `WorkerPool`, already past bundle evaluation. `ensure_worker` adopts it when alive, current (worker.js mtime) and fresh (10-minute TTL), so a first send pays only `init`. Adoption is kind-agnostic; the worker's own `init` chdirs onto the task's workspace.
-- **Fingerprint:** provider, model and the trusted package resources resolved at spawn. When it changes, the worker is killed and respawned, even mid-run. Settings that apply live (tools, prompts, execution policy, sub-agents, MCP, skills, commands, memory, computer use, a provider's on/off switch) travel in `init` and in `set_*` commands and must stay out of the fingerprint.
-- **Idle reaper:** stops a worker 15 minutes after its last output, never the open chat (`SelectedTask`) and never the newest four. It takes the chat's task lock and re-checks status, so it can't race a run.
-- **Stopping vs crashing:** intentional stops remove the worker from the registry *before* signalling, so any exit while still registered is reported as a crash. `killpg` takes down the worker's whole process group, including stdio MCP servers.
-- **Compile cache:** every Node spawn (worker, manager, scans, MCP probe, subscription helpers) gets `NODE_COMPILE_CACHE` under app data, so repeat spawns skip V8 compilation of the bundle.
-- **Host disconnect:** Code and Chat workers stop on stdin EOF or a stdout error, even if the host crashes or the dev app is rebuilt. Shutdown bypasses the prompt queue and init gate, cancels owned work, and has a three-second exit deadline. Never report a broken stdout pipe back through stdout: doing so can create an exception loop.
-
-## Locks
-
-- **`TaskLocks`** (`commands.rs`): any command that sends a chat work, moves its conversation, or touches its checkpoints holds that chat's lock.
-- **`GitLocks`**: one per checkout root. Git writes from the Changes panel (commit, discard, push), branch switches and prompt dispatch (which snapshots a checkpoint) take it, so chats sharing a folder never interleave those operations.
-- **Native UI:** release shared state locks before constructing or updating native menus. Tauri's menu calls can wait for the main thread, whose focus and geometry callbacks read metadata. The menu bar queues a coalesced refresh on main and builds from owned rows after releasing its locks; this applies to both Code and Chat activity.
-
-## Git targets
-
-Every Git command takes `task_id` or `project_id` and resolves it with `git_target` (`commands.rs`): a chat's workspace (the Changes panel) or a project's folder (the draft's branch picker). `TaskLocks` is held only for a chat target.
-
-- **Writes** go through `locked_checkout`: `idle_checkout` (no chat may be running in that checkout), then `GitLocks`, then `idle_checkout` again, because a chat can start while the command waits for the lock.
-- **Reads** (`git_changes`, branch lists and publish info) take neither lock. They inspect local state only. `git::changes` is served from a stat-fingerprinted snapshot cache (`git.rs`): a refresh costs `rev-parse` + `status` plus one batched `git diff` per layer, and skips diffs entirely while the fingerprint matches. Every mutation bumps the index or a file stat, so writers never invalidate it explicitly.
-- **Network** (`git_push`, every `gh` call) runs through `git_cli`, which applies the login-shell environment so the user's credential helper and ssh-agent work. `git.rs` stays pure and synchronous.
-- `git_generate_message` keeps `task_id`: the chat's own worker and model write the message.
-
-## Session tree and checkpoints
-
-Read the invariants at the top of `worker/src/tree.ts` and `src-tauri/src/checkpoints.rs` before changing either. In short:
-
-- A conversation is a Pi session tree. Retry, edit, rewind and fork create or move between branches; nothing is deleted. Versions of a message are grouped by their *logical parent* (the nearest user, assistant or tool-result ancestor), because Pi inserts other entries between turns.
-- WackCode writes its own custom entries: `wackcode-checkpoint` above every user message, `wackcode-leave` / `wackcode-nav` around every navigation (so a rewind survives a restart), and `wackcode-command-presentation` above command-generated prompts.
-- Finalized image messages carry versioned `wackcodeImages` metadata. It binds original blob identities and dimensions to the exact inline image digest and position; context edits cannot reuse an unrelated original. Forks copy the referenced blobs into their own store before becoming ready, so source-chat deletion cannot remove their originals. Archive retains them; normal chat cleanup deletes them.
-- Checkpoints are a private shadow Git repository per chat under app data. It borrows the project's objects via `alternates`, stores snapshots as bare tree objects (no commits, hooks or signing), and ignores the system and global Git config (no hooks, filters or fsmonitor). A restore only touches paths that differ, never files the snapshot doesn't hold (ignored, over 25 MB, or untracked). It must never write objects or refs into the project's own repository.
-
-## Usage ledger
-
-`worker/src/usage.ts` instruments every model runtime and emits `usage_record`; `src-tauri/src/usage.rs` validates and appends it to `usage/v1/`. The Rust `UsageRecord` uses `deny_unknown_fields`, so a new field lands in both at once. The format is a published contract that TokenTrail reads ([wackcode-usage-v1.md](wackcode-usage-v1.md)): changes are additive, and records never carry prompts, responses, titles, URLs or credentials.
+- **`app.rs`** (`AppState`) owns the engine's `Store`, what is selected, and a `ChatSession` for every chat opened since launch; every change goes through its methods. **`chat.rs`** (`ChatSession`) is one chat's live state: its conversation, transcript items, composer and the run on Tokio, with runs numbered so a finished run's task can never touch the next one.
+- **`actions.rs`** lists what the user can do as GPUI actions; `shell.rs` handles them by calling `AppState`, so views hold no handle on the app and gallery scenes stay inert.
+- **`conversation.rs`** folds saved history and live events into turns; **`work.rs`** turns those into the rows the transcript draws (prose between steps, each run of steps settling to one sentence, `commit.rs`'s milestone rows, `changes_card.rs`'s per-turn Changes card); all are pure and tested.
+- **`panes/`** is the pane system: `layout.rs` (each chat's two docks as a tree of weighted splits and tab stacks) and `solve.rs` (window size + tree → rectangles) are pure and property-tested: everything tiles exactly, the transcript never drops below 420 × 240 at any window the app allows, and the sidebar steps aside before a dock is clamped. `dock.rs` draws the result; `changes.rs`, `terminal.rs`, `run.rs`, `tasks.rs`, `agents.rs` and `browser.rs` are the panes. The Browser pane draws a placeholder; the page itself is a native view the engine places over it. Each chat owns its panes (`ChatPanes`), so they outlast switching chats, and its layout is saved to `state.json`.
+- **The Canvas pane** (`panes/canvas/`, ⌘⇧K): a board of pictures in GPUI, never live pages, so panning and zooming never wait on Chromium; Play makes one artboard a live page, Present shows pictures over the whole window, export saves PNG, standalone HTML or PDF. Tweaks (`tweaks.rs`) move the agent's levers with no model call; the Comment tool (`comments.rs`) pins comments to elements from a picture's element map. Each turn that changed a canvas gets a card under its log (`canvas_card.rs`).
+- **Terminals** run in the engine (`wack-core/terminal.rs`, on `alacritty_terminal`): a login shell in the project folder, its screen handed to the UI as a plain `Snapshot`. The UI paints the grid itself, with the ANSI colours as theme tokens. Text arrives through the input method (so dead keys and IMEs compose), a program that asks for the mouse gets it in the form it asked for (`grid::mouse_report`), and ⌘-click opens a web address or OSC 8 link (`Terminal::link_at`).
+- **The window** (`shell.rs`, `window_state.rs`) is a frame around panes: the sidebar, the *stage* holding the screen (a chat's transcript and bottom dock, a new chat, Settings), and, while a chat's right dock shows, the side panel beside it. The chat tabs sit in one glass tray across the title strip, the open one marked by a bead that slides between tabs (`motion::Bead`). Every edge keeps an 8-point gutter; the pane solver works in the frame's inner space, so its guarantees hold. The window remembers its last normal-mode size, position and display UUID across launches.
+- **Appearance** is kept by the engine (`wack-core/appearance.rs`: light or dark, one of ten fixed themes, and a library of backdrop pictures) and turned into the theme by `theme::apply`. `backdrop.rs` draws the picture behind the whole window and `glass.rs` makes the panes thin, vibrant glass over it; the new-chat and welcome screens show it clear instead, fading to the glass when a chat opens. Text stays readable over the picture (`theme.rs`, `Theme::glass`); the user's dim is never overridden.
+- **Planning in the window**: the composer's Build | Plan toggle (⇧Tab cycles Build, Plan, Ultra Plan) sets `Chat::mode`, the truth between runs; `conversation.rs` folds the session's `plan` and `todo` state, so everything reads the same after a relaunch. The composer's Send wears a ring of how full the context is; hovering it opens the context popover (`wack-agent/src/context.rs`), and a tab on the card holds a segment for each thing worth saying (elapsed time, todo count, a Team's crew, commands running, changed files, ⌘B). The question card (`question.rs`) comes first while it is open. Attachments (`attachments.rs`) accept pictures and UTF-8 text files, the latter folding into an `<attached-files>` tail the transcript shows as expandable chips. The plan card (`plan_card.rs`) is the transcript's hero item; only the plan still awaiting review has actions. Ultra's look (`ultra.rs`) is a fixed prism in the theme, never the accent.
+- **A chat's title and menu** (`context_menu.rs`): Rename (a title, a tab or a sidebar row), Reveal in Finder (or the scratchpad), Reveal chat file, Copy path, Close tab and Archive.
+- **Rewinding, editing and retrying** (`rewind.rs` draws it, `wack-core/rewind.rs` and `checkpoints.rs` do it): under each of the user's messages, Copy, Edit, Rewind and, on the latest, Retry; a rewind puts the message's words back in the composer and leaves an Undo row at the transcript's end. Before each message the user sends, the run snapshots the chat's folder into `v3/checkpoints/<chat>/`, and a restore never writes over what the snapshot does not hold. Only while the chat is idle; nothing runs while a rewind writes the chat's file. Forking stays cut.
+- **Two areas, Code and Chat** (`AppState::area`, ⌥⌘1 / ⌥⌘2, each area parking its own selection and tabs): the Chat area's chats draw as a messenger (`chat_transcript.rs`, over the same `conversation.rs` fold): time dividers, bubbles, activity chips that fold, the scratchpad files a reply wrote, typing moods and a jump-to-latest pill. Sidebar search and the Archived view serve both areas.
+- **Pictures on the GPU** (`kept_images.rs`): GPUI keeps a painted picture's texture until `drop_image`, so every cache of decoded pictures releases what it evicts, and pictures loaded by path that come and go (canvas renders, backdrop files) load through bounded caches rather than GPUI's keep-everything one.
+- **Motion** is in one place, `motion.rs`, and everything follows macOS's Reduce Motion, read at launch and whenever the window comes forward: arrivals on a critically damped spring, dock panes sliding in from their edge, the tab bead stretching to the next tab, the composer's lift and glint, and each Settings section's own little animated picture (`stage.rs`), which plays its story three times then holds still.

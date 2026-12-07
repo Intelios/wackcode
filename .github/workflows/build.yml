@@ -25,7 +25,7 @@ env:
 jobs:
   build:
     if: github.event_name == 'workflow_dispatch' || contains(github.event.release.body, '<!-- build -->')
-    runs-on: macos-latest
+    runs-on: macos-26
 
     steps:
       - name: Checkout release tag
@@ -33,31 +33,19 @@ jobs:
         with:
           ref: ${{ env.TAG }}
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v5
-        with:
-          node-version: 24
-          # Its automatic cache looks for pnpm, which isn't installed until the next step.
-          package-manager-cache: false
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+      # The build script downloads the CEF version pinned in Cargo.lock into target/cef.
+      - name: Download CEF
+        run: cargo build -p cef-dll-sys
 
-      - name: Build app
-        run: pnpm build:desktop
-
-      # Tauri's own dmg would be packed before scripts/sign-runtime.mjs
-      # re-signs the bundled Node, so the image is made from the final app.
+      - name: Build and bundle app
+        run: cargo xtask bundle
       - name: Package disk image
         run: |
           staging=$(mktemp -d)
-          ditto src-tauri/target/release/bundle/macos/WackCode.app "$staging/WackCode.app"
+          ditto target/release/WackCode.app "$staging/WackCode.app"
           ln -s /Applications "$staging/Applications"
           for attempt in 1 2 3; do
             hdiutil create -volname WackCode -srcfolder "$staging" -format UDZO -ov "WackCode-$TAG-macos.dmg" && break

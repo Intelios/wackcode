@@ -9,6 +9,8 @@
 //!   tier it started on.
 //! - `model` picks the tier (`lead` or `crew`) and `files` names what the child owns. Both are in
 //!   the schema whether or not the chat's Team is on, so the tool list never changes with it.
+//!   `lead` can't move a role that makes no edits off a cheaper default: it runs on the model
+//!   its role names.
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -65,6 +67,19 @@ impl Shared {
             ModelPref::Helper => Tier::Crew,
             ModelPref::Chat => Tier::Lead,
         }
+    }
+
+    /// The tier a call gets: what it asked, but `lead` can't move a role that makes no edits off
+    /// a cheaper default.
+    fn tier_for(&self, def: &AgentDef, requested: Option<Tier>) -> Result<Tier, String> {
+        let default = self.default_tier(def);
+        if requested == Some(Tier::Lead) && !def.edits() && default == Tier::Crew {
+            return Err(format!(
+                "{} makes no edits, so it runs on the cheaper model its role names, not yours. Leave out model. If part of the task needs your judgment, do that part yourself after its report.",
+                def.name
+            ));
+        }
+        Ok(requested.unwrap_or(default))
     }
 
     /// The model a tier runs on. The crew is Team's crew, else the helper, else the chat's own.
@@ -220,10 +235,10 @@ impl Tool for AgentTool {
                     "agent": { "type": "string", "enum": names, "description": "Which agent to start. Not needed with with_conversation." },
                     "description": { "type": "string", "description": "A short label for the task, three to five words, shown to the user." },
                     "prompt": { "type": "string", "description": "The complete brief: the goal, the context and paths it needs, and the report you want back. A fresh agent sees nothing else. With with_conversation, a directive: what to do now." },
-                    "model": { "type": "string", "enum": ["lead", "crew"], "description": "Which model runs it. lead: your own, for hard or judgment-heavy work and reviews. crew: the cheaper model beside yours, for well-specified work. Leave it out for the role's own." },
+                    "model": { "type": "string", "enum": ["lead", "crew"], "description": "Which model runs a role that edits files. lead: your own, for hard or judgment-heavy changes. crew: the cheaper model beside yours, for well-specified work. Roles that make no edits always run on their own model. Leave it out for the role's own." },
                     "files": { "type": "array", "items": { "type": "string" }, "description": "The files (or folders) this agent owns: the ones it may change. Shown to the user and to agents working beside it. Give agents working at the same time separate files." },
                     "background": { "type": "boolean", "description": "Return at once and let the agent work while you do other things. Its report arrives as a message when it ends. Leave this out when your next step needs the report." },
-                    "with_conversation": { "type": "boolean", "description": "Start the agent from a copy of this conversation instead of a fresh context, with your tools and model: for a side task that needs what you already know, whose working you don't need to keep. Cheaper than briefing a fresh agent when the context is large." }
+                    "with_conversation": { "type": "boolean", "description": "Start the agent from a copy of this conversation instead of a fresh context: it runs on your model, at your cost, with your context. For a side task that needs what you already know and whose working you don't need to keep, not for searching or reading widely (send that to explore)." }
                 },
                 "required": ["description", "prompt"],
                 "additionalProperties": false
@@ -258,7 +273,7 @@ impl Tool for AgentTool {
         } else {
             let def = shared.role(str_input(&input, "agent"))?.clone();
             shared.check_planning(&def)?;
-            let tier = requested.unwrap_or_else(|| shared.default_tier(&def));
+            let tier = shared.tier_for(&def, requested)?;
             (def, shared.model(tier), tier)
         };
         shared.spend()?;

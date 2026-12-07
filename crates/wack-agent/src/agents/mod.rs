@@ -18,7 +18,8 @@
 //!   them.
 //! - **Tiers** ([`Tier`]): a child runs on the lead's model (the chat's own) or the crew's (the
 //!   chat's Team crew, else Settings › Sub-agents' helper). A child keeps its tier through every
-//!   round, so a follow-up never moves it to another model.
+//!   round, so a follow-up never moves it to another model. A role that makes no edits can't be
+//!   moved to the lead's model off a cheaper default: it always runs where its file puts it.
 //!
 //! Invariants:
 //! - A child's report reaches its parent exactly once. Whether it is the waiting call's result or

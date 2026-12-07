@@ -2,7 +2,7 @@
 //! model is told about the `agent` tool. Ideas come from version 2's sub-agent prompts and from
 //! what makes delegation work well; the text is WackCode's own.
 
-use super::definition::AgentDef;
+use super::definition::{AgentDef, ModelPref};
 
 /// Every child's core prompt, before its role's own.
 pub const CHILD_PROMPT: &str = "You are a sub-agent working inside WackCode, a desktop coding app for macOS. Another agent, working with the user, has handed you one task. You work in the same project folder it does, with your own fresh context and the tools listed later in this prompt.
@@ -33,7 +33,11 @@ pub const AGENT_HINT: &str = "Hand a self-contained task to a sub-agent with its
 pub fn agent_description(agents: &[AgentDef]) -> String {
     let roster: Vec<String> = agents
         .iter()
-        .map(|agent| format!("- {} ({}): {}", agent.name, if agent.edits() { "edits files" } else { "no edits" }, agent.description))
+        .map(|agent| {
+            let edits = if agent.edits() { "edits files" } else { "no edits" };
+            let model = match agent.model { ModelPref::Helper => "the helper model", ModelPref::Chat => "your model" };
+            format!("- {} ({}, runs on {}): {}", agent.name, edits, model, agent.description)
+        })
         .collect();
     format!(
         "Start a sub-agent: a separate agent with its own fresh context window, working in this same project folder. It sees only the brief you give it, works on its own with its own tools, and returns its final report as this tool's result. The user doesn't see that report: tell them what matters.
@@ -49,7 +53,7 @@ pub fn when_guideline(on_request: bool) -> String {
     if on_request {
         "Use `agent` only when the user asks for sub-agents, delegation or parallel agents, or names one of the agents. Otherwise do the work yourself.".to_string()
     } else {
-        "Use `agent` when delegating pays for itself: a search or investigation across many files whose details you don't need to keep, independent pieces of work that can run at the same time, or a second look at a change that isn't anchored on your own reading. Do it yourself when it's a few tool calls or you already know the file: a sub-agent costs extra model usage, and its report loses detail.".to_string()
+        "Use `agent` when delegating pays for itself: a search or investigation across many files whose details you don't need to keep, independent pieces of work that can run at the same time, or a second look at a change that isn't anchored on your own reading. Searches and investigations across many files go to `explore` (it runs on the cheaper model), not to `general` or a copy of this conversation. Do it yourself when it's a few tool calls or you already know the file: a sub-agent costs extra model usage, and its report loses detail.".to_string()
     }
 }
 
@@ -63,7 +67,7 @@ pub fn guidelines(on_request: bool) -> Vec<String> {
         "A sub-agent's report describes what it believes it did. Check claims that matter (read the diff, run the test) before you rely on them or pass them on.".to_string(),
         "To run agents at the same time, start them in one reply. Set `background` when you have other work to do meanwhile: the call returns at once and the agent's report arrives as a message when it finishes. Never poll, sleep or guess an agent's result; if the user asks, say it's still working.".to_string(),
         "Give agents that edit files separate files from each other and from your own work, and name them in `files`; don't redo work you delegated.".to_string(),
-        "`model` picks who runs the task: `lead` (your model) for hard or judgment-heavy work and reviews, `crew` (the cheaper model) for well-specified work. Leave it out to use the role's own.".to_string(),
+        "`model` matters only for roles that edit files: `lead` (your model) for hard, judgment-heavy changes, `crew` (the cheaper model) for well-specified ones. Roles that make no edits always run on their own model; leave `model` out for them.".to_string(),
     ]
 }
 
@@ -75,8 +79,8 @@ mod tests {
     #[test]
     fn the_description_lists_each_role_and_what_it_may_do() {
         let text = agent_description(&builtins());
-        assert!(text.contains("- explore (no edits): Finds code"));
-        assert!(text.contains("- general (edits files): "));
+        assert!(text.contains("- explore (no edits, runs on the helper model): Finds code"));
+        assert!(text.contains("- general (edits files, runs on your model): "));
         assert!(guidelines(true)[0].contains("only when the user asks"));
         assert!(guidelines(false)[0].contains("pays for itself"));
     }

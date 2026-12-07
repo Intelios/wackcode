@@ -2,7 +2,8 @@
 //!
 //! - **On is a crew.** The engine resolves the chat's crew into [`super::AgentsSetup::crew`];
 //!   while it is set, roles run on the tier their file names for Team (`team: lead|crew`, crew by
-//!   default), and the `agent` call's `model` overrides it.
+//!   default), and the `agent` call's `model` can move a role that edits to either model; roles
+//!   that make no edits stay where their file puts them.
 //! - **The contract is a note**, tagged `team:on` or `team:off`, never part of the system prompt:
 //!   the instructions and tool list are byte-identical with Team on or off, so switching never
 //!   breaks the prompt cache. It is sent whenever the latest team note the model can still see
@@ -84,7 +85,7 @@ impl TeamFeature {
         let (lead, crew) = self.on.as_ref()?;
         let body = self.prompt.as_deref().unwrap_or(TEAM_PROMPT);
         Some(format!(
-            "{TEAM_MARKER}\nTeam is on. You lead, on {lead}; your crew runs on {crew}. Each role runs on the crew or on your model as its file says (review runs on yours), and the `agent` call's `model` overrides it.\n\n{body}"
+            "{TEAM_MARKER}\nTeam is on. You lead, on {lead}; your crew runs on {crew}. Each role runs on the crew or on your model as its file says (review runs on yours), and the `agent` call's `model` can move a role that edits to either model; roles that make no edits stay where their file puts them.\n\n{body}"
         ))
     }
 }

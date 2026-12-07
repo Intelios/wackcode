@@ -887,6 +887,45 @@ async fn outside_a_team_the_crew_is_the_helper_and_roles_keep_their_own_models()
 }
 
 #[tokio::test]
+async fn a_role_that_makes_no_edits_cant_be_moved_to_the_leads_model() {
+    // Outside Team, explore and review default to the helper.
+    let child = ScriptedProvider::new([say("explored"), say("built")]);
+    let mut parent = team_parent(
+        vec![
+            task("p1", "explore", json!({ "model": "lead" })),
+            task("p2", "review", json!({ "model": "lead" })),
+            task("p3", "explore", json!({ "model": "crew" })),
+            task("p4", "general", json!({ "model": "lead" })),
+            say("ok"),
+        ],
+        child.clone(),
+        false,
+    );
+    parent.run("Go", &Control::new()).await.unwrap();
+    let results = parent.results();
+    assert!(results[0].1 && results[0].0.contains("makes no edits"), "{:?}", results[0]);
+    assert!(results[1].1 && results[1].0.contains("makes no edits"), "{:?}", results[1]);
+    let models: Vec<String> = child.requests().iter().map(|request| request.model.clone()).collect();
+    assert_eq!(models, ["helper-model", "chat-model"]);
+    assert_eq!(parent.agents.list().len(), 2);
+
+    // In Team, review already defaults to the lead, so model: "lead" is no upgrade.
+    let child = ScriptedProvider::new([say("reviewed")]);
+    let mut parent = team_parent(
+        vec![task("p1", "explore", json!({ "model": "lead" })), task("p2", "review", json!({ "model": "lead" })), say("ok")],
+        child.clone(),
+        true,
+    );
+    parent.run("Go", &Control::new()).await.unwrap();
+    let results = parent.results();
+    assert!(results[0].1 && results[0].0.contains("makes no edits"), "{:?}", results[0]);
+    assert!(!results[1].1, "{:?}", results[1]);
+    let models: Vec<String> = child.requests().iter().map(|request| request.model.clone()).collect();
+    assert_eq!(models, ["chat-model"]);
+    assert_eq!(parent.agents.list().len(), 1);
+}
+
+#[tokio::test]
 async fn a_crew_worker_stays_on_the_crew_for_another_round_and_a_copy_refuses_the_crew() {
     let child = ScriptedProvider::new([say("First round."), say("Second round.")]);
     let mut parent = team_parent(

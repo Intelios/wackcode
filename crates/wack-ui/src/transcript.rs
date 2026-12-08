@@ -1072,16 +1072,27 @@ fn named_label(key: &SharedString, label: &SharedString, theme: &Theme) -> AnyEl
         .into_any_element()
 }
 
+/// Flattens line breaks onto one line: GPUI honours hard `\n` breaks even under `.truncate()`,
+/// so a multi-line string inside a fixed-height row would grow vertically and overlap its
+/// neighbours.
+fn single_line(text: &SharedString) -> SharedString {
+    if !text.contains(crate::work::LINE_BREAKS) {
+        return text.clone();
+    }
+    text.split_whitespace().collect::<Vec<_>>().join(" ").into()
+}
+
 /// [`fold_line`], with what [`LineExtras`] carries after the words: the thumbnails of the
 /// pictures it read and the lines its edits changed. Its words come in when they were named a
 /// moment ago.
 fn fold_line_with(key: &SharedString, label: &SharedString, open: bool, extras: LineExtras, theme: &Theme, handlers: &Handlers) -> AnyElement {
     let LineExtras { pictures, named, lines } = extras;
+    let label = single_line(label);
     let thumbs = (!pictures.is_empty()).then(|| crate::pictures::Thumbs { pictures, key: format!("{key}-line-thumbs").into() });
     let counts = lines.and_then(|(added, removed)| line_counts(added, removed, Type::WorkLine, theme));
     let words = match named {
-        Some(_) => named_label(key, label, theme),
-        None => div().min_w_0().truncate().child(label.clone()).into_any_element(),
+        Some(_) => named_label(key, &label, theme),
+        None => div().min_w_0().truncate().child(label).into_any_element(),
     };
     let toggle = handlers.toggle.clone();
     let id = key.clone();
@@ -1124,19 +1135,22 @@ fn live_line(work: &Work, doing: &Doing, theme: &Theme, handlers: &Handlers) -> 
     let toggle = handlers.toggle.clone();
     let key = work.key.clone();
     let (hover, bright, base) = (theme.hover, theme.text, theme.text_dim);
-    let shining = |words: &SharedString| crate::motion::shining_text(id.clone(), words.clone(), base, theme.accent_text, handlers.still);
+    let shining = |words: &SharedString| crate::motion::shining_text(id.clone(), single_line(words), base, theme.accent_text, handlers.still);
     let faint = |text: SharedString| div().flex_none().typography(Type::Meta).text_color(theme.text_faint).child(text).into_any_element();
     let (words, after): (AnyElement, Option<AnyElement>) = match doing {
         Doing::Starting => (shining(&"Working".into()), None),
         Doing::Step { words, command: true, clock } => (
-            crate::motion::sweeping_text(id.clone(), words.clone(), (0., 1.), base, theme.accent_text, handlers.still),
+            crate::motion::sweeping_text(id.clone(), single_line(words), (0., 1.), base, theme.accent_text, handlers.still),
             clock.clone().map(|time| command_clock(time, theme)),
         ),
         Doing::Step { words, command: false, clock } => (shining(words), clock.clone().map(faint)),
-        Doing::Summary(summary) => match work.named.filter(|at| at.elapsed() < NAMED && !handlers.still) {
-            Some(_) => (named_label(&work.key, summary, theme), None),
-            None => (shining(summary), None),
-        },
+        Doing::Summary(summary) => {
+            let summary = single_line(summary);
+            match work.named.filter(|at| at.elapsed() < NAMED && !handlers.still) {
+                Some(_) => (named_label(&work.key, &summary, theme), None),
+                None => (shining(&summary), None),
+            }
+        }
         Doing::Thinking { started, at } => {
             // Counting while the model thinks; held past the thought's end, stopped at `at`.
             let clock = |started: u64| match work.thinking {
@@ -1422,7 +1436,9 @@ fn log_row(row: &WorkRow, live: bool, theme: &Theme, handlers: &Handlers) -> Any
     // Its words in the tense of where it is, as Claude Desktop says them: "Running the test
     // suite", then "Ran the test suite".
     let shown = match &row.target {
-        Target::Words(text) if described => Target::Words(crate::work::described_words(text, running).into()),
+        Target::Words(text) if described => Target::Words(single_line(&crate::work::described_words(text, running).into())),
+        Target::Words(text) => Target::Words(single_line(text)),
+        Target::Code(text) => Target::Code(single_line(text)),
         target => target.clone(),
     };
     let present_verb = crate::work::present(&row.verb);
@@ -1469,7 +1485,7 @@ fn log_row(row: &WorkRow, live: bool, theme: &Theme, handlers: &Handlers) -> Any
         Target::Words(text) => div().min_w_0().truncate().typography(Type::Step).text_color(theme.text).child(text.clone()).into_any_element(),
         Target::Note(..) | Target::Thought(_) | Target::Stream(_) => div().into_any_element(),
     };
-    let small = |text: SharedString, colour: Hsla| div().flex_none().typography(Type::Meta).text_color(colour).child(text);
+    let small = |text: SharedString, colour: Hsla| div().flex_none().typography(Type::Meta).text_color(colour).child(single_line(&text));
     let meta: Option<AnyElement> = match &row.meta {
         Meta::None | Meta::Running => None,
         Meta::Note(text) => Some(small(text.clone(), theme.text_faint).into_any_element()),
@@ -1728,7 +1744,7 @@ pub fn agent_row(key: &SharedString, agent: &AgentLine, theme: &Theme) -> AnyEle
                         .gap(px(8.))
                         .child(div().flex_none().typography(Type::StepStrong).text_color(theme.text_soft).child(agent.role.clone()))
                         .children(agent.tier.map(|tier| tier_chip(tier, theme)))
-                        .child(div().flex_1().min_w_0().truncate().typography(Type::Step).text_color(theme.text_dim).child(agent.task.clone()))
+                        .child(div().flex_1().min_w_0().truncate().typography(Type::Step).text_color(theme.text_dim).child(single_line(&agent.task)))
                         .when(!agent.id.is_empty(), |line| {
                             line.child(div().flex_none().typography(Type::Meta).font_family(MONO_FONT).text_color(theme.text_faint).child(agent.id.clone()))
                         })
@@ -1736,7 +1752,7 @@ pub fn agent_row(key: &SharedString, agent: &AgentLine, theme: &Theme) -> AnyEle
                         .when(!agent.id.is_empty(), |line| line.child(Icon::ChevronRight.view(px(11.), theme.text_faint))),
                 )
                 .when(!agent.words.is_empty(), |text| {
-                    text.child(div().truncate().typography(Type::Meta).text_color(theme.text_faint).child(agent.words.clone()))
+                    text.child(div().truncate().typography(Type::Meta).text_color(theme.text_faint).child(single_line(&agent.words)))
                 })
                 .when(!agent.files.is_empty(), |text| {
                     text.child(
@@ -1745,7 +1761,7 @@ pub fn agent_row(key: &SharedString, agent: &AgentLine, theme: &Theme) -> AnyEle
                             .items_center()
                             .gap(px(5.))
                             .child(Icon::File.view(px(10.), theme.text_faint))
-                            .child(div().flex_1().min_w_0().truncate().typography(Type::Meta).font_family(MONO_FONT).text_color(theme.text_dim).child(agent.files.clone()))
+                            .child(div().flex_1().min_w_0().truncate().typography(Type::Meta).font_family(MONO_FONT).text_color(theme.text_dim).child(single_line(&agent.files)))
                             .tag("agent-files"),
                     )
                 }),
@@ -2479,5 +2495,13 @@ mod tests {
         let accents = "é".repeat(10);
         let at = reveal_step(&accents, 0, 1);
         assert!(accents.is_char_boundary(at) && at == 4, "two letters, four bytes");
+    }
+
+    #[test]
+    fn single_line_flattens_line_breaks_without_touching_plain_lines() {
+        let plain: SharedString = "Evaluated document.title".into();
+        assert_eq!(single_line(&plain), plain);
+        let multiline: SharedString = "(async () => {\n  const seq = [];\r\n  window.addEventListener(\"…".into();
+        assert_eq!(single_line(&multiline).as_ref(), "(async () => { const seq = []; window.addEventListener(\"…");
     }
 }

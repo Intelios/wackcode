@@ -1247,6 +1247,25 @@ fn collapse_spaces(text: &str) -> String {
     out
 }
 
+/// Characters that force a hard line break even inside a `.truncate()` single-line row.
+pub(crate) const LINE_BREAKS: [char; 7] = ['\n', '\r', '\u{000B}', '\u{000C}', '\u{0085}', '\u{2028}', '\u{2029}'];
+
+/// Flattens line breaks (and surrounding indentation) onto one line so a single-line row never
+/// breaks onto multiple lines and overflows its fixed height.
+fn one_line(text: &str) -> String {
+    if !text.contains(LINE_BREAKS) {
+        return text.to_string();
+    }
+    collapse_spaces(text)
+}
+
+fn one_line_shared(text: SharedString) -> SharedString {
+    if !text.contains(LINE_BREAKS) {
+        return text;
+    }
+    collapse_spaces(&text).into()
+}
+
 /// The last `max` characters of `text`, in O(max) from the end.
 fn last_chars(text: &str, max: usize) -> String {
     if max == 0 {
@@ -2026,6 +2045,17 @@ pub fn tool_row(tool: &ToolStep, cwd: &Path, live: bool) -> WorkRow {
             _ => (success_meta.map(|text| Meta::Note(text.into())).unwrap_or(Meta::None), detail),
         },
     };
+    let target = match target {
+        Target::Code(text) => Target::Code(one_line_shared(text)),
+        Target::Words(text) => Target::Words(one_line_shared(text)),
+        other => other,
+    };
+    let meta = match meta {
+        Meta::Note(text) => Meta::Note(one_line_shared(text)),
+        Meta::Success(text) => Meta::Success(one_line_shared(text)),
+        Meta::Failed(text) => Meta::Failed(one_line_shared(text)),
+        other => other,
+    };
     WorkRow { key: tool.id.clone().into(), verb: verb.to_string().into(), target, meta, detail, open: false, agent: None, pictures: result.map(|result| result.pictures.clone()).unwrap_or_default() }
 }
 
@@ -2122,7 +2152,7 @@ pub const COMPUTER_VERBS: [&str; 9] = ["Surveyed", "Launched", "Inspected", "Saw
 
 /// A computer tool call in words: its verb, and the app with what was done there.
 fn computer_words(name: &str, input: Option<&Value>) -> (&'static str, String) {
-    let field = |key: &str| input.and_then(|input| input.get(key)).and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
+    let field = |key: &str| input.and_then(|input| input.get(key)).and_then(Value::as_str).map(collapse_spaces).unwrap_or_default();
     let short = |text: String, limit: usize| if text.chars().count() > limit { format!("{}…", text.chars().take(limit).collect::<String>()) } else { text };
     let app = short(field("app"), 40);
     let count = |key: &str| input.and_then(|input| input.get(key)).and_then(Value::as_array).map_or(0, Vec::len);
@@ -2143,8 +2173,9 @@ fn computer_words(name: &str, input: Option<&Value>) -> (&'static str, String) {
                 .and_then(|input| input.get("steps"))
                 .and_then(Value::as_array)
                 .and_then(|steps| steps.iter().find_map(|step| step.get("input").and_then(|input| input.get("app")).and_then(Value::as_str)))
-                .unwrap_or("the Mac")
-                .to_string();
+                .map(collapse_spaces)
+                .filter(|app| !app.is_empty())
+                .unwrap_or_else(|| "the Mac".to_string());
             ("Chained", format!("{} · {}", short(first, 40), plural(count("steps"), "step", "steps")))
         }
         _ => {
@@ -2166,7 +2197,7 @@ pub const BROWSER_VERBS: [&str; 25] = [
 
 /// A browser tool call in words: its verb and what it acted on.
 fn browser_words(name: &str, input: Option<&Value>) -> (&'static str, String) {
-    let field = |key: &str| input.and_then(|input| input.get(key)).and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
+    let field = |key: &str| input.and_then(|input| input.get(key)).and_then(Value::as_str).map(collapse_spaces).unwrap_or_default();
     let number = |key: &str| input.and_then(|input| input.get(key)).and_then(Value::as_f64);
     let short = |text: String, limit: usize| if text.chars().count() > limit { format!("{}…", text.chars().take(limit).collect::<String>()) } else { text };
     // An address has no spaces to wrap at, so a long one is cut rather than broken mid-word.
@@ -2411,9 +2442,9 @@ fn agent_row(tool: &ToolStep, info: Option<&AgentInfo>, live: bool, now: u64) ->
         .unwrap_or_else(|| if copy { "copy".into() } else { "agent".into() });
     let task = match tool.name.as_str() {
         AGENT_MESSAGE => given("message").map(|text| first_line(&text)),
-        _ => given("description"),
+        _ => given("description").map(|text| one_line(&text)),
     }
-    .or_else(|| info.map(|info| info.description.clone()))
+    .or_else(|| info.map(|info| one_line(&info.description)))
     .unwrap_or_default();
     let id = info
         .map(|info| info.id.clone())
@@ -2456,7 +2487,7 @@ pub fn agent_line(info: &AgentInfo, now: u64) -> AgentLine {
     AgentLine {
         id: info.id.clone().into(),
         role: role_name(&info.role).into(),
-        task: info.description.clone().into(),
+        task: one_line(&info.description).into(),
         state: agent_state(info),
         words: live_words(info, now).into(),
         round: info.round,
@@ -2637,6 +2668,38 @@ mod tests {
         }
         let long = format!("https://example.com/{}", "a".repeat(80));
         assert_eq!(words("browser_navigate", json!({ "url": long })).1.chars().count(), 49);
+    }
+
+    #[test]
+    fn multiline_tool_inputs_flatten_onto_one_line() {
+        let script = "(async () => {\n  const seq = [];\n  window.addEventListener(\"click\", () => seq.push(\"click\"));\n})()";
+        let (verb, target) = browser_words("browser_eval", Some(&json!({ "expression": script })));
+        assert_eq!(verb, "Evaluated");
+        assert!(!target.contains(['\n', '\r']), "eval preview stays single-line: {target:?}");
+        assert_eq!(target, "(async () => { const seq = []; window.addEventListener(\"clic…");
+
+        let (_, typed) = browser_words("browser_act", Some(&json!({ "action": "type", "text": "first\n  second" })));
+        assert_eq!(typed, "“first second”");
+
+        let (_, summary) = computer_words("computer_act", Some(&json!({ "app": "Notes", "summary": "Write\n  heading" })));
+        assert_eq!(summary, "Notes · Write heading");
+
+        let mut conversation = Conversation::default();
+        conversation.send("Check events", 0);
+        conversation.apply(&wack_core::Event::ToolCall { id: "e1".into(), name: "browser_eval".into(), input: json!({ "expression": script }) }, 1);
+        conversation.apply(&wack_core::Event::ToolCall { id: "b1".into(), name: "bash".into(), input: json!({ "command": "echo hi", "description": "Run\n  check" }) }, 2);
+        conversation.apply(&wack_core::Event::ToolCall { id: "g1".into(), name: "grep".into(), input: json!({ "pattern": "foo\nbar" }) }, 3);
+        let built = items(&conversation, Path::new("/"), &HashSet::new(), 4, &mut ReplyCache::default());
+        let rows = built.iter().find_map(|item| if let Item::Work(work) = item { Some(work.rows.clone()) } else { None }).expect("a work log");
+        for row in &rows {
+            if let Target::Words(text) | Target::Code(text) = &row.target {
+                assert!(!text.contains(['\n', '\r']), "row target stays single-line: {text:?}");
+            }
+        }
+        assert!(matches!(&rows[1].target, Target::Words(text) if text.as_ref() == "Run check"));
+        assert!(matches!(&rows[2].target, Target::Words(text) if text.as_ref() == "“foo bar”"));
+        let live = activity(&rows[..1]).expect("running eval");
+        assert!(!live.contains(['\n', '\r']), "live activity stays single-line: {live:?}");
     }
 
     #[test]

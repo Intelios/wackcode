@@ -1203,9 +1203,17 @@ pub fn browser_turn() -> Vec<Item> {
     call(&mut conversation, "b-4", "browser_fill", json!({ "fields": [{ "ref": "ref_3", "value": "test@example.com" }, { "ref": "ref_4", "value": "x" }] }), Some("Filled 2 fields."), now);
     call(&mut conversation, "b-5", "browser_act", json!({ "action": "click", "ref": "ref_7" }), Some("Clicked ref_7. A new page loaded: refs from earlier snapshots are gone."), now);
     call(&mut conversation, "b-6", "browser_wait", json!({ "text": "Welcome" }), Some("“Welcome” is on the page."), now);
-    call(&mut conversation, "b-7", "browser_screenshot", json!({}), Some("A 1280×800 screenshot."), now);
-    call(&mut conversation, "b-8", "browser_console", json!({ "errors_only": true }), None, now);
-    items(&conversation, &[], now)
+    call(
+        &mut conversation,
+        "b-7",
+        "browser_eval",
+        json!({ "expression": "(async () => {\n  const seq = [];\n  window.addEventListener(\"click\", () => seq.push(\"click\"));\n  return seq;\n})()" }),
+        Some("[]"),
+        now,
+    );
+    call(&mut conversation, "b-8", "browser_screenshot", json!({}), Some("A 1280×800 screenshot."), now);
+    call(&mut conversation, "b-9", "browser_console", json!({ "errors_only": true }), None, now);
+    open_live(&conversation, &[], now)
 }
 
 /// The agent working in Calculator: each step as the app and its summary, the last still running.

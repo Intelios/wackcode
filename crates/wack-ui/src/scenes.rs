@@ -536,6 +536,12 @@ pub fn all() -> Vec<Scene> {
             build: |_, cx| chat_scene(fixtures::thinking_turn(&[]), cx),
         },
         Scene {
+            name: "chat-thinking-folded",
+            description: "The model thinking after a burst of calls, its group folded: the live line's \"Thinking\" and clock, then the thought's newest words running past into the caret.",
+            size: WINDOW,
+            build: |_, cx| chat_scene(fixtures::thinking_folded_turn(&[]), cx),
+        },
+        Scene {
             name: "chat-thinking-open",
             description: "A live thought opened: its body holds to the newest reasoning, at a capped height.",
             size: WINDOW,

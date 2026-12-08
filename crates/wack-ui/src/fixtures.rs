@@ -1058,6 +1058,19 @@ pub fn thinking_turn(open: &[&str]) -> Vec<Item> {
     items(&conversation, open, now)
 }
 
+/// A live turn that read two files then went on thinking with no words between: its group
+/// folded to the live line, "Thinking" and its clock with the thought's newest words running
+/// past after them.
+pub fn thinking_folded_turn(open: &[&str]) -> Vec<Item> {
+    let mut conversation = Conversation::default();
+    let now = START + 90_000;
+    conversation.send("In the Compare tab I'd like it to start with no models: you go there to compare two specific ones, so let me choose them.", now - 60_000);
+    started_call(&mut conversation, "t-1", "read", json!({ "path": format!("{CWD}/src/routes/compare/+page.svelte") }), Some(&"x\n".repeat(712)), now - 50_000);
+    started_call(&mut conversation, "t-2", "grep", json!({ "pattern": "loadCatalog", "path": "src" }), Some("a"), now - 48_000);
+    conversation.apply(&Event::Thinking(THINKING.into()), now - 34_000);
+    items(&conversation, open, now)
+}
+
 /// A finished turn that loaded a skill and read a file, both opened to what the agent read, then
 /// said what it found as a list.
 pub fn reads_turn(open: &[&str]) -> Vec<Item> {

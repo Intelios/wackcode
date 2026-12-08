@@ -21,7 +21,8 @@
 //! - Live, a group's line is the flocking working mark (`flock.rs`) and what it is doing now,
 //!   shining ([`Doing`], `work::now_doing`), never a bare "Working" once there is a step to name:
 //!   the step under way in the present tense ("Reading retry.rs"); between bursts of calls, the
-//!   step-summary model's live words for them; "Thinking" and its clock; else the newest step
+//!   step-summary model's live words for them; "Thinking" and its clock, the thought's newest
+//!   words running past after them as its own row's do; else the newest step
 //!   done ("Read retry.rs"). As Claude Desktop's does, it relabels in place while it is about
 //!   the same step ("Preparing a command", then "Running cargo test"), and another step's words
 //!   wait until its own have been up two seconds, so a step that came and went is passed over
@@ -1137,6 +1138,15 @@ fn live_line(work: &Work, doing: &Doing, theme: &Theme, handlers: &Handlers) -> 
     let (hover, bright, base) = (theme.hover, theme.text, theme.text_dim);
     let shining = |words: &SharedString| crate::motion::shining_text(id.clone(), single_line(words), base, theme.accent_text, handlers.still);
     let faint = |text: SharedString| div().flex_none().typography(Type::Meta).text_color(theme.text_faint).child(text).into_any_element();
+    // Folded while the model thinks, its newest words run past after the clock, as the thought's
+    // own row draws them open ([`thought_stream`]); held past the thought's end, they stop.
+    let stream = match doing {
+        Doing::Thinking { .. } if work.thinking => work.rows.iter().rev().find_map(|row| match &row.target {
+            Target::Stream(tail) if row.meta.running() && !tail.is_empty() => Some((row.key.clone(), tail.clone())),
+            _ => None,
+        }),
+        _ => None,
+    };
     let (words, after): (AnyElement, Option<AnyElement>) = match doing {
         Doing::Starting => (shining(&"Working".into()), None),
         Doing::Step { words, command: true, clock } => (
@@ -1180,11 +1190,16 @@ fn live_line(work: &Work, doing: &Doing, theme: &Theme, handlers: &Handlers) -> 
                 .cursor_pointer()
                 .typography(Type::WorkLine)
                 .text_color(base)
-                .hover(move |line| line.bg(hover).text_color(bright))
+                // The stream fills the line, so a wash behind all of it would be a bar: it brightens instead.
+                .map(|line| match stream.is_some() {
+                    true => line.flex_1().hover(move |line| line.text_color(bright)),
+                    false => line.hover(move |line| line.bg(hover).text_color(bright)),
+                })
                 .on_click(move |_, window, cx| toggle(key.clone(), window, cx))
                 .child(live_dot(&work.key, theme, handlers))
-                .child(div().min_w_0().truncate().child(words))
+                .child(div().min_w_0().when(stream.is_some(), |words| words.flex_none()).truncate().child(words))
                 .children(after)
+                .when_some(stream, |line, (row, tail)| line.child(thought_stream(&row, tail, Type::WorkLine, theme, handlers.still)))
                 .child(div().ml(px(-2.)).child(chevron_sized(&work.key, work.open, theme.text_faint, LINE_CHEVRON, handlers)))
                 .tag("work-line"),
         )

@@ -2957,6 +2957,7 @@ fn live_view(app: &AppState, cx: &App) -> (SidebarData, Screen, StripData) {
             name: project.name.clone().into(),
             chats,
             open: searching || app.is_open(&project.id),
+            active: app.project_active(&project.id),
             pinned: project.pinned,
         };
         if project.pinned {

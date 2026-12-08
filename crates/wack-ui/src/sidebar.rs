@@ -7,11 +7,11 @@
 //! answer.
 //!
 //! Round, like the rest of the frame: New chat is the one accent pill at the
-//! top, every row is a pill, and a project wears a round monogram, lit while it is open. An open
-//! project's chats hang from a dotted rail that drops from its monogram. Pinned projects come
-//! first under their own label. The selected chat is the only filled row, in the accent wash, so
-//! the eye finds it at once. A row's own controls (new chat, pin, remove) appear only while the
-//! pointer is over it.
+//! top, every row is a pill, and a project wears a round monogram, lit while one of its chats or
+//! new chats is open as a tab. An open project's chats hang from a dotted rail that drops from
+//! its monogram. Pinned projects come first under their own label. The selected chat is the only
+//! filled row, in the accent wash, so the eye finds it at once. A row's own controls (new chat,
+//! pin, remove) appear only while the pointer is over it.
 //!
 //! Under New chat, a search field filters the area on screen: every typed word must appear in a
 //! chat's title (or, in Code, its project's name), as version 2 searched ([`search_terms`],
@@ -128,7 +128,10 @@ pub struct ProjectRow {
     pub name: SharedString,
     /// Shown only when `open`.
     pub chats: Vec<ChatRow>,
+    /// Its chats are listed under it.
     pub open: bool,
+    /// One of its chats or new chats is open as a tab: its monogram is lit.
+    pub active: bool,
     pub pinned: bool,
 }
 
@@ -514,7 +517,7 @@ fn settings_row(theme: &Theme) -> impl IntoElement {
         .tag("settings")
 }
 
-/// A project's round monogram: its name's first letter, lit while the project is open.
+/// A project's round monogram: its name's first letter, lit while the project has a tab open.
 pub(crate) fn monogram(name: &str, lit: bool, theme: &Theme) -> impl IntoElement {
     let letter: String = name.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_default();
     div()
@@ -642,7 +645,7 @@ fn project_rows(project: ProjectRow, theme: &Theme) -> impl IntoElement {
         .gap(px(8.))
         .hover(|row| row.bg(theme.hover))
         .cursor_pointer().on_click(dispatch(ToggleProject { id: id.clone() }))
-        .child(monogram(&project.name, project.open || has_selection, theme))
+        .child(monogram(&project.name, project.active, theme))
         .child(
             div()
                 .flex_1()

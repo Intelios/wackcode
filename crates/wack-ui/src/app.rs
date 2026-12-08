@@ -1499,6 +1499,14 @@ impl AppState {
         self.open_projects.contains(project)
     }
 
+    /// Whether one of the project's chats is open as a tab, or one of its new chats is. This is
+    /// worked out from what is open now, never remembered: closing those tabs unlights the
+    /// project's monogram.
+    pub fn project_active(&self, project: &str) -> bool {
+        self.tabs.iter().any(|id| self.store.chat(id).is_some_and(|chat| chat.project.as_deref() == Some(project)))
+            || self.drafts.iter().any(|draft| draft.project.as_deref() == Some(project))
+    }
+
     pub fn tabs(&self) -> &[String] {
         &self.tabs
     }

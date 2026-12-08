@@ -41,6 +41,7 @@ pub fn sidebar(selected: Selected) -> SidebarData {
             .map(|_| chat("", "", ChatState::Idle, Selected::None))
             .collect(),
         open: false,
+        active: false,
         pinned,
     };
     SidebarData {
@@ -56,6 +57,7 @@ pub fn sidebar(selected: Selected) -> SidebarData {
                 id: "wackcode".into(),
                 name: "wackcode".into(),
                 open: true,
+                active: true,
                 pinned: true,
                 chats: vec![
                     chat("Fix the SSE decoder tail", "now", ChatState::Idle, Selected::Finished),

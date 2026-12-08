@@ -515,11 +515,15 @@ async fn drive(mut agent: Agent, job: Job, control: Control, events: Arc<dyn Fn(
     events(RunEvent::Finished { result, context_tokens: Some(context_tokens) });
 }
 
-/// Abandons the plan awaiting review and returns the chat's session to Build. Call it only
-/// while the chat is idle: a run owns the session file while it works.
+/// Abandons the plan awaiting review (and any in-revision draft) and returns the chat's session
+/// to Build, keeping any previously approved plan intact. Call it only while the chat is idle: a
+/// run owns the session file while it works.
 pub fn discard_plan(session_path: &Path) -> Result<(), String> {
     let mut session = Session::open(session_path)?;
-    let state = PlanState { mode: AgentMode::Build, plan: None };
+    let mut state = session.state(PLAN_STATE).and_then(PlanState::from_value).unwrap_or_default();
+    state.mode = AgentMode::Build;
+    state.plan = None;
+    state.draft = None;
     session.set_state(PLAN_STATE, state.to_value()).map(|_| ())
 }
 
@@ -769,23 +773,13 @@ mod tests {
         run(planning, Job::Prompt("Plan it".into()), Control::new(), sink).await;
 
         // The run ended on the submission, and the app was told the plan is waiting.
-        let waiting = PlanState { mode: AgentMode::Plan, plan: Some("# Fix\n\n1. Do it".into()) };
+        let waiting = PlanState { mode: AgentMode::Plan, plan: Some("# Fix\n\n1. Do it".into()), ..PlanState::default() };
         assert!(seen.lock().unwrap().contains(&RunEvent::Agent(Event::State { key: PLAN_STATE.into(), value: waiting.to_value() })));
         assert_eq!(provider.requests().len(), 1);
         let names: Vec<String> = provider.requests()[0].tools.iter().map(|tool| tool.name.clone()).collect();
         // The picture tools are deferred, so tool_search closes the list.
-        assert_eq!(names[10..], ["ask_user_question", "todo", "plan_mode_enter", "plan_mode_complete", "suggest_task", "tool_search"]);
+        assert_eq!(names[10..], ["ask_user_question", "todo", "plan_mode_enter", "plan_mode_complete", "read_plan", "suggest_task", "tool_search"]);
         assert!(!names.iter().any(|name| name == "read_image"));
-
-        // With Web Fetch on, the tool waits behind tool_search, after everything always loaded.
-        let provider = ScriptedProvider::new([say("ok")]);
-        let mut fetching = setup(provider.clone(), folder.path());
-        fetching.web.fetch = true;
-        let (_, sink) = collect();
-        run(fetching, Job::Prompt("hi".into()), Control::new(), sink).await;
-        let names: Vec<String> = provider.requests()[0].tools.iter().map(|tool| tool.name.clone()).collect();
-        assert_eq!(names.last().map(String::as_str), Some(wack_agent::TOOL_SEARCH));
-        assert!(!names.iter().any(|name| name == wack_web::WEB_FETCH));
 
         let saved = save_plan(folder.path(), waiting.plan.as_deref().unwrap()).unwrap();
         assert_eq!(std::fs::read_to_string(&saved).unwrap(), "# Fix\n\n1. Do it\n");
@@ -797,6 +791,43 @@ mod tests {
             _ => None,
         });
         assert_eq!(last, Some(PlanState::default()));
+
+        // Approving a plan, then submitting and discarding a second proposal keeps the earlier
+        // approved plan intact while returning to Build.
+        let provider = ScriptedProvider::new([
+            call(&[("p1", PLAN_MODE_COMPLETE, serde_json::json!({ "plan": "# Plan 1\n\nStep 1" }))]),
+            say("implemented"),
+            call(&[("p2", PLAN_MODE_COMPLETE, serde_json::json!({ "plan": "# Plan 2\n\nStep 2" }))]),
+        ]);
+        let mut s1 = setup(provider.clone(), folder.path());
+        s1.mode = AgentMode::Plan;
+        let (_, sink) = collect();
+        run(s1, Job::Prompt("Plan 1".into()), Control::new(), sink.clone()).await;
+        let s2 = setup(provider.clone(), folder.path());
+        run(s2, Job::Prompt("Implement the plan.".into()), Control::new(), sink.clone()).await;
+        let mut s3 = setup(provider.clone(), folder.path());
+        s3.mode = AgentMode::Plan;
+        run(s3, Job::Prompt("Plan 2".into()), Control::new(), sink).await;
+        discard_plan(&session_path).unwrap();
+        let last = history(&session_path).unwrap().into_iter().rev().find_map(|entry| match entry {
+            HistoryEntry::State { key, value } if key == PLAN_STATE => PlanState::from_value(&value),
+            _ => None,
+        });
+        assert_eq!(
+            last,
+            Some(PlanState { mode: AgentMode::Build, plan: None, approved: Some("# Plan 1\n\nStep 1".into()), draft: None })
+        );
+
+        // With Web Fetch on, the tool waits behind tool_search, after everything always loaded.
+        let provider = ScriptedProvider::new([say("ok")]);
+        let mut fetching = setup(provider.clone(), folder.path());
+        fetching.session_path = folder.path().join("sessions/web.jsonl");
+        fetching.web.fetch = true;
+        let (_, sink) = collect();
+        run(fetching, Job::Prompt("hi".into()), Control::new(), sink).await;
+        let names: Vec<String> = provider.requests()[0].tools.iter().map(|tool| tool.name.clone()).collect();
+        assert_eq!(names.last().map(String::as_str), Some(wack_agent::TOOL_SEARCH));
+        assert!(!names.iter().any(|name| name == wack_web::WEB_FETCH));
     }
 
     /// The prompt of a run with `computer` handed over: computer tools are named in it only when

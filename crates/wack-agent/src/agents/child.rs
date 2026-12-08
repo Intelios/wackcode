@@ -22,7 +22,7 @@ use crate::{
     agent::{Agent, Control, Event, Feature, Outcome, Profile, Settings, Verdict},
     ask::ASK_USER_QUESTION,
     memory::MEMORY_TOOLS,
-    plan::{PLAN_MODE_COMPLETE, PLAN_MODE_ENTER, policy},
+    plan::{PLAN_MODE_COMPLETE, PLAN_MODE_ENTER, READ_PLAN, policy},
     registry::Registry,
     session::Session,
     suggest::SUGGEST_TASK,
@@ -35,6 +35,10 @@ use crate::{
 /// Tools only the chat itself has: spawning (so children never nest), talking to the user, the
 /// chat's plan and todo list and task cards, and the project's memory.
 const PARENT_ONLY: [&str; 7] = [super::AGENT, super::AGENT_MESSAGE, ASK_USER_QUESTION, TODO, PLAN_MODE_ENTER, PLAN_MODE_COMPLETE, SUGGEST_TASK];
+/// Read-only parent tools excluded from fresh sub-agents (which don't share the parent's
+/// conversation) but allowed on `with_conversation` copies (which may start from a compacted
+/// conversation referencing `read_plan`).
+const FRESH_ONLY_EXCLUDED: [&str; 1] = [READ_PLAN];
 /// Families only the chat itself has: computer use (`wack_computer::tools::PREFIX`), whose apps
 /// the user allowed for the conversation they are having, not for work they never see.
 const PARENT_ONLY_PREFIXES: [&str; 1] = ["computer_"];
@@ -63,6 +67,7 @@ pub fn child_tools(def: &AgentDef, pool: &[Arc<dyn Tool>]) -> Vec<Arc<dyn Tool>>
             let spec = tool.spec();
             let name = spec.name.as_str();
             !parent_only(name)
+                && !FRESH_ONLY_EXCLUDED.contains(&name)
                 && def.allows(name)
                 && (edits || spec.parallel_safe || SHELL.contains(&name))
         })
@@ -467,6 +472,7 @@ mod tests {
             Arc::new(Named("bash", false)),
             Arc::new(Named(super::super::AGENT, false)),
             Arc::new(Named(ASK_USER_QUESTION, true)),
+            Arc::new(Named(READ_PLAN, true)),
             Arc::new(Named("memory_save", false)),
             Arc::new(Named("mcp__gh__list", true)),
             Arc::new(Named("mcp__gh__merge", false)),
@@ -495,6 +501,13 @@ mod tests {
             assert!(matches!(verdict, Verdict::Deny(reason) if reason.contains("belongs to the agent that started you")), "{name}");
         }
         assert!(matches!(rules.on_tool_call(&Named("read", true).spec(), &Value::Null), Verdict::Allow));
+        assert!(matches!(rules.on_tool_call(&Named(READ_PLAN, true).spec(), &Value::Null), Verdict::Allow));
+        assert!(matches!(
+            rules.on_tool_call(&Named(PLAN_MODE_COMPLETE, false).spec(), &Value::Null),
+            Verdict::Deny(reason) if reason.contains("belongs to the agent that started you")
+        ));
+        let planning_copy = Rules { planning: true, ..rules };
+        assert!(matches!(planning_copy.on_tool_call(&Named(READ_PLAN, true).spec(), &Value::Null), Verdict::Allow));
     }
 
     struct Named(&'static str, bool);

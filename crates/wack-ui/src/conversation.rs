@@ -698,7 +698,9 @@ impl Conversation {
 
     /// The user discarded the plan: back to Build, the proposal kept but inert.
     pub fn discard_plan(&mut self) {
-        self.plan = PlanState { mode: AgentMode::Build, plan: None };
+        self.plan.mode = AgentMode::Build;
+        self.plan.plan = None;
+        self.plan.draft = None;
         self.awaiting = None;
         self.plan_view = PlanView::default();
     }
@@ -1185,7 +1187,7 @@ mod tests {
         let history = vec![
             HistoryEntry::Message { message: Message::user("Plan it"), usage: None, at: Some(1), command: None, thought_ms: None },
             HistoryEntry::Message { message: assistant(vec![Block::Text { text: "Here it is.".into() }]), usage: None, at: Some(2), command: None, thought_ms: None },
-            HistoryEntry::State { key: PLAN_STATE.into(), value: json!({ "mode": "plan", "plan": "Steps" }) },
+            HistoryEntry::State { key: PLAN_STATE.into(), value: json!({ "mode": "plan", "plan": "Steps", "approved": "Earlier plan" }) },
             HistoryEntry::State { key: TODO_STATE.into(), value: json!({ "tasks": [{ "id": 1, "subject": "Write", "status": "pending" }], "nextId": 2 }) },
         ];
         let mut conversation = Conversation::from_history(&history);
@@ -1194,6 +1196,9 @@ mod tests {
         conversation.discard_plan();
         assert_eq!(conversation.awaiting, None);
         assert_eq!(conversation.plan.mode, AgentMode::Build);
+        assert_eq!(conversation.plan.plan, None);
+        assert_eq!(conversation.plan.draft, None);
+        assert_eq!(conversation.plan.approved.as_deref(), Some("Earlier plan"));
     }
 
     fn assistant(blocks: Vec<Block>) -> Message {

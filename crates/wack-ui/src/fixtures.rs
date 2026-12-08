@@ -2816,10 +2816,20 @@ pub fn compaction_turn() -> Vec<Item> {
             name: "rust-http".into(),
             path: "/Users/me/.agents/skills/rust-http/SKILL.md".into(),
         }],
-        sections: Vec::new(),
+        sections: vec![
+            "## Active plan\nAn approved implementation plan (“Honour Retry-After headers”) is active for this chat. Call `read_plan` to read the full plan before continuing implementation so you don't miss requirements, edge cases, or agreed decisions.".into(),
+        ],
     };
     conversation.apply(&Event::Compacting, t2 + 4_000);
     conversation.apply(&Event::Compacted { usage: None, summary: expanded_summary, tokens_before: 162_450, tokens_after: 18_320 }, t2 + 7_000);
+    call(
+        &mut conversation,
+        "cmp-p1",
+        wack_core::plan::READ_PLAN,
+        json!({}),
+        Some("**Approved Plan**\n\n# Honour Retry-After headers\n\n1. Parse delta-seconds and RFC 9110 dates.\n2. Cap waits at 60 seconds."),
+        t2 + 9_000,
+    );
     call(&mut conversation, "cmp-b1", "bash", json!({ "command": "cargo test -p wack-llm retry" }), Some("test result: ok. 9 passed; 0 failed"), t2 + 12_000);
     conversation.apply(&Event::Text("Parsed both `Retry-After` forms, clamped delays to 60 seconds, and verified all 9 retry tests.".into()), t2 + 15_000);
     conversation.apply(&Event::Reply { usage: Some(Usage { input: 1_100, output: 410, cache_read: 19_400, cache_write: 0 }) }, t2 + 15_000);

@@ -1927,6 +1927,12 @@ pub fn tool_row(tool: &ToolStep, cwd: &Path, live: bool) -> WorkRow {
             ("Plan", Target::Words(if ultra { "switched to Ultra Plan" } else { "switched to Plan mode" }.into()), None, None)
         }
         wack_core::plan::PLAN_MODE_COMPLETE => ("Plan", Target::Words("submitted for review".into()), None, None),
+        wack_core::plan::READ_PLAN => (
+            "Read",
+            Target::Words("the plan".into()),
+            None,
+            ok.map(|text| Detail::Markdown(Rc::new(markdown::parse(text)))),
+        ),
         wack_core::memory::MEMORY_SAVE => (
             if text_field(input, "name").is_some_and(|name| !name.trim().is_empty()) { "Updated memory" } else { "Saved memory" },
             Target::Words(text_field(input, "title").unwrap_or("").into()),
@@ -2029,6 +2035,7 @@ fn call_writing_words(tool: &ToolStep, cwd: &Path) -> (&'static str, Target) {
     let words = |text: &str| Target::Words(text.to_string().into());
     match tool.name.as_str() {
         wack_core::plan::PLAN_MODE_COMPLETE => ("Writing", words("the plan")),
+        wack_core::plan::READ_PLAN => ("Reading", words("the plan")),
         "write" => match file {
             Some(file) => ("Writing", Target::Code(file.into())),
             None => ("Writing", words("a file")),
@@ -2768,6 +2775,21 @@ mod tests {
             progress: None,
             started: None,
         }
+    }
+
+    #[test]
+    fn read_plan_reads_as_reading_the_plan_with_markdown_detail() {
+        let cwd = Path::new("/");
+        let row = tool_row(
+            &tool(wack_core::plan::READ_PLAN, json!({}), Some(("**Approved Plan**\n\n# Retry-After\n\n1. Parse header", false))),
+            cwd,
+            false,
+        );
+        assert_eq!(row.verb.as_ref(), "Read");
+        assert!(matches!(&row.target, Target::Words(words) if words.as_ref() == "the plan"));
+        assert!(matches!(&row.detail, Some(Detail::Markdown(blocks)) if !blocks.is_empty()));
+        let running = tool_row(&tool(wack_core::plan::READ_PLAN, json!({}), None), cwd, true);
+        assert_eq!(activity(&[running]).unwrap(), "Reading the plan");
     }
 
     #[test]

@@ -15,8 +15,13 @@
 //!   recognises as reading. Lifting the restrictions (`unrestricted`) skips only this check: the
 //!   interview, the submission and the review stay.
 //! - **A submitted plan waits for the user** under the `plan` state key. Switching modes keeps it;
-//!   the user's next message, in any mode, consumes it: feedback needs a new submission, and a
-//!   Build turn starts the work.
+//!   the user's next message consumes it: in Build mode it becomes `approved` (the active plan for
+//!   implementation, kept across follow-up turns, restarts and compactions until another plan is
+//!   approved), and in Plan / Ultra Plan mode it becomes `draft` (kept while revising until a new
+//!   plan is submitted, discarded, or the chat returns to Build).
+//! - **Plans survive compaction through `read_plan`:** `Plan::summary_sections` adds a short
+//!   pointer naming the plan's title and telling the model to call `read_plan`, which reads the
+//!   full plan directly from session state (so rewinds stay in lockstep with no extra files).
 
 pub mod policy;
 pub mod prompt;
@@ -48,6 +53,7 @@ pub const CANVAS_TOOLS: [&str; 3] = ["canvas_guide", "canvas", "canvas_look"];
 
 pub const PLAN_MODE_ENTER: &str = "plan_mode_enter";
 pub const PLAN_MODE_COMPLETE: &str = "plan_mode_complete";
+pub const READ_PLAN: &str = "read_plan";
 /// The session state key holding [`PlanState`].
 pub const PLAN_STATE: &str = "plan";
 pub const MAX_PLAN_CHARS: usize = 50_000;
@@ -141,6 +147,19 @@ impl Contract {
     }
 }
 
+/// Which plan is currently readable by [`READ_PLAN`], and its role in the conversation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReadablePlan {
+    /// Submitted and awaiting the user's review.
+    AwaitingReview(String),
+    /// Approved by the user and active for implementation in Build mode.
+    Approved(String),
+    /// Latest submitted draft currently being revised in Plan or Ultra Plan mode.
+    Draft(String),
+    /// An earlier approved plan from before the chat re-entered Plan mode.
+    PreviousApproved(String),
+}
+
 /// What the session saves under [`PLAN_STATE`], and what the app reads to draw the mode and the
 /// plan awaiting review.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +168,14 @@ pub struct PlanState {
     /// A submitted plan the user has not acted on yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<String>,
+    /// The latest approved plan being implemented in Build mode. Survives follow-up turns,
+    /// compactions and restarts until another plan is approved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved: Option<String>,
+    /// The latest submitted draft while revising in Plan or Ultra Plan mode. Cleared when a new
+    /// plan is submitted, approved, discarded, or when the chat returns to Build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<String>,
 }
 
 impl PlanState {
@@ -159,6 +186,41 @@ impl PlanState {
     pub fn to_value(&self) -> Value {
         serde_json::to_value(self).unwrap_or(Value::Null)
     }
+
+    /// The plan currently relevant for [`READ_PLAN`], given the active mode.
+    pub fn readable(&self) -> Option<ReadablePlan> {
+        if let Some(plan) = &self.plan {
+            return Some(ReadablePlan::AwaitingReview(plan.clone()));
+        }
+        if self.mode.planning() {
+            if let Some(draft) = &self.draft {
+                return Some(ReadablePlan::Draft(draft.clone()));
+            }
+            if let Some(approved) = &self.approved {
+                return Some(ReadablePlan::PreviousApproved(approved.clone()));
+            }
+            return None;
+        }
+        self.approved.clone().map(ReadablePlan::Approved)
+    }
+}
+
+/// Extracts a concise display title from a Markdown plan (first `#` heading in the top five lines,
+/// else first non-empty non-rule line), capped to 120 characters.
+fn plan_title(plan: &str) -> Option<String> {
+    let heading = plan
+        .lines()
+        .map(str::trim)
+        .take(5)
+        .find_map(|line| line.strip_prefix('#').map(|rest| rest.trim_start_matches('#').trim()).filter(|title| !title.is_empty()));
+    let raw = heading.or_else(|| {
+        plan.lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty() && !line.chars().all(|character| matches!(character, '-' | '=' | '*' | '_')))
+    })?;
+    let trimmed = raw.trim();
+    let short: String = trimmed.chars().take(120).collect();
+    Some(if short.len() < trimmed.len() { format!("{short}…") } else { short })
 }
 
 /// Checks a submitted plan. The error is a phrase the model is shown.
@@ -189,12 +251,10 @@ fn normalize_entry(input: &Value) -> Result<AgentMode, String> {
     }
 }
 
-/// The plan feature and its two tools, sharing one state.
+/// The plan feature and its tools, sharing one state.
 #[derive(Clone)]
 pub struct Plan {
     state: Arc<Mutex<PlanState>>,
-    /// The plan a Build run started from: the one the user approved by sending this run.
-    implementing: Arc<Mutex<Option<String>>>,
     /// What the session held when the run began, so a chat that never plans saves nothing.
     saved: bool,
     unrestricted: bool,
@@ -213,7 +273,6 @@ impl Plan {
         }
         Self {
             state: Arc::new(Mutex::new(state)),
-            implementing: Arc::default(),
             saved: saved.is_some(),
             unrestricted,
             cwd: session.cwd().to_path_buf(),
@@ -237,13 +296,14 @@ impl Plan {
         self.state.lock().unwrap().mode
     }
 
-    /// The plan this run is carrying out: the one awaiting review when a Build run began.
+    /// The plan this run is carrying out: the latest approved plan while in Build mode.
     pub fn implementing(&self) -> Option<String> {
-        self.implementing.lock().unwrap().clone()
+        let state = self.state.lock().unwrap();
+        (state.mode == AgentMode::Build).then(|| state.approved.clone()).flatten()
     }
 
     pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
-        vec![Arc::new(Enter(self.clone())), Arc::new(Complete(self.clone()))]
+        vec![Arc::new(Enter(self.clone())), Arc::new(Complete(self.clone())), Arc::new(ReadPlan(self.clone()))]
     }
 
     fn expected_contract(&self, session: &Session) -> Option<Contract> {
@@ -263,8 +323,15 @@ impl Plan {
 impl Feature for Plan {
     fn on_run_start(&self) {
         let mut state = self.state.lock().unwrap();
-        let plan = state.plan.take();
-        *self.implementing.lock().unwrap() = plan.filter(|_| state.mode == AgentMode::Build);
+        let submitted = state.plan.take();
+        if state.mode == AgentMode::Build {
+            state.draft = None;
+            if let Some(plan) = submitted {
+                state.approved = Some(plan);
+            }
+        } else if let Some(plan) = submitted {
+            state.draft = Some(plan);
+        }
     }
 
     fn notes(&self, session: &Session) -> Vec<Note> {
@@ -299,7 +366,7 @@ impl Feature for Plan {
         // Planning's own tools always pass. `todo` changes only its own list and memory only its
         // notes in the app's data, never the project.
         if self.unrestricted
-            || [ASK_USER_QUESTION, PLAN_MODE_ENTER, PLAN_MODE_COMPLETE, TODO].contains(&name)
+            || [ASK_USER_QUESTION, PLAN_MODE_ENTER, PLAN_MODE_COMPLETE, READ_PLAN, TODO].contains(&name)
             || MEMORY_TOOLS.contains(&name)
             // A canvas lives in the chat's own folder in the app's data, never the project.
             || CANVAS_TOOLS.contains(&name)
@@ -345,6 +412,7 @@ impl Feature for Plan {
         match proposed::parse(reply) {
             proposed::Proposed::Valid(plan) => {
                 state.plan = Some(plan);
+                state.draft = None;
                 None
             }
             other => proposed::invalid_message(&other),
@@ -357,6 +425,30 @@ impl Feature for Plan {
             return Vec::new();
         }
         vec![(PLAN_STATE.to_string(), state.to_value())]
+    }
+
+    fn summary_sections(&self) -> Vec<String> {
+        let label = |plan: &str| match plan_title(plan) {
+            Some(title) => format!(" (“{title}”)"),
+            None => String::new(),
+        };
+        let section = match self.state().readable() {
+            Some(ReadablePlan::Approved(plan)) => format!(
+                "## Active plan\nAn approved implementation plan{} is active for this chat. Call `{READ_PLAN}` to read the full plan before continuing implementation so you don't miss requirements, edge cases, or agreed decisions.",
+                label(&plan)
+            ),
+            Some(ReadablePlan::Draft(plan)) => format!(
+                "## Plan draft\nA submitted plan draft{} is being revised in Plan mode. Call `{READ_PLAN}` to read the full draft before submitting a complete replacement with `{PLAN_MODE_COMPLETE}`.",
+                label(&plan)
+            ),
+            Some(ReadablePlan::AwaitingReview(plan)) => format!(
+                "## Proposed plan\nA proposed plan{} is awaiting the user's review. Call `{READ_PLAN}` to read the full plan if needed.",
+                label(&plan)
+            ),
+            // Don't advertise a previously completed feature's plan while planning a brand new one.
+            Some(ReadablePlan::PreviousApproved(_)) | None => return Vec::new(),
+        };
+        vec![section]
     }
 }
 
@@ -442,7 +534,44 @@ impl Tool for Complete {
         }
         let plan = normalize_plan(&input)?;
         state.plan = Some(plan.clone());
+        state.draft = None;
         Ok(format!("**Proposed Plan**\n\n{plan}").into())
+    }
+}
+
+struct ReadPlan(Plan);
+
+#[async_trait]
+impl Tool for ReadPlan {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: READ_PLAN.into(),
+            description: "Read the current saved plan for this chat in full (the approved implementation plan in Build mode, or the latest submitted plan draft while revising in Plan mode). Call this after compaction or whenever you need to verify requirements, decisions, or remaining steps from the plan.".into(),
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {}
+            }),
+            loading: Loading::Always,
+            parallel_safe: true,
+            hint: "read the chat's current approved or draft plan in full".into(),
+            guidelines: Vec::new(),
+            ends_run: false,
+            together: false,
+        }
+    }
+
+    async fn run(&self, _: Value, _: &ToolContext<'_>) -> Result<ToolOutput, String> {
+        let text = match self.0.state().readable() {
+            Some(ReadablePlan::Approved(plan)) => format!("**Approved Plan**\n\n{plan}"),
+            Some(ReadablePlan::Draft(plan)) => format!("**Latest Submitted Plan Draft (revising in Plan mode)**\n\n{plan}"),
+            Some(ReadablePlan::AwaitingReview(plan)) => format!("**Proposed Plan (awaiting user review)**\n\n{plan}"),
+            Some(ReadablePlan::PreviousApproved(plan)) => {
+                format!("**Previously Approved Plan** (from before re-entering Plan mode)\n\n{plan}")
+            }
+            None => "There is no saved plan in this chat yet.".to_string(),
+        };
+        Ok(text.into())
     }
 }
 
@@ -498,7 +627,7 @@ mod tests {
     fn planning_allows_reading_and_its_own_tools_and_nothing_else() {
         let (_folder, session) = session();
         let plan = Plan::new(&session, Some(AgentMode::Plan), false);
-        for (name, safe) in [("read", true), ("grep", true), (ASK_USER_QUESTION, false), (TODO, false), (PLAN_MODE_COMPLETE, false)] {
+        for (name, safe) in [("read", true), ("grep", true), (ASK_USER_QUESTION, false), (TODO, false), (PLAN_MODE_COMPLETE, false), (READ_PLAN, true)] {
             assert_eq!(verdict(&plan, name, safe, json!({})), None, "{name}");
         }
         for name in MEMORY_TOOLS {
@@ -525,6 +654,7 @@ mod tests {
 
         let build = Plan::new(&session, Some(AgentMode::Build), false);
         assert_eq!(verdict(&build, "edit", false, json!({})), None);
+        assert_eq!(verdict(&build, READ_PLAN, true, json!({})), None);
         assert_eq!(verdict(&build, PLAN_MODE_COMPLETE, false, json!({})).unwrap(), ONLY_WHILE_PLANNING);
     }
 
@@ -583,14 +713,109 @@ mod tests {
 
         // The user switches to Build: the proposal is still there to approve.
         let build = Plan::new(&session, Some(AgentMode::Build), false);
-        assert_eq!(build.state(), PlanState { mode: AgentMode::Build, plan: Some("# Fix it\n\n1. Do it".into()) });
-        // Their next message consumes it.
+        assert_eq!(
+            build.state(),
+            PlanState { mode: AgentMode::Build, plan: Some("# Fix it\n\n1. Do it".into()), ..PlanState::default() }
+        );
+        // Their next message approves it: `plan` moves to `approved` and survives follow-up turns.
         build.on_run_start();
         assert_eq!(build.state().plan, None);
-        assert_eq!(build.state_to_save()[0].1, json!({ "mode": "build" }));
+        assert_eq!(build.state().approved.as_deref(), Some("# Fix it\n\n1. Do it"));
+        assert_eq!(build.implementing().as_deref(), Some("# Fix it\n\n1. Do it"));
+        assert_eq!(build.state_to_save()[0].1, json!({ "mode": "build", "approved": "# Fix it\n\n1. Do it" }));
+        for (key, value) in build.state_to_save() {
+            session.set_state(&key, value).unwrap();
+        }
+
+        // A follow-up Build run still sees the approved plan via `implementing`, `read_plan`, and `summary_sections`.
+        let followup = Plan::new(&session, Some(AgentMode::Build), false);
+        followup.on_run_start();
+        assert_eq!(followup.implementing().as_deref(), Some("# Fix it\n\n1. Do it"));
+        let read = &followup.tools()[2];
+        assert_eq!(read.spec().name, READ_PLAN);
+        assert_eq!(read.run(json!({}), &context).await.unwrap().text, "**Approved Plan**\n\n# Fix it\n\n1. Do it");
+        let sections = followup.summary_sections();
+        assert_eq!(sections.len(), 1);
+        assert!(sections[0].starts_with("## Active plan\n"));
+        assert!(sections[0].contains("“Fix it”"));
+        assert!(sections[0].contains("`read_plan`"));
 
         let untouched = Plan::new(&Session::create(&_folder.path().join("other.jsonl"), _folder.path()).unwrap(), None, false);
         assert!(untouched.state_to_save().is_empty(), "a chat that never plans saves nothing");
+        assert!(untouched.summary_sections().is_empty());
+        assert_eq!(untouched.tools()[2].run(json!({}), &context).await.unwrap().text, "There is no saved plan in this chat yet.");
+    }
+
+    #[tokio::test]
+    async fn plan_revisions_and_re_entering_plan_mode_keep_the_right_plan_readable() {
+        let (_folder, mut session) = session();
+        let context = ToolContext::detached("/tmp");
+
+        // Submit Plan v1 in Plan mode.
+        let plan = Plan::new(&session, Some(AgentMode::Plan), false);
+        plan.tools()[1].run(json!({ "plan": "# Auth refactor\n\n1. Draft one" }), &context).await.unwrap();
+        for (key, value) in plan.state_to_save() {
+            session.set_state(&key, value).unwrap();
+        }
+        // While awaiting review, summary_sections advertises it as a proposed plan.
+        assert!(plan.summary_sections()[0].starts_with("## Proposed plan\n"));
+        assert!(plan.tools()[2].run(json!({}), &context).await.unwrap().text.starts_with("**Proposed Plan (awaiting user review)**"));
+
+        // User sends feedback in Plan mode -> moves into `draft` and stays readable across multi-turn revision.
+        let revise = Plan::new(&session, Some(AgentMode::Plan), false);
+        revise.on_run_start();
+        assert_eq!(revise.state().plan, None);
+        assert_eq!(revise.state().draft.as_deref(), Some("# Auth refactor\n\n1. Draft one"));
+        assert!(revise.summary_sections()[0].starts_with("## Plan draft\n"));
+        assert!(revise.summary_sections()[0].contains("“Auth refactor”"));
+        assert_eq!(
+            revise.tools()[2].run(json!({}), &context).await.unwrap().text,
+            "**Latest Submitted Plan Draft (revising in Plan mode)**\n\n# Auth refactor\n\n1. Draft one"
+        );
+        for (key, value) in revise.state_to_save() {
+            session.set_state(&key, value).unwrap();
+        }
+
+        // Another turn in Plan mode (e.g. answering a question) preserves the draft.
+        let revise_turn2 = Plan::new(&session, Some(AgentMode::Plan), false);
+        revise_turn2.on_run_start();
+        assert_eq!(revise_turn2.state().draft.as_deref(), Some("# Auth refactor\n\n1. Draft one"));
+
+        // Submitting Plan v2 supersedes the draft; approving moves v2 to `approved`.
+        revise_turn2.tools()[1].run(json!({ "plan": "# Auth refactor v2\n\n1. Final" }), &context).await.unwrap();
+        assert_eq!(revise_turn2.state().draft, None);
+        for (key, value) in revise_turn2.state_to_save() {
+            session.set_state(&key, value).unwrap();
+        }
+        let approve = Plan::new(&session, Some(AgentMode::Build), false);
+        approve.on_run_start();
+        assert_eq!(approve.state().approved.as_deref(), Some("# Auth refactor v2\n\n1. Final"));
+        for (key, value) in approve.state_to_save() {
+            session.set_state(&key, value).unwrap();
+        }
+
+        // Later re-entering Plan mode for a new feature does not advertise the old approved plan
+        // in compaction summaries, while explicit `read_plan` labels it as previously approved.
+        let new_plan = Plan::new(&session, Some(AgentMode::Plan), false);
+        new_plan.on_run_start();
+        assert_eq!(new_plan.implementing(), None);
+        assert!(new_plan.summary_sections().is_empty());
+        assert_eq!(
+            new_plan.tools()[2].run(json!({}), &context).await.unwrap().text,
+            "**Previously Approved Plan** (from before re-entering Plan mode)\n\n# Auth refactor v2\n\n1. Final"
+        );
+    }
+
+    #[test]
+    fn plan_title_reads_heading_or_first_line_and_caps_length() {
+        assert_eq!(plan_title("# Add read_plan\n\nDetails").as_deref(), Some("Add read_plan"));
+        assert_eq!(plan_title("\n\n## Second heading\nBody").as_deref(), Some("Second heading"));
+        assert_eq!(plan_title("---\nPlain opening line\nMore").as_deref(), Some("Plain opening line"));
+        assert_eq!(plan_title("   \n---\n").as_deref(), None);
+        let long = format!("# {}", "a".repeat(150));
+        let title = plan_title(&long).unwrap();
+        assert!(title.ends_with('…'));
+        assert_eq!(title.chars().count(), 121);
     }
 
     #[tokio::test]

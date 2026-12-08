@@ -136,6 +136,7 @@ mod tests {
             "todo",
             "plan_mode_enter",
             "plan_mode_complete",
+            "read_plan",
             "agent",
             "agent_message",
             "suggest_task",

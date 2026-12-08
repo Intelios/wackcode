@@ -505,7 +505,6 @@ impl Agent {
         for feature in &self.features {
             feature.on_run_start();
         }
-        self.save_state(events)?;
         self.save_notes(events)?;
         let mut message = Message::user(prompt);
         if prompt.is_empty() {
@@ -516,6 +515,9 @@ impl Agent {
             message.content.extend(ready.images.into_iter().map(|image| Block::Image { media_type: image.media_type, data: image.data, label: image.label, id: image.id }));
         }
         self.session.push_as(message, None, command)?;
+        // Saved after the user's message so rewinding to before this message restores the state
+        // that stood before it (e.g. a plan awaiting review before approval or revision).
+        self.save_state(events)?;
         self.turns(control, events).await
     }
 
@@ -2582,12 +2584,12 @@ mod tests {
         assert_eq!(results[2].0, "The user answered your questions:\n\n**Scope** — How far?\n- Small");
         assert_eq!(results[3], ("**Proposed Plan**\n\n# Fix\n\n1. Do it".to_string(), false));
         assert_eq!(alone.most.load(Ordering::SeqCst), 0);
-        let waiting = PlanState { mode: AgentMode::Plan, plan: Some("# Fix\n\n1. Do it".into()) };
+        let waiting = PlanState { mode: AgentMode::Plan, plan: Some("# Fix\n\n1. Do it".into()), ..PlanState::default() };
         assert!(seen.lock().unwrap().contains(&Event::State { key: PLAN_STATE.into(), value: waiting.to_value() }));
         drop(agent);
 
         // Approved: the next run is in Build. The model is told planning is over, the proposal
-        // is consumed, and changes run again.
+        // moves into `approved`, and changes run again.
         let mut agent = build(Session::open(&path).unwrap(), &provider, AgentMode::Build, alone.clone());
         assert_eq!(PlanState::from_value(agent.session().state(PLAN_STATE).unwrap()), Some(waiting));
         assert_eq!(agent.run("Implement the plan.", &Control::new(), &|_| {}).await, Ok(Outcome::Done));
@@ -2595,9 +2597,186 @@ mod tests {
         assert_calls_answered(sent);
         let tail: Vec<String> = sent[sent.len() - 2..].iter().map(Message::text).collect();
         assert_eq!(tail, [plan_prompt::contract(Contract::Normal), "Implement the plan.".to_string()]);
-        assert_eq!(agent.session().state(PLAN_STATE), Some(&json!({ "mode": "build" })));
+        assert_eq!(agent.session().state(PLAN_STATE), Some(&json!({ "mode": "build", "approved": "# Fix\n\n1. Do it" })));
         assert_eq!(requests[0].tools, provider.requests()[3].tools, "the tool list is the same in every mode");
         assert_eq!(requests[0].system, provider.requests()[3].system);
+    }
+
+    #[tokio::test]
+    async fn approved_plan_survives_compactions_reopen_and_rewind_through_read_plan() {
+        use crate::{
+            kit::Kit,
+            plan::{AgentMode, PLAN_MODE_COMPLETE, PLAN_STATE, PlanState, READ_PLAN},
+        };
+
+        let build = |session: Session, provider: &ScriptedProvider, mode: AgentMode, window: Option<u64>| {
+            let kit = Kit::new(&session, Some(mode), false, None);
+            let mut tools: Vec<Arc<dyn Tool>> = vec![Arc::new(Echo("echo", Loading::Always))];
+            tools.extend(kit.tools());
+            let settings = Settings {
+                model: "m".into(),
+                effort: None,
+                output_limit: None,
+                context_window: window,
+                accepts_images: true,
+                ultra: false,
+                ultra_prompt: None,
+                compaction_prompt: None,
+                model_name: None,
+                commit_attribution: false,
+                session_id: None,
+                auto_retry: true,
+            };
+            let agent = Agent::new(Arc::new(provider.clone()), Arc::new(Registry::new(tools).unwrap()), session, &Profile::code(), settings);
+            kit.attach(agent)
+        };
+
+        let plan_text = "# Ship widgets\n\n## Requirements\n- Keep foo\n- Test bar";
+        let provider = ScriptedProvider::new(vec![
+            call(&[("p1", PLAN_MODE_COMPLETE, json!({ "plan": plan_text }))]),
+            call(&[("e1", "echo", json!({ "text": "x".repeat(6_000) }))]),
+            say("## Goal\nShip widgets.\n\n## Progress\nStarted."),
+            call(&[("r1", READ_PLAN, json!({}))]),
+            say("Read the plan and finished step 1."),
+            say("## Goal\nShip widgets.\n\n## Progress\nStep 1 done."),
+            call(&[("r2", READ_PLAN, json!({}))]),
+            say("All done."),
+        ]);
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("chat.jsonl");
+
+        // 1. Plan mode submits the plan.
+        let mut agent = build(Session::create(&path, folder.path()).unwrap(), &provider, AgentMode::Plan, None);
+        assert_eq!(agent.run("Plan widgets", &Control::new(), &|_| {}).await, Ok(Outcome::Done));
+        drop(agent);
+
+        // 2. Build mode approves it, runs a large step that triggers mid-run auto-compaction,
+        //    sees `## Active plan` in the compacted summary, and calls `read_plan`.
+        let seen: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let sink = seen.clone();
+        let mut agent = build(Session::open(&path).unwrap(), &provider, AgentMode::Build, Some(2_000));
+        assert_eq!(
+            agent.run("Implement the plan.", &Control::new(), &move |event| sink.lock().unwrap().push(event)).await,
+            Ok(Outcome::Done)
+        );
+        let post_compact_summary = provider.requests()[3].messages[0].text();
+        assert!(post_compact_summary.contains("## Active plan"), "{post_compact_summary}");
+        assert!(post_compact_summary.contains("“Ship widgets”"), "{post_compact_summary}");
+        assert!(post_compact_summary.contains("`read_plan`"), "{post_compact_summary}");
+        let read_result = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|event| match event {
+                Event::ToolResult { name, content, is_error, .. } if name == READ_PLAN => Some((content.clone(), *is_error)),
+                _ => None,
+            })
+            .expect("read_plan ran after compaction");
+        assert_eq!(read_result, (format!("**Approved Plan**\n\n{plan_text}"), false));
+        drop(agent);
+
+        // 3. Reopening the session and compacting a second time still keeps the plan readable.
+        let seen2: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let sink2 = seen2.clone();
+        let mut agent = build(Session::open(&path).unwrap(), &provider, AgentMode::Build, None);
+        agent.compact(None, true, &Control::new(), &|_| {}).await.unwrap();
+        let second_summary = agent.session().messages()[0].text();
+        assert!(second_summary.contains("## Active plan"), "{second_summary}");
+        assert_eq!(
+            agent.run("Finish step 2", &Control::new(), &move |event| sink2.lock().unwrap().push(event)).await,
+            Ok(Outcome::Done)
+        );
+        let read_result2 = seen2
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|event| match event {
+                Event::ToolResult { name, content, is_error, .. } if name == READ_PLAN => Some((content.clone(), *is_error)),
+                _ => None,
+            })
+            .expect("read_plan still works after a second compaction");
+        assert_eq!(read_result2, (format!("**Approved Plan**\n\n{plan_text}"), false));
+        drop(agent);
+
+        // 4. Rewinding to before approval restores the awaiting-review state with no approved plan.
+        crate::session::rewind(&path, 1, None, None).unwrap();
+        let rewound = Session::open(&path).unwrap();
+        assert_eq!(
+            PlanState::from_value(rewound.state(PLAN_STATE).unwrap()),
+            Some(PlanState { mode: AgentMode::Plan, plan: Some(plan_text.into()), approved: None, draft: None })
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_draft_survives_compaction_while_revising_in_plan_mode() {
+        use crate::{
+            kit::Kit,
+            plan::{AgentMode, PLAN_MODE_COMPLETE, PLAN_STATE, PlanState, READ_PLAN},
+        };
+
+        let build = |session: Session, provider: &ScriptedProvider, window: Option<u64>| {
+            let kit = Kit::new(&session, Some(AgentMode::Plan), false, None);
+            let mut tools: Vec<Arc<dyn Tool>> = vec![Arc::new(Echo("echo", Loading::Always))];
+            tools.extend(kit.tools());
+            let settings = Settings {
+                model: "m".into(),
+                effort: None,
+                output_limit: None,
+                context_window: window,
+                accepts_images: true,
+                ultra: false,
+                ultra_prompt: None,
+                compaction_prompt: None,
+                model_name: None,
+                commit_attribution: false,
+                session_id: None,
+                auto_retry: true,
+            };
+            let agent = Agent::new(Arc::new(provider.clone()), Arc::new(Registry::new(tools).unwrap()), session, &Profile::code(), settings);
+            kit.attach(agent)
+        };
+
+        let v1 = "# Caching plan v1\n\n1. In-memory LRU";
+        let v2 = "# Caching plan v2\n\n1. Disk + LRU";
+        let provider = ScriptedProvider::new(vec![
+            call(&[("p1", PLAN_MODE_COMPLETE, json!({ "plan": v1 }))]),
+            call(&[("e1", "echo", json!({ "text": "y".repeat(6_000) }))]),
+            say("## Goal\nRevise caching plan."),
+            call(&[("r1", READ_PLAN, json!({}))]),
+            call(&[("p2", PLAN_MODE_COMPLETE, json!({ "plan": v2 }))]),
+        ]);
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("chat.jsonl");
+
+        let mut agent = build(Session::create(&path, folder.path()).unwrap(), &provider, None);
+        assert_eq!(agent.run("Plan caching", &Control::new(), &|_| {}).await, Ok(Outcome::Done));
+        drop(agent);
+
+        let seen: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let sink = seen.clone();
+        let mut agent = build(Session::open(&path).unwrap(), &provider, Some(2_000));
+        assert_eq!(
+            agent.run("Add disk persistence too", &Control::new(), &move |event| sink.lock().unwrap().push(event)).await,
+            Ok(Outcome::Done)
+        );
+        let summary = provider.requests()[3].messages[0].text();
+        assert!(summary.contains("## Plan draft"), "{summary}");
+        assert!(summary.contains("“Caching plan v1”"), "{summary}");
+        assert!(summary.contains("`read_plan`"), "{summary}");
+        let read_result = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|event| match event {
+                Event::ToolResult { name, content, is_error, .. } if name == READ_PLAN => Some((content.clone(), *is_error)),
+                _ => None,
+            })
+            .expect("read_plan ran during Plan-mode revision after compaction");
+        assert_eq!(read_result, (format!("**Latest Submitted Plan Draft (revising in Plan mode)**\n\n{v1}"), false));
+        assert_eq!(
+            PlanState::from_value(agent.session().state(PLAN_STATE).unwrap()),
+            Some(PlanState { mode: AgentMode::Plan, plan: Some(v2.into()), approved: None, draft: None })
+        );
     }
 
     #[tokio::test]

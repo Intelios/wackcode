@@ -75,7 +75,7 @@ pub mod ask {
 /// Plan mode: the state the session saves and the names the transcript looks for.
 pub mod plan {
     pub use wack_agent::plan::{
-        PLAN_MODE_COMPLETE, PLAN_MODE_ENTER, PLAN_STATE, PlanState, normalize_plan,
+        PLAN_MODE_COMPLETE, PLAN_MODE_ENTER, PLAN_STATE, PlanState, READ_PLAN, ReadablePlan, normalize_plan,
         proposed::{Proposed, parse as parse_proposed},
     };
 }

@@ -138,7 +138,7 @@ impl Printer {
                 self.asking.ask(id, questions, wrap_up);
             }
             Event::State { key, value } if key == PLAN_STATE => {
-                if let Some(PlanState { mode, plan: Some(plan) }) = PlanState::from_value(&value) {
+                if let Some(PlanState { mode, plan: Some(plan), .. }) = PlanState::from_value(&value) {
                     Self::break_line(&mut state);
                     println!("\n{}\n\n{plan}\n", paint("1;35", &format!("Proposed plan ({})", mode.label())));
                 }

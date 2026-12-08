@@ -654,6 +654,19 @@ pub fn chat_start_turn() -> Vec<Item> {
     items(&conversation, &[], START)
 }
 
+/// A live first turn whose automatic title failed: the notice sits once at the start under the
+/// opening prompt, above the work and reply rather than pinned at the bottom.
+pub fn title_failed_turn() -> Vec<Item> {
+    let mut conversation = Conversation::default();
+    conversation.send("Add a timeout flag to the CLI runner so long commands fail cleanly instead of hanging.", START - 6_000);
+    if let Some(crate::conversation::Entry::Turn(turn)) = conversation.entries.get_mut(1) {
+        turn.leading_notices.push(wack_core::title::FAILED.into());
+    }
+    call(&mut conversation, "r1", "read", json!({ "path": "crates/wack-cli/src/main.rs" }), Some("1: fn main() {}"), START - 4_000);
+    conversation.apply(&Event::Text("I'll wire `--timeout` into the CLI options and pass it through to `Runner`.".into()), START - 1_000);
+    items(&conversation, &[], START)
+}
+
 /// A finished turn with its work log open on the edit's diff.
 pub fn finished_turn() -> Vec<Item> {
     let mut conversation = Conversation::default();

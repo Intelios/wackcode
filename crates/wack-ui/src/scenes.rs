@@ -1704,6 +1704,26 @@ pub fn all() -> Vec<Scene> {
             build: |_, cx| title_scene(TitleScene::Backdrop, cx),
         },
         Scene {
+            name: "chat-title-failed",
+            description: "Automatic title failed: shown once under the opening prompt, above the live turn rather than stuck at the bottom.",
+            size: WINDOW,
+            build: |_, cx| {
+                cx.new(|_| {
+                    Shell::showing_tabs(
+                        fixtures::sidebar(Selected::Working),
+                        Screen::Chat {
+                            title: "Add a timeout flag to the CLI runner so long commands fail…".into(),
+                            project: fixtures::project(),
+                            body: Body::Items(fixtures::title_failed_turn()),
+                            composer: fixtures::composer_working(),
+                        },
+                        fixtures::strip(Some("Add a timeout flag to the CLI runner so long commands fail…")),
+                    )
+                })
+                .into()
+            },
+        },
+        Scene {
             name: "chat-menu",
             description: "A chat's right-click menu from its sidebar row: Rename, its folder and file, its path, Close tab and Archive.",
             size: WINDOW,
@@ -3222,6 +3242,11 @@ fn providers_scene_over(state: Providers, sidebar_hidden: bool, backdrop: Option
                         "z-ai/glm-5.3",
                         "mistralai/devstral-3",
                         "moonshotai/kimi-k3.1",
+                        "google/gemini-3.5-pro",
+                        "google/gemini-3.5-flash",
+                        "qwen/qwen3-coder-plus",
+                        "openai/gpt-5.6-mini",
+                        "anthropic/claude-sonnet-5.5",
                     ];
                     let models = ids
                         .into_iter()
@@ -3234,7 +3259,12 @@ fn providers_scene_over(state: Providers, sidebar_hidden: bool, backdrop: Option
                         })
                         .collect();
                     let filter = cx.new(|cx| crate::text_field::TextField::new(crate::typography::Type::Ui, "Filter", cx));
-                    Fetch::Listed(FetchList { host: "openrouter.ai".into(), models, filter })
+                    Fetch::Listed(FetchList {
+                        host: "openrouter.ai".into(),
+                        models,
+                        filter,
+                        scroll: gpui::ScrollHandle::new(),
+                    })
                 }
             };
         }

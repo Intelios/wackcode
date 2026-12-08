@@ -166,6 +166,9 @@ pub fn entry_items(
             }
             Entry::Turn(turn) => {
                 let key = format!("turn-{index}");
+                for notice in &turn.leading_notices {
+                    items.push(Item::Notice { text: notice.clone().into(), failed: false });
+                }
                 // A turn folds its work behind one line over its answer once the user has answered
                 // it, or once its run finished with an answer to show ([`finished`]).
                 let rescued = rescued_answer(conversation, index, turn);
@@ -4096,5 +4099,24 @@ mod tests {
         }
         // 50 calls on a >150 KB thought used to take ~1,000 ms in debug; O(max) takes a few ms.
         assert!(start.elapsed() < std::time::Duration::from_millis(200), "50 tail extractions took {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn leading_notices_render_at_the_start_of_the_turn_while_trailing_notices_stay_at_the_end() {
+        let mut conversation = Conversation::default();
+        conversation.send("Fix the login flow", 1_000);
+        if let Some(Entry::Turn(turn)) = conversation.entries.get_mut(1) {
+            turn.leading_notices.push(wack_core::title::FAILED.into());
+        }
+        call(&mut conversation, "r1", "read", json!({ "path": "/repo/a.rs" }), Some("x"));
+        conversation.apply(&wack_core::Event::Text("Done.".into()), 2_000);
+        conversation.apply(&wack_core::Event::Notice("In-turn notice.".into()), 2_500);
+        assert_eq!(shape(&shown(&conversation, &[])), ["prompt", "notice", "work", "reply", "notice"]);
+
+        conversation.finish(&Ok(wack_core::Outcome::Done), 3_000);
+        let folded = shown(&conversation, &[]);
+        assert_eq!(shape(&folded), ["prompt", "notice", "folded", "reply", "notice"]);
+        assert!(matches!(&folded[1], Item::Notice { text, failed: false } if text.as_ref() == wack_core::title::FAILED));
+        assert!(matches!(&folded[4], Item::Notice { text, failed: false } if text.as_ref() == "In-turn notice."));
     }
 }

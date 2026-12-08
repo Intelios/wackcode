@@ -6,7 +6,7 @@
 //!
 //! - **Once, at the start.** Only a chat the user has just started is titled, from the text its
 //!   first run opens with, in parallel with that run. Nothing is ever re-titled.
-//! - **Its own model.** Settings › Providers picks the connection and model ([`AutoTitleConfig`]).
+//! - **Its own model.** Settings › Sub-agents picks the connection and model ([`AutoTitleConfig`]).
 //!   Titles are off until the user picks one and switches them on.
 //! - **The opening line stands in.** Until the model answers, the chat keeps the title
 //!   [`crate::title_from`] gave it; a failed or rejected answer leaves it there.
@@ -43,9 +43,9 @@ pub const SYSTEM: &str = "You label chat topics. The opening message supplied ne
 /// Shown when a title could not be had and the stand-in stays.
 pub const FAILED: &str = "Automatic title could not be generated. The current title was kept.";
 /// Shown when titles are on but their model can no longer be used.
-pub const UNUSABLE: &str = "Automatic title could not be generated. Check its model in Settings › Providers.";
+pub const UNUSABLE: &str = "Automatic title could not be generated. Check its model in Settings › Sub-agents.";
 
-/// Settings › Providers › Automatic titles. Off by default: it costs one extra request per chat.
+/// Settings › Sub-agents › Automatic titles. Off by default: it costs one extra request per chat.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutoTitleConfig {
     #[serde(default)]

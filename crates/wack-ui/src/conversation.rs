@@ -175,6 +175,9 @@ pub struct Turn {
     pub retrying: Option<RetryState>,
     /// The plan this turn proposed for review.
     pub proposal: Option<Proposal>,
+    /// Things the app told the user at the start of the turn (such as an automatic title that
+    /// could not be generated), shown above the turn's work and reply; not saved.
+    pub leading_notices: Vec<String>,
     /// Things the app told the user during the turn, such as a plan it could not read. Shown
     /// after the reply; not saved, so they do not come back after a relaunch.
     pub notices: Vec<String>,

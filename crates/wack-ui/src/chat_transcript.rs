@@ -507,9 +507,17 @@ pub fn entry_items(conversation: &Conversation, index: usize, scratchpad: &Path,
 #[allow(clippy::too_many_arguments)]
 fn turn_items(conversation: &Conversation, index: usize, turn: &Turn, scratchpad: &Path, open: &HashSet<String>, now: u64, cache: &mut ReplyCache, items: &mut Vec<Item>) {
     let key = format!("turn-{index}");
-    let says_something = turn.live || !turn.steps.is_empty() || !turn.reply.trim().is_empty() || turn.end.is_some() || !turn.notices.is_empty();
+    let says_something = turn.live
+        || !turn.steps.is_empty()
+        || !turn.reply.trim().is_empty()
+        || turn.end.is_some()
+        || !turn.leading_notices.is_empty()
+        || !turn.notices.is_empty();
     if !says_something {
         return;
+    }
+    for notice in &turn.leading_notices {
+        items.push(Item::Notice { text: notice.clone().into(), failed: false });
     }
     if opens_cluster(conversation, index) {
         items.push(Item::ChatSpeaker { live: turn.live });
@@ -1093,5 +1101,35 @@ mod tests {
         let Some(Item::ChatTidied(card)) = expanded.last() else { panic!("expected expanded chat compaction") };
         assert!(card.open && !card.blocks.is_empty());
         assert!(card.text.contains("Staying in Alfama for four nights."));
+    }
+
+    #[test]
+    fn leading_notices_render_before_the_speaker_above_the_reply() {
+        let mut conversation = Conversation::default();
+        conversation.send("Hello", 1_000);
+        if let Some(Entry::Turn(turn)) = conversation.entries.get_mut(1) {
+            turn.leading_notices.push(wack_core::title::FAILED.into());
+        }
+        conversation.apply(&wack_core::Event::Text("Hi there.".into()), 2_000);
+        conversation.apply(&wack_core::Event::Notice("Trailing note.".into()), 2_500);
+        conversation.finish(&Ok(wack_core::Outcome::Done), 3_000);
+
+        let mut cache = ReplyCache::default();
+        let mut items = Vec::new();
+        for index in 0..conversation.entries.len() {
+            entry_items(&conversation, index, Path::new("/s"), &HashSet::new(), 4_000, &mut cache, &mut items);
+        }
+        let kinds: Vec<&str> = items
+            .iter()
+            .map(|item| match item {
+                Item::ChatDivider(_) => "divider",
+                Item::Prompt { .. } => "prompt",
+                Item::Notice { .. } => "notice",
+                Item::ChatSpeaker { .. } => "speaker",
+                Item::ChatBubble { .. } => "bubble",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(kinds, ["divider", "prompt", "notice", "speaker", "bubble", "notice"]);
     }
 }

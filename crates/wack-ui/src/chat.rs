@@ -1015,9 +1015,6 @@ impl ChatSession {
         cx.notify();
     }
 
-    /// Tells the user something about the chat that is not a failure of its run, such as an
-    /// automatic title that could not be had. It joins the latest turn's notices, so a turn still
-    /// streaming stays the last entry; before any turn it stands on its own.
     /// The project folder the chat works in.
     pub fn cwd(&self) -> &std::path::Path {
         &self.cwd
@@ -1081,12 +1078,34 @@ impl ChatSession {
         })
     }
 
+    /// Tells the user something about the chat that is not a failure of its run. It joins the
+    /// latest turn's notices, so a turn still streaming stays the last entry; before any turn it
+    /// stands on its own.
     pub fn note(&mut self, message: String, cx: &mut Context<Self>) {
-        let last_turn = self.conversation.entries.iter().rposition(|entry| matches!(entry, Entry::Turn(_)));
-        match last_turn {
+        self.note_in_turn(message, false, cx);
+    }
+
+    /// Tells the user something from the start of the chat (such as an automatic title that could
+    /// not be generated) above the first turn's work and reply, so it scrolls away with the top
+    /// instead of staying pinned beneath streaming output; before any turn exists it stands on its own.
+    pub fn note_at_start(&mut self, message: String, cx: &mut Context<Self>) {
+        self.note_in_turn(message, true, cx);
+    }
+
+    fn note_in_turn(&mut self, message: String, at_start: bool, cx: &mut Context<Self>) {
+        let turn_index = if at_start {
+            self.conversation.entries.iter().position(|entry| matches!(entry, Entry::Turn(_)))
+        } else {
+            self.conversation.entries.iter().rposition(|entry| matches!(entry, Entry::Turn(_)))
+        };
+        match turn_index {
             Some(index) => {
                 if let Some(Entry::Turn(turn)) = self.conversation.entries.get_mut(index) {
-                    turn.notices.push(message);
+                    if at_start {
+                        turn.leading_notices.push(message);
+                    } else {
+                        turn.notices.push(message);
+                    }
                 }
                 self.refresh_entry(index);
             }

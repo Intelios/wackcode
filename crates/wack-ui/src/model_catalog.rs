@@ -13,7 +13,7 @@
 
 use std::sync::Arc;
 
-use gpui::{AnyElement, ElementId, Entity, SharedString, anchored, deferred, div, prelude::*, px};
+use gpui::{AnyElement, ElementId, Entity, ScrollHandle, SharedString, anchored, deferred, div, prelude::*, px};
 use wack_core::catalog::Catalog;
 
 use crate::{
@@ -97,6 +97,7 @@ pub enum FetchView {
     Listed {
         host: SharedString,
         filter: Entity<TextField>,
+        scroll: ScrollHandle,
         /// The models the filter leaves, up to [`FETCH_SHOWN`].
         rows: Vec<Fetched>,
         /// How many more the filter leaves than are drawn.
@@ -263,7 +264,7 @@ pub fn fetch_picker(view: &FetchView, theme: &Theme) -> Option<AnyElement> {
             )
             .tag("fetch-models-failed")
             .into_any_element(),
-        FetchView::Listed { host, filter, rows, more, total, ticked, addable } => {
+        FetchView::Listed { host, filter, scroll, rows, more, total, ticked, addable } => {
             let head = div()
                 .flex()
                 .items_center()
@@ -289,6 +290,7 @@ pub fn fetch_picker(view: &FetchView, theme: &Theme) -> Option<AnyElement> {
             if *more > 0 {
                 list = list.child(div().py(px(6.)).typography(Type::Small).text_color(theme.text_faint).child(format!("{} more. Filter to narrow.", thousands(*more))));
             }
+            let list = crate::nested_scroll::wrap(&SharedString::from("fetch-list"), scroll.clone(), list, None);
             let add_label = match ticked {
                 0 => "Add models".to_string(),
                 1 => "Add 1 model".to_string(),

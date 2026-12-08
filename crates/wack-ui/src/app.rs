@@ -293,7 +293,10 @@ pub struct AppState {
     /// Chats whose title the model just changed, for the swap animation. Old entries are left to
     /// be replaced: [`TitleSwap::live`] tells the views when one is over.
     pub title_swaps: HashMap<String, TitleSwap>,
-    /// Settings › Providers › Automatic titles: the model list is open, and why the last change
+    /// Settings › Sub-agents › Automatic titles: whether this session has already shown a failure
+    /// notice in a chat transcript; cleared when title or connection settings change.
+    title_warned: bool,
+    /// Settings › Sub-agents › Automatic titles: the model list is open, and why the last change
     /// could not be made.
     pub title_models_open: bool,
     pub title_error: Option<SharedString>,
@@ -586,6 +589,7 @@ impl AppState {
             titling: HashMap::new(),
             title_attempts: 0,
             title_swaps: HashMap::new(),
+            title_warned: false,
             title_models_open: false,
             title_error: None,
             summary_models_open: false,
@@ -2562,7 +2566,7 @@ impl AppState {
             None => return,
             Some(Ok(setup)) => setup,
             Some(Err(_)) => {
-                self.note(chat, title::UNUSABLE, cx);
+                self.note_title_problem(chat, title::UNUSABLE, cx);
                 return;
             }
         };
@@ -2597,7 +2601,7 @@ impl AppState {
         }
         self.titling.remove(chat);
         let Ok(Some(name)) = result else {
-            self.note(chat, title::FAILED, cx);
+            self.note_title_problem(chat, title::FAILED, cx);
             return;
         };
         let Some(old) = self.store.chat(chat).map(|listed| listed.title.clone()) else {
@@ -2883,6 +2887,16 @@ impl AppState {
         }
     }
 
+    fn note_title_problem(&mut self, chat: &str, message: &str, cx: &mut Context<Self>) {
+        if self.title_warned {
+            return;
+        }
+        if let Some(session) = self.sessions.get(chat) {
+            self.title_warned = true;
+            session.update(cx, |session, cx| session.note_at_start(message.to_string(), cx));
+        }
+    }
+
     /// Names a chat as the user typed it. It wins over an automatic title still on its way.
     pub fn rename_chat(&mut self, chat: &str, name: &str, cx: &mut Context<Self>) {
         let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -2968,6 +2982,7 @@ impl AppState {
 
     fn set_auto_title(&mut self, config: AutoTitleConfig, cx: &mut Context<Self>) {
         self.title_error = self.store.set_auto_title(config).err().map(Into::into);
+        self.title_warned = false;
         cx.notify();
     }
 
@@ -4385,6 +4400,7 @@ impl AppState {
                 .detach();
                 self.watch_form(cx);
                 self.sync_suggestion_views(cx);
+                self.title_warned = false;
             }
             Err(message) => {
                 self.form.error = Some(message.into());
@@ -4633,7 +4649,12 @@ impl AppState {
             TextFieldEvent::Enter => app.add_fetched_models(cx),
             _ => {}
         }));
-        self.form.fetch = crate::settings::Fetch::Listed(crate::settings::FetchList { host, models, filter });
+        self.form.fetch = crate::settings::Fetch::Listed(crate::settings::FetchList {
+            host,
+            models,
+            filter,
+            scroll: gpui::ScrollHandle::new(),
+        });
         cx.notify();
     }
 
@@ -4707,6 +4728,7 @@ impl AppState {
         match self.store.set_connection_enabled(id, on) {
             Ok(()) => {
                 self.form.error = None;
+                self.title_warned = false;
                 self.sync_suggestion_views(cx);
             }
             Err(message) => self.form.error = Some(message.into()),
@@ -4718,6 +4740,7 @@ impl AppState {
         match self.store.remove_connection(id) {
             Ok(()) => {
                 self.form.error = None;
+                self.title_warned = false;
                 if self.form.editing.as_deref() == Some(id) {
                     self.form.close(cx);
                     self.watch_form(cx);

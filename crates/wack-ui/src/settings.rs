@@ -31,7 +31,7 @@
 
 use std::{collections::HashSet, f32::consts::PI};
 
-use gpui::{AnyElement, App, AppContext, Entity, EntityId, Pixels, SharedString, Transformation, div, prelude::*, px, radians};
+use gpui::{AnyElement, App, AppContext, Entity, EntityId, Pixels, ScrollHandle, SharedString, Transformation, div, prelude::*, px, radians};
 use wack_core::{
     Connection, DEFAULT_EFFORTS, Model, NewConnection, Reasoning, WireFormat,
     catalog::{self, Match, Suggestion},
@@ -119,6 +119,7 @@ pub struct FetchList {
     pub models: Vec<Fetched>,
     /// Narrows a long list.
     pub filter: Entity<TextField>,
+    pub scroll: ScrollHandle,
 }
 
 /// One model a provider listed.
@@ -466,6 +467,7 @@ impl ProviderForm {
                 FetchView::Listed {
                     host: list.host.clone(),
                     filter: list.filter.clone(),
+                    scroll: list.scroll.clone(),
                     more: matching.len().saturating_sub(FETCH_SHOWN),
                     rows: matching.into_iter().take(FETCH_SHOWN).cloned().collect(),
                     total: list.models.len(),

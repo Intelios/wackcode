@@ -6,8 +6,8 @@
 //!   did. The socket's screenshots need GPUI's test mode, which draws after every event instead of
 //!   once a refresh; `--smooth` leaves it (and screenshots) out, so the app draws as a release
 //!   build does. Use it to judge how scrolling and motion feel (docs/testing.md).
-//! - `cargo xtask bundle`: a release build in `target/release/WackCode.app`, signed ad hoc
-//!   (notarization is out of scope).
+//! - `cargo xtask bundle`: a release build in `target/release/WackCode.app`, signed ad hoc and
+//!   installed over `/Applications/WackCode.app` (notarization is out of scope).
 //!
 //! The browser engine (CEF) only works from inside a bundle, which is why `cargo dev` no longer
 //! runs the bare binary; `bundle.rs` holds the layout and its invariants.
@@ -15,10 +15,11 @@
 mod bundle;
 
 use std::{
-    fs,
+    fs, io,
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::Command,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use bundle::{Flavour, Notice, Sources};
@@ -169,6 +170,66 @@ fn dev(mut app_args: Vec<String>) -> Result<(), String> {
     Err(format!("Could not start {}: {error}", executable.display()))
 }
 
+fn install_release(app: &Path, applications: &Path) -> Result<PathBuf, String> {
+    let name = app
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("The release bundle has no valid file name.")?;
+    let installed = applications.join(name);
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let staging = applications.join(format!(
+        ".{name}.installing-{}-{unique}",
+        std::process::id()
+    ));
+    let previous = applications.join(format!(".{name}.previous-{}-{unique}", std::process::id()));
+
+    let replaced = match fs::symlink_metadata(&installed) {
+        Ok(_) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("Could not inspect {}: {e}", installed.display())),
+    };
+
+    if let Err(message) = bundle::copy_tree(app, &staging) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(message);
+    }
+    if replaced
+        && let Err(error) = fs::rename(&installed, &previous)
+    {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(format!("Could not move aside {}: {error}", installed.display()));
+    }
+    if let Err(error) = fs::rename(&staging, &installed) {
+        let _ = fs::remove_dir_all(&staging);
+        if replaced {
+            fs::rename(&previous, &installed).map_err(|restore| {
+                format!(
+                    "Could not install {}: {error}. Restoring the previous app also failed: {restore}. It remains at {}.",
+                    installed.display(),
+                    previous.display()
+                )
+            })?;
+        }
+        return Err(format!(
+            "Could not install {}: {error}",
+            installed.display()
+        ));
+    }
+    if replaced {
+        fs::remove_dir_all(&previous).map_err(|e| {
+            format!(
+                "Installed {}, but could not remove the previous app at {}: {e}",
+                installed.display(),
+                previous.display()
+            )
+        })?;
+    }
+    Ok(installed)
+}
+
 fn release_bundle() -> Result<(), String> {
     cargo_build(true, &[])?;
     let profile_dir = target_dir().join("release");
@@ -193,13 +254,43 @@ fn release_bundle() -> Result<(), String> {
             return Err(format!("codesign failed for {}", part.display()));
         }
     }
-    println!("{}", app.display());
+    let installed = install_release(&app, Path::new("/Applications"))?;
+    println!("{}", installed.display());
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installs_and_replaces_the_whole_release_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source/WackCode.app");
+        let applications = dir.path().join("Applications");
+        fs::create_dir_all(source.join("Contents/MacOS")).unwrap();
+        fs::create_dir_all(&applications).unwrap();
+        fs::write(source.join("Contents/MacOS/WackCode"), "first").unwrap();
+
+        let installed = install_release(&source, &applications).unwrap();
+        assert_eq!(installed, applications.join("WackCode.app"));
+        assert_eq!(
+            fs::read_to_string(installed.join("Contents/MacOS/WackCode")).unwrap(),
+            "first"
+        );
+        assert!(source.exists());
+
+        fs::create_dir_all(installed.join("Contents/Resources")).unwrap();
+        fs::write(installed.join("Contents/Resources/stale"), "old").unwrap();
+        fs::write(source.join("Contents/MacOS/WackCode"), "second").unwrap();
+        install_release(&source, &applications).unwrap();
+        assert_eq!(
+            fs::read_to_string(installed.join("Contents/MacOS/WackCode")).unwrap(),
+            "second"
+        );
+        assert!(!installed.join("Contents/Resources/stale").exists());
+        assert_eq!(fs::read_dir(&applications).unwrap().count(), 1);
+    }
 
     #[test]
     fn reads_cefs_licence_from_the_archive_beside_the_distribution() {

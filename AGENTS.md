@@ -56,7 +56,7 @@ WackCode is a native macOS coding agent built in Rust and drawn with GPUI, with 
 | `cargo clippy --workspace` | Lint workspace |
 | `cargo snap --list`, `cargo snap <scene> --theme dark` | Render headless UI scenes to PNG |
 | `cargo dev` (`--smooth` for 60/120 Hz) | Build and run `WackCode Dev.app` with `target/automation.sock` |
-| `cargo xtask bundle` | Build and ad-hoc sign `target/release/WackCode.app` |
+| `cargo xtask bundle` | Build, ad-hoc sign, and install `target/release/WackCode.app` into `/Applications` |
 | `cargo wack run "…"` | Run the agent from the shell ([docs/testing.md](docs/testing.md)) |
 | `cargo deny check licenses` | Verify dependency licences after adding or bumping crates |
 

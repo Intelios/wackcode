@@ -156,10 +156,10 @@ WackCode builds from source with Cargo. No Node, pnpm, or full Xcode app require
 git clone https://github.com/Intelios/wackcode.git
 cd wackcode
 cargo build                # first build downloads the pinned CEF runtime (~100 MB) into target/cef/
-cargo xtask bundle         # assembles and ad-hoc signs target/release/WackCode.app
+cargo xtask bundle         # assembles, ad-hoc signs, and installs WackCode
 ```
 
-Drag `target/release/WackCode.app` into `/Applications`.
+The signed app remains in `target/release/WackCode.app` and is copied to `/Applications/WackCode.app`, replacing any existing install.
 
 Open WackCode, press <kbd>⌘,</kbd> to add a provider in **Settings › Providers**, press <kbd>⌘O</kbd> to add a project folder, and send a message. Try `/init` on a repo to draft its `AGENTS.md`.
 

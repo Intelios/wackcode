@@ -3,7 +3,7 @@
 # bundle, `target/debug/WackCode Dev.app`, because the browser engine needs one
 # (apps/xtask/src/bundle.rs holds the layout and its invariants).
 dev = "run -q -p xtask -- dev"
-# Bundles: `cargo xtask bundle` writes the release app, `target/release/WackCode.app`.
+# Bundles: `cargo xtask bundle` signs target/release/WackCode.app and installs it in /Applications.
 xtask = "run -q -p xtask --"
 # Render UI scenes to PNG files: `cargo snap --list`, `cargo snap shell --theme dark`.
 snap = "run -p gallery --"

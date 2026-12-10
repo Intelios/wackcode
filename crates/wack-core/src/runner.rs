@@ -427,6 +427,17 @@ impl Runner {
             .and_then(|sessions| sessions.get(&key).cloned())
     }
 
+    /// `(active_commands, total_sessions)` across all projects, for Developer diagnostics.
+    pub fn summary(&self) -> (usize, usize) {
+        self.sessions
+            .lock()
+            .map(|sessions| {
+                let active = sessions.values().filter(|session| session.is_active()).count();
+                (active, sessions.len())
+            })
+            .unwrap_or((0, 0))
+    }
+
     /// Starts `command` in `cwd` if no active session of `kind` is already running there;
     /// otherwise returns the active session without spawning a duplicate.
     pub fn start(

@@ -63,6 +63,9 @@ use crate::{
         OpenPrompt, SavePrompt, ClosePrompt, AskRestorePrompt, CancelRestorePrompt, ConfirmRestorePrompt,
         TogglePromptDefault, AskRestoreAllPrompts, CancelRestoreAllPrompts, ConfirmRestoreAllPrompts,
         EnterCodeArea, EnterChatArea, UseIdea, RevealScratchpad, CopyScratchpadPath,
+        ClickVersionFooter, ToggleDevOverlay, ToggleDevOverlayExpanded, CycleDevOverlayCorner, SetDevOverlayCorner,
+        SetDevOverlayTab, SetDevSampleInterval, RescanDevStorage, RevealDataFolder, ClearGpuCaches,
+        CopyDiagnosticsReport, SaveDiagnosticsReport, HideDeveloperSection,
     },
     app::{AppState, Menu, RenamePlace, Selection, shown_path},
     appearance_page::AppearanceData,
@@ -213,6 +216,8 @@ pub struct Shell {
     scene_prompt_menu: Option<(gpui::Point<Pixels>, crate::context_menu::PromptFacts)>,
     /// A scene's backdrop; the app's comes from the store.
     scene_backdrop: Option<Picture>,
+    /// A scene's floating Developer overlay; the app's comes from `AppState`.
+    scene_dev_overlay: Option<crate::dev_page::DeveloperData>,
     _activation: Option<Subscription>,
     _bounds: Option<Subscription>,
     /// The last normal-mode window geometry seen for this window, so activation events that
@@ -349,6 +354,7 @@ impl Shell {
             scene_chat_menu: None,
             scene_prompt_menu: None,
             scene_backdrop: None,
+            scene_dev_overlay: None,
             _activation: Some(activation),
             _bounds: Some(bounds),
             last_window,
@@ -407,6 +413,7 @@ impl Shell {
             scene_chat_menu: None,
             scene_prompt_menu: None,
             scene_backdrop: None,
+            scene_dev_overlay: None,
             _activation: None,
             _bounds: None,
             last_window: None,
@@ -466,6 +473,12 @@ impl Shell {
     /// A scene drawn over a backdrop.
     pub fn with_backdrop(mut self, picture: Picture) -> Self {
         self.scene_backdrop = Some(picture);
+        self
+    }
+
+    /// A scene showing the floating Developer HUD / inspector overlay.
+    pub fn with_dev_overlay(mut self, data: crate::dev_page::DeveloperData) -> Self {
+        self.scene_dev_overlay = Some(data);
         self
     }
 
@@ -1127,6 +1140,7 @@ fn settings_editor_open(app: &AppState) -> bool {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         tags::frame_started();
+        crate::frames::begin_frame();
         let theme = Theme::get(cx).clone();
         self.focus_field(window, cx);
         let command_editor_open = self.app().is_some_and(|app| app.read(cx).command_editor.is_some());
@@ -1150,9 +1164,16 @@ impl Render for Shell {
         }
         crate::browser::set_tab_drag(self.dragging.is_some());
         let (sidebar_data, screen, strip) = match &self.source {
-            Source::Live(app) => live_view(app.read(cx), cx),
+            Source::Live(app) => live_view(app.read(cx), window, cx),
             Source::Fixed(fixed) => fixed.as_ref().clone(),
             Source::Failed(data) => (SidebarData::default(), Screen::Failed(data.clone()), StripData::default()),
+        };
+        let dev_overlay = match &self.source {
+            Source::Live(app) => {
+                let app = app.read(cx);
+                app.dev_overlay_visible().then(|| app.dev_data(window, cx))
+            }
+            _ => self.scene_dev_overlay.clone(),
         };
         self.paddle(&sidebar_data, cx);
         // A chat's right-click menu, over everything.
@@ -1414,7 +1435,13 @@ impl Render for Shell {
         let gutter = FRAME_GUTTER;
         // While Settings is open the sidebar's pane holds its navigation.
         let settings_nav = match &screen {
-            Screen::Settings(data) => Some((data.section, settings::NavConnection::list(&data.providers), data.prompts.config.customised_count())),
+            Screen::Settings(data) => Some((
+                data.section,
+                settings::NavConnection::list(&data.providers),
+                data.prompts.config.customised_count(),
+                data.dev_unlocked,
+                data.version_hint.clone(),
+            )),
             _ => None,
         };
         let sidebar = solution.sidebar.then(|| {
@@ -1446,7 +1473,9 @@ impl Render for Shell {
                         rebuild_step,
                         "rebuild-sidebar-rows",
                         div().w_full().flex_1().min_h_0().flex().flex_col().child(match settings_nav {
-                            Some((section, connections, prompt_count)) => settings::nav(section, connections, prompt_count, &theme).into_any_element(),
+                            Some((section, connections, prompt_count, dev_unlocked, version_hint)) => {
+                                settings::nav(section, connections, prompt_count, dev_unlocked, version_hint, &theme).into_any_element()
+                            }
                             None => hop_in(
                                 "hop-sidebar",
                                 Sidebar::new(sidebar_data).transitioning(archived_shown, outgoing_archived).into_any_element(),
@@ -2067,6 +2096,63 @@ impl Render for Shell {
                     shell.with_app(cx, |app, cx| app.clear_browsing_data(cx))
                 }))
                 .on_action(cx.listener(|_, action: &RevealUsageFolder, _, _| crate::memory_page::reveal(&action.path)))
+                .on_action(cx.listener(|shell, _: &ClickVersionFooter, _, cx| shell.with_app(cx, |app, cx| app.click_version_footer(cx))))
+                .on_action(cx.listener(|shell, _: &ToggleDevOverlay, _, cx| shell.with_app(cx, |app, cx| app.toggle_dev_overlay(cx))))
+                .on_action(cx.listener(|shell, _: &ToggleDevOverlayExpanded, _, cx| shell.with_app(cx, |app, cx| app.toggle_dev_overlay_expanded(cx))))
+                .on_action(cx.listener(|shell, _: &CycleDevOverlayCorner, _, cx| shell.with_app(cx, |app, cx| app.cycle_dev_overlay_corner(cx))))
+                .on_action(cx.listener(|shell, action: &SetDevOverlayCorner, _, cx| {
+                    let corner = action.corner;
+                    shell.with_app(cx, |app, cx| app.set_dev_overlay_corner(corner, cx));
+                }))
+                .on_action(cx.listener(|shell, action: &SetDevOverlayTab, _, cx| {
+                    let tab = action.tab;
+                    shell.with_app(cx, |app, cx| app.set_dev_overlay_tab(tab, cx));
+                }))
+                .on_action(cx.listener(|shell, action: &SetDevSampleInterval, _, cx| {
+                    let ms = action.ms;
+                    shell.with_app(cx, |app, cx| app.set_dev_sample_interval(ms, cx));
+                }))
+                .on_action(cx.listener(|shell, _: &RescanDevStorage, _, cx| shell.with_app(cx, |app, cx| app.rescan_dev_storage(cx))))
+                .on_action(cx.listener(|shell, _: &RevealDataFolder, _, cx| {
+                    if let Some(app) = shell.app() {
+                        crate::memory_page::reveal(app.read(cx).store().data_folder());
+                    }
+                }))
+                .on_action(cx.listener(|shell, _: &ClearGpuCaches, _, cx| shell.with_app(cx, |app, cx| app.clear_gpu_caches(cx))))
+                .on_action(cx.listener(|shell, _: &CopyDiagnosticsReport, window, cx| {
+                    if let Some(app) = shell.app() {
+                        let md = app.read(cx).diagnostic_report(window, cx).to_markdown();
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(md));
+                        app.update(cx, |app, cx| app.set_dev_notice("Copied redacted diagnostic report", cx));
+                    }
+                }))
+                .on_action(cx.listener(|shell, _: &SaveDiagnosticsReport, window, cx| {
+                    let Some(app) = shell.app() else { return };
+                    let json = match app.read(cx).diagnostic_report(window, cx).to_json_pretty() {
+                        Ok(json) => json,
+                        Err(error) => {
+                            app.update(cx, |app, cx| app.set_dev_error(error, cx));
+                            return;
+                        }
+                    };
+                    let dir = std::env::var_os("HOME")
+                        .map(|h| std::path::PathBuf::from(h).join("Downloads"))
+                        .filter(|p| p.is_dir())
+                        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+                    let name = format!("wackcode-diagnostics-{}.json", crate::chat::now_millis() / 1000);
+                    let chosen = cx.prompt_for_new_path(&dir, Some(&name));
+                    cx.spawn(async move |_, cx| {
+                        if let Ok(Ok(Some(path))) = chosen.await {
+                            let written = std::fs::write(&path, json);
+                            app.update(cx, |app, cx| match written {
+                                Ok(()) => app.set_dev_notice(format!("Saved {}", wack_core::diagnostics::redact_home(&path)), cx),
+                                Err(error) => app.set_dev_error(format!("Could not save report: {error}"), cx),
+                            });
+                        }
+                    })
+                    .detach();
+                }))
+                .on_action(cx.listener(|shell, _: &HideDeveloperSection, _, cx| shell.with_app(cx, |app, cx| app.hide_developer_section(cx))))
                 .on_action(cx.listener(|shell, action: &SwitchSkill, _, cx| {
                     let (key, on) = (action.key.clone(), action.on);
                     shell.with_app(cx, |app, cx| app.switch_skill(&key, on, cx));
@@ -2789,6 +2875,8 @@ impl Render for Shell {
                         .child(crate::select::Overlay::new(self.text_selection.clone(), theme.clone(), still))
                         .children(lightbox.map(|lightbox| crate::pictures::LightboxView { lightbox })),
                 })
+                .children(dev_overlay.map(|data| crate::dev_overlay::view(data, viewport, &theme)))
+                .child(present_mark(crate::frames::end_frame))
                 .child(present_mark(crate::browser::end_frame)),
         )
     }
@@ -2879,7 +2967,7 @@ impl StripData {
 }
 
 /// The sidebar, screen and title strip for the app's current state.
-fn live_view(app: &AppState, cx: &App) -> (SidebarData, Screen, StripData) {
+fn live_view(app: &AppState, window: &Window, cx: &App) -> (SidebarData, Screen, StripData) {
     let store = app.store();
     let still = cx.reduce_motion();
     // How a chat's title is drawn in `place`: the rename field where it is being renamed, the
@@ -3021,6 +3109,9 @@ fn live_view(app: &AppState, cx: &App) -> (SidebarData, Screen, StripData) {
                 mcp: app.mcp_data(),
                 browser: app.browser_data(),
                 computer: app.computer_data(),
+                developer: if app.settings_section == Section::Developer { app.dev_data(window, cx) } else { Default::default() },
+                dev_unlocked: app.developer_unlocked(),
+                version_hint: app.version_hint(),
             }))
         }
         Selection::NewChatArea => {

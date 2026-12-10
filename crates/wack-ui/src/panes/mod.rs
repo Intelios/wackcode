@@ -438,4 +438,9 @@ impl ChatPanes {
             _ => None,
         }
     }
+
+    /// How many live terminal pane models this chat currently owns, for Developer diagnostics.
+    pub fn terminal_count(&self) -> usize {
+        self.models.values().filter(|(model, _)| matches!(model, PaneModel::Terminal(_))).count()
+    }
 }

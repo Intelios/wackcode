@@ -339,7 +339,50 @@ pub struct AppState {
     /// A message refused as an unknown command (whose composer, its text): ↩ again with the text
     /// unchanged sends it as written.
     literal: Option<(Option<String>, String)>,
+    /// Developer diagnostics state, live sampling timer (only active while overlay or Developer
+    /// page is open), and the Settings sidebar 5-click unlock counter.
+    dev: DevState,
     _subscriptions: Vec<Subscription>,
+}
+
+struct DevState {
+    launch_at: std::time::Instant,
+    version_clicks: crate::dev_page::VersionClicks,
+    version_hint: Option<SharedString>,
+    version_hint_clear: Option<Task<()>>,
+    sampler: std::sync::Arc<std::sync::Mutex<wack_core::diagnostics::ProcessSampler>>,
+    process: wack_core::diagnostics::ProcessSnapshot,
+    history: std::collections::VecDeque<crate::dev_page::HistoryPoint>,
+    storage: Option<wack_core::diagnostics::StorageBreakdown>,
+    storage_scanning: bool,
+    sampling: bool,
+    ticker: Option<Task<()>>,
+    ticker_ms: u32,
+    notice: Option<SharedString>,
+    notice_clear: Option<Task<()>>,
+    error: Option<SharedString>,
+}
+
+impl Default for DevState {
+    fn default() -> Self {
+        Self {
+            launch_at: std::time::Instant::now(),
+            version_clicks: Default::default(),
+            version_hint: None,
+            version_hint_clear: None,
+            sampler: std::sync::Arc::new(std::sync::Mutex::new(wack_core::diagnostics::ProcessSampler::default())),
+            process: Default::default(),
+            history: std::collections::VecDeque::with_capacity(60),
+            storage: None,
+            storage_scanning: false,
+            sampling: false,
+            ticker: None,
+            ticker_ms: 0,
+            notice: None,
+            notice_clear: None,
+            error: None,
+        }
+    }
 }
 
 /// Cached workspace file listing for Code's `@` picker, per project folder.
@@ -599,6 +642,7 @@ impl AppState {
             chat_menu: None,
             prompt_menu: None,
             project_picker: false,
+            dev: DevState::default(),
             _subscriptions: subscriptions,
         };
         app.watch_form(cx);
@@ -608,6 +652,7 @@ impl AppState {
         cx.observe_global::<crate::theme::Theme>(|app, cx| app.computer.set_cursor_appearance(crate::theme::Theme::get(cx).cursor_appearance())).detach();
         app.select(selection, cx);
         app.start_usage_tasks(cx);
+        app.sync_dev_monitoring(cx);
         app
     }
 
@@ -1979,6 +2024,7 @@ impl AppState {
         self.command_editor = None;
         self.selection = selection;
         self.save_ui();
+        self.sync_dev_monitoring(cx);
         cx.notify();
     }
 
@@ -3243,7 +3289,13 @@ impl AppState {
     /// Shows a Settings section. Memory's overview is read afresh as it opens: a run may have
     /// saved a note since.
     pub fn open_settings_section(&mut self, section: Section, cx: &mut Context<Self>) {
+        if section == Section::Developer && !self.store.developer_config().unlocked {
+            return;
+        }
         self.settings_section = section;
+        if self.selection != Selection::Settings {
+            self.select(Selection::Settings, cx);
+        }
         if section == Section::Providers {
             self.ensure_catalog(cx);
         }
@@ -3272,6 +3324,11 @@ impl AppState {
                 self.browser_clearing = Default::default();
             }
         }
+        if section == Section::Developer {
+            self.dev.error = None;
+            self.ensure_dev_storage_scan(false, cx);
+        }
+        self.sync_dev_monitoring(cx);
         cx.notify();
     }
 
@@ -6992,6 +7049,429 @@ impl AppState {
             return None;
         }
         crate::slash_menu::hint_note(find(&self.commands, name)?)
+    }
+}
+
+/// Developer diagnostics, hidden 5-click unlock, live sampling timer, and bug-report export.
+impl AppState {
+    pub fn developer_unlocked(&self) -> bool {
+        self.store.developer_config().unlocked
+    }
+
+    pub fn version_hint(&self) -> Option<SharedString> {
+        self.dev.version_hint.clone()
+    }
+
+    pub fn dev_overlay_visible(&self) -> bool {
+        let cfg = self.store.developer_config();
+        cfg.unlocked && cfg.overlay_visible
+    }
+
+    /// Click on the Settings sidebar WackCode duck + version footer.
+    pub fn click_version_footer(&mut self, cx: &mut Context<Self>) {
+        if self.store.developer_config().unlocked {
+            self.open_settings_section(Section::Developer, cx);
+            return;
+        }
+        match self.dev.version_clicks.tap(std::time::Instant::now()) {
+            crate::dev_page::UnlockStep::Silent => {
+                self.dev.version_hint = None;
+                self.dev.version_hint_clear = None;
+            }
+            crate::dev_page::UnlockStep::Remaining(left) => {
+                self.dev.version_hint = Some(crate::dev_page::VersionClicks::hint_text(left));
+                self.dev.version_hint_clear = Some(cx.spawn(async move |app, cx| {
+                    cx.background_executor().timer(crate::dev_page::UNLOCK_WINDOW).await;
+                    let _ = app.update(cx, |app, cx| {
+                        app.dev.version_hint = None;
+                        app.dev.version_clicks.reset();
+                        cx.notify();
+                    });
+                }));
+                cx.notify();
+            }
+            crate::dev_page::UnlockStep::Unlocked => {
+                self.dev.version_hint = None;
+                self.dev.version_hint_clear = None;
+                let mut config = self.store.developer_config().clone();
+                config.unlocked = true;
+                self.dev.error = self.store.set_developer_config(config).err().map(Into::into);
+                self.set_dev_notice("Developer tools unlocked", cx);
+                self.open_settings_section(Section::Developer, cx);
+            }
+        }
+    }
+
+    pub fn toggle_dev_overlay(&mut self, cx: &mut Context<Self>) {
+        let mut config = self.store.developer_config().clone();
+        if !config.unlocked {
+            return;
+        }
+        config.overlay_visible = !config.overlay_visible;
+        self.save_dev_config(config, cx);
+    }
+
+    pub fn toggle_dev_overlay_expanded(&mut self, cx: &mut Context<Self>) {
+        let mut config = self.store.developer_config().clone();
+        if !config.unlocked {
+            return;
+        }
+        config.overlay_expanded = !config.overlay_expanded;
+        self.save_dev_config(config, cx);
+    }
+
+    pub fn set_dev_overlay_corner(&mut self, corner: wack_core::OverlayCorner, cx: &mut Context<Self>) {
+        let mut config = self.store.developer_config().clone();
+        if !config.unlocked {
+            return;
+        }
+        config.overlay_corner = corner;
+        self.save_dev_config(config, cx);
+    }
+
+    pub fn cycle_dev_overlay_corner(&mut self, cx: &mut Context<Self>) {
+        let next = self.store.developer_config().overlay_corner.next();
+        self.set_dev_overlay_corner(next, cx);
+    }
+
+    pub fn set_dev_overlay_tab(&mut self, tab: wack_core::OverlayTab, cx: &mut Context<Self>) {
+        let mut config = self.store.developer_config().clone();
+        if !config.unlocked {
+            return;
+        }
+        config.overlay_tab = tab;
+        if tab == wack_core::OverlayTab::Disk {
+            self.ensure_dev_storage_scan(false, cx);
+        }
+        self.save_dev_config(config, cx);
+    }
+
+    pub fn set_dev_sample_interval(&mut self, ms: u32, cx: &mut Context<Self>) {
+        let mut config = self.store.developer_config().clone();
+        if !config.unlocked {
+            return;
+        }
+        config.sample_ms = ms;
+        self.save_dev_config(config, cx);
+    }
+
+    pub fn hide_developer_section(&mut self, cx: &mut Context<Self>) {
+        self.dev.version_clicks.reset();
+        self.dev.version_hint = None;
+        self.dev.version_hint_clear = None;
+        self.dev.notice = None;
+        self.dev.notice_clear = None;
+        let mut config = self.store.developer_config().clone();
+        config.unlocked = false;
+        config.overlay_visible = false;
+        self.dev.error = self.store.set_developer_config(config).err().map(Into::into);
+        if self.settings_section == Section::Developer {
+            self.settings_section = Section::Appearance;
+        }
+        self.sync_dev_monitoring(cx);
+        cx.notify();
+    }
+
+    pub fn clear_gpu_caches(&mut self, cx: &mut Context<Self>) {
+        let kept = crate::kept_images::clear_all(cx);
+        let pics = crate::pictures::clear_cache(cx);
+        let backs = crate::backdrop::clear_caches(cx);
+        let rings = crate::ring::clear_cache(cx);
+        let total = kept + pics + backs + rings;
+        cx.refresh_windows();
+        let message = if total == 0 {
+            "GPU caches were already empty".to_string()
+        } else {
+            format!("Released {total} GPU texture{}", if total == 1 { "" } else { "s" })
+        };
+        self.set_dev_notice(message, cx);
+    }
+
+    pub fn rescan_dev_storage(&mut self, cx: &mut Context<Self>) {
+        self.ensure_dev_storage_scan(true, cx);
+    }
+
+    pub fn set_dev_notice(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.dev.notice = Some(message.into());
+        self.dev.notice_clear = Some(cx.spawn(async move |app, cx| {
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+            let _ = app.update(cx, |app, cx| {
+                app.dev.notice = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    pub fn set_dev_error(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.dev.error = Some(message.into());
+        cx.notify();
+    }
+
+    fn save_dev_config(&mut self, config: wack_core::DeveloperConfig, cx: &mut Context<Self>) {
+        self.dev.error = self.store.set_developer_config(config).err().map(Into::into);
+        self.sync_dev_monitoring(cx);
+        cx.notify();
+    }
+
+    fn dev_monitoring_needed(&self) -> bool {
+        let cfg = self.store.developer_config();
+        if !cfg.unlocked {
+            return false;
+        }
+        cfg.overlay_visible || (self.selection == Selection::Settings && self.settings_section == Section::Developer)
+    }
+
+    /// Starts or stops background OS sampling and GPUI frame monitoring so idle overhead is zero
+    /// whenever both the floating overlay and `Settings › Developer` are closed.
+    fn sync_dev_monitoring(&mut self, cx: &mut Context<Self>) {
+        let needed = self.dev_monitoring_needed();
+        crate::frames::set_monitoring(needed);
+        if !needed {
+            self.dev.ticker = None;
+            self.dev.ticker_ms = 0;
+            return;
+        }
+        let interval_ms = self.store.developer_config().clamped_sample_ms();
+        if self.dev.ticker.is_some() && self.dev.ticker_ms == interval_ms {
+            return;
+        }
+        self.dev.ticker_ms = interval_ms;
+        self.sample_process_now(cx);
+        if self.dev.storage.is_none()
+            && (self.settings_section == Section::Developer || self.store.developer_config().overlay_tab == wack_core::OverlayTab::Disk)
+        {
+            self.ensure_dev_storage_scan(false, cx);
+        }
+        self.dev.ticker = Some(cx.spawn(async move |app, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(u64::from(interval_ms))).await;
+                let keep = app
+                    .update(cx, |app, cx| {
+                        if !app.dev_monitoring_needed() {
+                            app.dev.ticker = None;
+                            app.dev.ticker_ms = 0;
+                            crate::frames::set_monitoring(false);
+                            return false;
+                        }
+                        app.sample_process_now(cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn sample_process_now(&mut self, cx: &mut Context<Self>) {
+        if self.dev.sampling {
+            return;
+        }
+        self.dev.sampling = true;
+        let sampler = self.dev.sampler.clone();
+        let task = Tokio::spawn(cx, async move {
+            tokio::task::spawn_blocking(move || {
+                let mut guard = sampler.lock().unwrap_or_else(|e| e.into_inner());
+                guard.sample()
+            })
+            .await
+            .ok()
+        });
+        cx.spawn(async move |app, cx| {
+            let sample = task.await.ok().flatten();
+            let _ = app.update(cx, |app, cx| {
+                app.dev.sampling = false;
+                if let Some(snapshot) = sample {
+                    let point = crate::dev_page::HistoryPoint {
+                        footprint_bytes: snapshot.totals.phys_footprint,
+                        cpu_percent: snapshot.totals.cpu_percent,
+                        disk_bps: snapshot.totals.disk_read_bps.saturating_add(snapshot.totals.disk_write_bps),
+                    };
+                    if app.dev.history.len() >= 60 {
+                        app.dev.history.pop_front();
+                    }
+                    app.dev.history.push_back(point);
+                    app.dev.process = snapshot;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn ensure_dev_storage_scan(&mut self, force: bool, cx: &mut Context<Self>) {
+        if self.dev.storage_scanning {
+            return;
+        }
+        if !force
+            && let Some(storage) = &self.dev.storage
+            && now_millis().saturating_sub(storage.scanned_at_ms) < 30_000
+        {
+            return;
+        }
+        self.dev.storage_scanning = true;
+        let folder = self.store.data_folder().to_path_buf();
+        let task = Tokio::spawn(cx, async move {
+            tokio::task::spawn_blocking(move || wack_core::diagnostics::scan_storage(&folder)).await.ok()
+        });
+        cx.notify();
+        cx.spawn(async move |app, cx| {
+            let result = task.await.ok().flatten();
+            let _ = app.update(cx, |app, cx| {
+                app.dev.storage_scanning = false;
+                if let Some(breakdown) = result {
+                    app.dev.storage = Some(breakdown);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn dev_data(&self, window: &Window, cx: &App) -> crate::dev_page::DeveloperData {
+        let ui = self.ui_diagnostics(window, cx);
+        crate::dev_page::DeveloperData {
+            config: self.store.developer_config().clone(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            build_label: if cfg!(debug_assertions) { "dev".into() } else { "release".into() },
+            uptime_secs: self.dev.launch_at.elapsed().as_secs(),
+            data_folder: wack_core::diagnostics::redact_home(self.store.data_folder()).into(),
+            system: wack_core::diagnostics::SystemInfo::current().clone(),
+            process: self.dev.process.clone(),
+            history: self.dev.history.iter().copied().collect(),
+            disk_io: wack_core::diagnostics::disk_io_snapshot(),
+            storage: self.dev.storage.clone(),
+            storage_scanning: self.dev.storage_scanning,
+            ui,
+            notice: self.dev.notice.clone(),
+            error: self.dev.error.clone(),
+        }
+    }
+
+    pub fn diagnostic_report(&self, window: &Window, cx: &App) -> wack_core::diagnostics::DiagnosticReport {
+        let data = self.dev_data(window, cx);
+        wack_core::diagnostics::DiagnosticReport {
+            schema: 1,
+            app: wack_core::diagnostics::AppMeta {
+                version: data.version.to_string(),
+                build: data.build_label.to_string(),
+                uptime_secs: data.uptime_secs,
+                data_folder: data.data_folder.to_string(),
+                generated_at_ms: now_millis(),
+            },
+            system: data.system,
+            process: data.process,
+            disk_io: data.disk_io,
+            storage: data.storage,
+            ui: data.ui,
+        }
+    }
+
+    fn ui_diagnostics(&self, window: &Window, cx: &App) -> wack_core::diagnostics::UiDiagnosticsSnapshot {
+        let viewport = window.viewport_size();
+        let theme = crate::theme::Theme::get(cx);
+        let (canvas_images, canvas_capacity, backdrop_images, backdrop_capacity) = crate::kept_images::stats(cx);
+        let (picture_thumbs, picture_full, picture_capacity) = crate::pictures::cache_stats(cx);
+        let (backdrop_artworks, backdrop_vibrant, backdrop_baked, backdrop_sources) = crate::backdrop::cache_stats(cx);
+        let (rings, rings_capacity) = crate::ring::cache_stats(cx);
+
+        let mut active_runs = 0usize;
+        let mut transcript_items = 0usize;
+        let mut terminals = 0usize;
+        let mut running_tasks = 0usize;
+        let mut total_tasks = 0usize;
+        let mut active_subagents = 0usize;
+        let mut total_subagents = 0usize;
+        let mut browser_tabs = 0usize;
+        let mut canvases = 0usize;
+
+        for session in self.sessions.values() {
+            let s = session.read(cx);
+            if s.running() {
+                active_runs += 1;
+            }
+            transcript_items += s.items().len();
+            terminals += s.panes.terminal_count();
+            running_tasks += s.tasks.running().len();
+            total_tasks += s.tasks.list().len();
+            active_subagents += s.agents.active().len();
+            total_subagents += s.agents.list().len();
+            browser_tabs += s.tabs.tabs().len();
+            canvases += s.canvases.list().len();
+        }
+        for panes in self.new_chat_panes.values() {
+            terminals += panes.terminal_count();
+        }
+
+        let (active_commands, _) = self.runs.summary();
+        let cef = wack_browser::cef::status();
+
+        let mut mcp_connected = 0usize;
+        let mut mcp_connecting = 0usize;
+        let mut mcp_failed = 0usize;
+        let mut mcp_idle = 0usize;
+        for conn in self.mcp.states() {
+            match conn.state {
+                wack_core::mcp_client::State::Connected { .. } => mcp_connected += 1,
+                wack_core::mcp_client::State::Connecting => mcp_connecting += 1,
+                wack_core::mcp_client::State::Failed(_) => mcp_failed += 1,
+                wack_core::mcp_client::State::Idle => mcp_idle += 1,
+            }
+        }
+        let usage = self.store.usage().status();
+
+        wack_core::diagnostics::UiDiagnosticsSnapshot {
+            window_width: f32::from(viewport.width).round() as u32,
+            window_height: f32::from(viewport.height).round() as u32,
+            scale_factor: window.scale_factor(),
+            theme: format!("{:?}", theme.input.theme),
+            appearance: format!("{:?}", theme.appearance),
+            has_backdrop: theme.input.ground.is_some(),
+            reduce_motion: cx.reduce_motion(),
+            frames: crate::frames::snapshot(Some(window)),
+            gpu_caches: wack_core::diagnostics::GpuCachesSnapshot {
+                canvas_images,
+                canvas_capacity,
+                backdrop_images,
+                backdrop_capacity,
+                picture_thumbs,
+                picture_full,
+                picture_capacity,
+                backdrop_artworks,
+                backdrop_vibrant,
+                backdrop_baked,
+                backdrop_sources,
+                rings,
+                rings_capacity,
+            },
+            subsystems: wack_core::diagnostics::SubsystemsSnapshot {
+                open_sessions: self.sessions.len(),
+                total_chats: self.store.chat_count(),
+                total_projects: self.store.projects().len(),
+                active_runs,
+                transcript_items,
+                terminals,
+                active_commands,
+                running_tasks,
+                total_tasks,
+                active_subagents,
+                total_subagents,
+                browser_phase: cef.phase.to_string(),
+                browser_version: cef.version,
+                browser_tabs,
+                browser_pages: cef.pages,
+                canvases,
+                mcp_connected,
+                mcp_connecting,
+                mcp_failed,
+                mcp_idle,
+                usage_enabled: usage.enabled,
+                usage_pending: usage.pending,
+                usage_dropped: usage.dropped,
+            },
+        }
     }
 }
 

@@ -154,6 +154,11 @@ fn mark(label: &str) -> Option<Icon> {
         "Show the Browser pane when the agent opens a tab" => Icon::Window,
         "Open at" => Icon::Phone,
         "Clear browsing data" => Icon::Trash,
+        "Show floating overlay" => Icon::Activity,
+        "Overlay position" | "Refresh rate" => Icon::Sliders,
+        "Expanded inspector" => Icon::Window,
+        "GPU texture caches" => Icon::Board,
+        "Hide Developer section" => Icon::EyeOff,
         _ => return None,
     })
 }

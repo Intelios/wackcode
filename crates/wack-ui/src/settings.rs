@@ -39,7 +39,7 @@ use wack_core::{
 
 use crate::{
     actions::{
-        AddModelRow, ChooseFormat, CloseConnectionForm, CloseSettings, DiscardConnection, EditConnection, OpenConnectionForm,
+        AddModelRow, ChooseFormat, ClickVersionFooter, CloseConnectionForm, CloseSettings, DiscardConnection, EditConnection, OpenConnectionForm,
         OpenSettingsSection, RemoveConnection, RemoveModelRow, SaveConnection, SetModelFormat, SwitchConnection, ToggleAutoRetry,
         ToggleConnectionKey, ToggleModelEffort, ToggleModelReasoning, ToggleModelRow, ToggleModelVision,
     },
@@ -945,10 +945,11 @@ pub enum Section {
     Web,
     Browser,
     Computer,
+    Developer,
 }
 
 impl Section {
-    pub const ALL: [Section; 14] = [
+    pub const ALL: [Section; 15] = [
         Section::Appearance,
         Section::Providers,
         Section::Prompts,
@@ -963,6 +964,7 @@ impl Section {
         Section::Web,
         Section::Browser,
         Section::Computer,
+        Section::Developer,
     ];
 
     /// The section's icon in the navigation, as version 2 drew them.
@@ -982,6 +984,7 @@ impl Section {
             Section::Web => Icon::Globe,
             Section::Browser => Icon::Window,
             Section::Computer => Icon::Cursor,
+            Section::Developer => Icon::Activity,
         }
     }
 
@@ -1001,6 +1004,7 @@ impl Section {
             Section::Web => "Web",
             Section::Browser => "Browser",
             Section::Computer => "Computer use",
+            Section::Developer => "Developer",
         }
     }
 
@@ -1020,12 +1024,16 @@ impl Section {
             Section::Web => "section-web",
             Section::Browser => "section-browser",
             Section::Computer => "section-computer",
+            Section::Developer => "section-developer",
         }
     }
 }
 
 /// A section in the navigation, and its name there.
 type Entry = (Section, &'static str);
+
+/// The hidden Developer navigation group, shown only after the 5-click duck + version unlock.
+const DEVELOPER_GROUP: (&str, &[Entry]) = ("Developer", &[(Section::Developer, "Developer")]);
 
 /// The navigation's groups, in the sidebar and heading a page shown without it.
 const GROUPS: [(&str, &[Entry]); 4] = [
@@ -1059,6 +1067,11 @@ pub struct SettingsData {
     pub mcp: crate::mcp_page::McpData,
     pub browser: crate::browser_page::BrowserData,
     pub computer: crate::computer_page::ComputerData,
+    pub developer: crate::dev_page::DeveloperData,
+    /// Whether `Settings › Developer` is unlocked and shown in the navigation.
+    pub dev_unlocked: bool,
+    /// Subtle countdown hint shown above the duck + version footer during the 5-click unlock.
+    pub version_hint: Option<SharedString>,
 }
 
 /// The title strip's words: `Settings › Providers`.
@@ -1110,7 +1123,14 @@ impl NavConnection {
     }
 }
 
-pub fn nav(section: Section, connections: Vec<NavConnection>, prompt_count: usize, theme: &Theme) -> impl IntoElement {
+pub fn nav(
+    section: Section,
+    connections: Vec<NavConnection>,
+    prompt_count: usize,
+    dev_unlocked: bool,
+    version_hint: Option<SharedString>,
+    theme: &Theme,
+) -> impl IntoElement {
     let count = connections.len();
     let back = div()
         .id("settings-back")
@@ -1128,8 +1148,13 @@ pub fn nav(section: Section, connections: Vec<NavConnection>, prompt_count: usiz
         .child(div().typography(Type::Small).text_color(theme.text_faint).child("esc"))
         .tag("settings-back");
 
+    let mut groups: Vec<(&str, &[Entry])> = GROUPS.to_vec();
+    if dev_unlocked {
+        groups.push(DEVELOPER_GROUP);
+    }
+
     let mut list = div().flex().flex_col().gap(px(1.)).px(px(10.)).pb(px(16.));
-    for (group, entries) in GROUPS {
+    for (group, entries) in groups {
         list = list.child(div().px(px(10.)).pt(px(16.)).pb(px(4.)).typography(Type::Label).text_color(theme.text_dim).child(group));
         for (target, name) in entries.iter().copied() {
             let row = div().h(px(30.)).px(px(10.)).rounded_full().flex().items_center().gap(px(8.));
@@ -1200,6 +1225,49 @@ pub fn nav(section: Section, connections: Vec<NavConnection>, prompt_count: usiz
         .flex_col()
         .child(div().flex_none().px(px(10.)).pt(px(4.)).child(back))
         .child(div().flex_1().min_h_0().child(crate::pixel_scroll::PixelScroll::new("settings-nav", list)))
+        .child(version_footer("settings-version-footer", version_hint, theme))
+}
+
+/// Pinned footer at the bottom of Settings' sidebar: the WackCode duck and app version.
+/// Five clicks unlock `Settings › Developer`.
+fn version_footer(id: &'static str, hint: Option<SharedString>, theme: &Theme) -> impl IntoElement {
+    div()
+        .flex_none()
+        .px(px(10.))
+        .pt(px(6.))
+        .pb(px(12.))
+        .border_t_1()
+        .border_color(theme.border)
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .when_some(hint, |foot, hint| {
+            foot.child(
+                div()
+                    .px(px(10.))
+                    .typography(Type::Small)
+                    .text_color(theme.accent_text)
+                    .child(hint)
+                    .tag("settings-version-hint"),
+            )
+        })
+        .child(
+            div()
+                .id(id)
+                .h(px(30.))
+                .px(px(10.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .cursor_pointer()
+                .hover(|row| row.bg(theme.hover))
+                .on_click(dispatch(ClickVersionFooter))
+                .child(Icon::Duck.view(px(14.), theme.text_dim))
+                .child(div().flex_1().typography(Type::Ui).text_color(theme.text_soft).child("WackCode"))
+                .child(div().typography(Type::Small).text_color(theme.text_faint).child(crate::dev_page::app_version_badge()))
+                .tag(id),
+        )
 }
 
 /// Below this stage width the connection editor's Name and API format stack, so the format
@@ -1211,11 +1279,17 @@ pub const FORM_STACK_BELOW: f32 = 820.;
 /// A connection being edited keeps a save bar at the foot, below the scrolling page.
 pub fn page(data: SettingsData, inline_nav: bool, narrow: bool, stack_form: bool, theme: &Theme) -> impl IntoElement {
     let section = data.section;
+    let dev_unlocked = data.dev_unlocked;
+    let version_hint = data.version_hint.clone();
     // Without the sidebar the navigation's groups head the page, one track each, so a narrow
     // window wraps them onto another line rather than cutting the last sections off.
     let nav = inline_nav.then(|| {
+        let mut groups: Vec<(&str, &[Entry])> = GROUPS.to_vec();
+        if dev_unlocked {
+            groups.push(DEVELOPER_GROUP);
+        }
         div().pb(px(26.)).flex().flex_wrap().gap(px(8.)).children(
-            GROUPS.iter().map(|(group, entries)| segmented(group, entries, section, |section| Box::new(OpenSettingsSection { section }), theme)),
+            groups.into_iter().map(|(group, entries)| segmented(group, entries, section, |section| Box::new(OpenSettingsSection { section }), theme)),
         )
     });
     let editor = data.providers.editor.clone();
@@ -1235,7 +1309,9 @@ pub fn page(data: SettingsData, inline_nav: bool, narrow: bool, stack_form: bool
         Section::Web => crate::web_page::page(data.web, theme),
         Section::Browser => crate::browser_page::page(data.browser, theme).into_any_element(),
         Section::Computer => crate::computer_page::page(data.computer, theme).into_any_element(),
+        Section::Developer => crate::dev_page::page(data.developer, theme).into_any_element(),
     };
+    let inline_version = inline_nav.then(|| div().pt(px(28.)).child(version_footer("settings-version-footer-inline", version_hint, theme)));
     let footer = if section == Section::Providers {
         editor.as_ref().and_then(|editor| save_bar(editor, narrow, theme))
     } else if section == Section::Prompts {
@@ -1260,7 +1336,7 @@ pub fn page(data: SettingsData, inline_nav: bool, narrow: bool, stack_form: bool
                     .pb(px(64.))
                     .flex()
                     .justify_center()
-                    .child(div().flex_1().min_w_0().max_w(px(PAGE_WIDTH)).flex().flex_col().children(nav).child(content)),
+                    .child(div().flex_1().min_w_0().max_w(px(PAGE_WIDTH)).flex().flex_col().children(nav).child(content).children(inline_version)),
             )),
         )
         .children(footer)

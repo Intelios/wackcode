@@ -76,17 +76,26 @@ impl Checkpoints {
 
     /// Snapshots `root` and returns the snapshot's tree.
     pub fn snapshot(&self, root: &Path) -> Result<String, String> {
-        snapshot(&self.dir, root, &self.data)
+        let started = Instant::now();
+        let result = snapshot(&self.dir, root, &self.data);
+        crate::diagnostics::record_disk_call(crate::diagnostics::DiskCategory::Checkpoint, "checkpoint snapshot", 0, started.elapsed(), result.is_ok());
+        result
     }
 
     /// The files restoring `tree` would change in `root`.
     pub fn changes(&self, root: &Path, tree: &str) -> Result<Vec<Change>, String> {
-        changes(&self.dir, root, &self.data, tree)
+        let started = Instant::now();
+        let result = changes(&self.dir, root, &self.data, tree);
+        crate::diagnostics::record_disk_call(crate::diagnostics::DiskCategory::Checkpoint, "checkpoint diff", 0, started.elapsed(), result.is_ok());
+        result
     }
 
     /// Puts the files of `tree` back in `root`, or only `paths` of them.
     pub fn restore(&self, root: &Path, tree: &str, paths: Option<&[String]>) -> Result<Restored, String> {
-        restore(&self.dir, root, &self.data, tree, paths)
+        let started = Instant::now();
+        let result = restore(&self.dir, root, &self.data, tree, paths);
+        crate::diagnostics::record_disk_call(crate::diagnostics::DiskCategory::Checkpoint, "checkpoint restore", 0, started.elapsed(), result.is_ok());
+        result
     }
 }
 

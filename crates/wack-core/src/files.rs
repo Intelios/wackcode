@@ -133,7 +133,16 @@ fn path_depth(path: &str) -> usize {
 /// Files under `root`, relative to it and `/`-separated. Inside a Git repository this is every
 /// tracked or untracked file that isn't ignored; anywhere else a bounded walk of the folder.
 pub fn list(root: &Path) -> Result<WorkspaceFiles, String> {
-    list_with_cap(root, MAX_FILES)
+    let started = std::time::Instant::now();
+    let result = list_with_cap(root, MAX_FILES);
+    crate::diagnostics::record_disk_call(
+        crate::diagnostics::DiskCategory::WorkspaceScan,
+        "workspace files",
+        result.as_ref().map_or(0, |listed| listed.files.len() as u64),
+        started.elapsed(),
+        result.is_ok(),
+    );
+    result
 }
 
 fn list_with_cap(root: &Path, max_files: usize) -> Result<WorkspaceFiles, String> {

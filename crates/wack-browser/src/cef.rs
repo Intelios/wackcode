@@ -1691,6 +1691,40 @@ fn remove_profile(root: &std::path::Path) -> Result<(), String> {
     }
 }
 
+/// Read-only status of the bundled Chromium engine, for Developer diagnostics.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineStatus {
+    /// `"stopped"`, `"starting"`, `"ready"`, or `"failed"`.
+    pub phase: &'static str,
+    pub error: Option<String>,
+    pub pages: usize,
+    pub popups: usize,
+    pub version: String,
+}
+
+/// Reads CEF's live phase and open-page counts without ever starting the browser engine.
+pub fn status() -> EngineStatus {
+    let version = version();
+    if main_thread::is_main() {
+        return with_main(|main| {
+            let (phase, error) = match &main.phase {
+                Phase::Stopped => ("stopped", None),
+                Phase::Starting => ("starting", None),
+                Phase::Ready => ("ready", None),
+                Phase::Failed(message) => ("failed", Some(message.clone())),
+            };
+            EngineStatus { phase, error, pages: main.pages.len(), popups: main.popups.len(), version }
+        });
+    }
+    EngineStatus {
+        phase: if RUNNING.load(Ordering::Acquire) { "ready" } else { "stopped" },
+        error: None,
+        pages: 0,
+        popups: 0,
+        version,
+    }
+}
+
 /// The engine, as Settings › Browser names it: "Chromium 156.0.8078.96 (CEF 156.0.30)".
 pub fn version() -> String {
     let raw = std::str::from_utf8(cef::sys::CEF_VERSION).unwrap_or("").trim_end_matches('\0');

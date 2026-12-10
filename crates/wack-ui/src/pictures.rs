@@ -126,6 +126,42 @@ pub fn thumb(picture: &Picture, cx: &mut App) -> Option<Arc<RenderImage>> {
     decoded(picture, false, cx)
 }
 
+/// `(thumbs_loaded, full_loaded, cap_each)` for Developer diagnostics.
+pub fn cache_stats(cx: &App) -> (usize, usize, usize) {
+    let Some(cache) = cx.try_global::<Decoded>() else {
+        return (0, 0, KEPT);
+    };
+    let thumbs = cache.thumbs.values().filter(|v| v.is_some()).count();
+    let full = cache.full.values().filter(|v| v.is_some()).count();
+    (thumbs, full, KEPT)
+}
+
+/// Evicts every decoded transcript picture and releases its GPU texture.
+pub fn clear_cache(cx: &mut App) -> usize {
+    let Some(cache) = cx.try_global::<Decoded>() else {
+        return 0;
+    };
+    let _ = cache;
+    let cache = cx.default_global::<Decoded>();
+    let mut freed = Vec::new();
+    for (_, item) in cache.thumbs.drain() {
+        if let Some(image) = item {
+            freed.push(image);
+        }
+    }
+    for (_, item) in cache.full.drain() {
+        if let Some(image) = item {
+            freed.push(image);
+        }
+    }
+    cache.order.clear();
+    let count = freed.len();
+    for image in freed {
+        crate::kept_images::release(image, cx);
+    }
+    count
+}
+
 /// The picture at the size the model was sent it.
 pub fn full(picture: &Picture, cx: &mut App) -> Option<Arc<RenderImage>> {
     decoded(picture, true, cx)

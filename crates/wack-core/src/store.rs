@@ -483,6 +483,9 @@ struct State {
     /// Settings › Computer use.
     #[serde(default)]
     computer: crate::computer::ComputerConfig,
+    /// Hidden Settings › Developer & floating overlay preferences.
+    #[serde(default, skip_serializing_if = "crate::diagnostics::DeveloperConfig::is_default")]
+    developer: crate::diagnostics::DeveloperConfig,
 }
 
 /// Settings › Browser.
@@ -940,6 +943,7 @@ impl Store {
     }
 
     pub fn open(folder: &Path) -> Result<Self, String> {
+        crate::diagnostics::install_session_io_observer();
         fs::create_dir_all(folder)
             .map_err(|error| format!("Could not create WackCode's data folder: {error}"))?;
         let _ = fs::set_permissions(folder, fs::Permissions::from_mode(0o700));
@@ -981,6 +985,7 @@ impl Store {
     /// moves the damaged file(s) aside as `*.damaged-<timestamp>`, keeps any intact file as-is,
     /// re-adopts every valid `sessions/*.jsonl` when `state.json` is reset, and saves durably.
     pub fn recover_fresh(folder: &Path) -> Result<(Self, RecoverySummary), String> {
+        crate::diagnostics::install_session_io_observer();
         fs::create_dir_all(folder)
             .map_err(|error| format!("Could not create WackCode's data folder: {error}"))?;
         let _ = fs::set_permissions(folder, fs::Permissions::from_mode(0o700));
@@ -1084,11 +1089,32 @@ impl Store {
     }
 
     fn save(&self) -> Result<(), String> {
+        let started = std::time::Instant::now();
         let failed = |error: std::io::Error| format!("Could not save WackCode's settings: {error}");
         let path = self.folder.join("state.json");
-        let json = serde_json::to_vec_pretty(&self.state)
-            .map_err(|error| format!("Could not save WackCode's settings: {error}"))?;
-        write_durable(&path, &json, None, true).map_err(failed)
+        let json = serde_json::to_vec_pretty(&self.state).map_err(|error| {
+            crate::diagnostics::record_disk_call(crate::diagnostics::DiskCategory::StateSave, "state.json", 0, started.elapsed(), false);
+            format!("Could not save WackCode's settings: {error}")
+        })?;
+        let result = write_durable(&path, &json, None, true).map_err(failed);
+        crate::diagnostics::record_disk_call(
+            crate::diagnostics::DiskCategory::StateSave,
+            "state.json",
+            json.len() as u64,
+            started.elapsed(),
+            result.is_ok(),
+        );
+        result
+    }
+
+    /// The `v3/` data folder on disk (for Developer › Reveal folder and storage scans).
+    pub fn data_folder(&self) -> &Path {
+        &self.folder
+    }
+
+    /// Total saved chats (Code + Chat, including archived), for Developer diagnostics.
+    pub fn chat_count(&self) -> usize {
+        self.state.chats.len()
     }
 
     pub(crate) fn folder(&self) -> &Path {
@@ -1866,6 +1892,20 @@ impl Store {
     /// Settings › Browser.
     pub fn browser_config(&self) -> &BrowserConfig {
         &self.state.browser
+    }
+
+    /// Settings › Developer & floating overlay preferences.
+    pub fn developer_config(&self) -> &crate::diagnostics::DeveloperConfig {
+        &self.state.developer
+    }
+
+    /// Saves Settings › Developer preferences.
+    pub fn set_developer_config(&mut self, config: crate::diagnostics::DeveloperConfig) -> Result<(), String> {
+        if self.state.developer == config {
+            return Ok(());
+        }
+        self.state.developer = config;
+        self.save()
     }
 
     /// Saves Settings › Browser.
@@ -3509,5 +3549,34 @@ mod tests {
             .unwrap();
         assert_eq!(fs::metadata(quarantined.path()).unwrap().permissions().mode() & 0o777, 0o600);
         assert!(Store::open(folder.path()).is_ok());
+    }
+
+    #[test]
+    fn developer_config_defaults_are_omitted_and_changes_persist() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut store = Store::open(folder.path()).unwrap();
+        assert_eq!(*store.developer_config(), crate::diagnostics::DeveloperConfig::default());
+
+        // Saving unrelated state omits the default `developer` key cleanly.
+        store.save().unwrap();
+        let raw = fs::read_to_string(folder.path().join("state.json")).unwrap();
+        assert!(!raw.contains("\"developer\""), "default developer config should be omitted");
+
+        // Unlocking and enabling the overlay persists across reload.
+        let mut config = store.developer_config().clone();
+        config.unlocked = true;
+        config.overlay_visible = true;
+        config.overlay_corner = crate::diagnostics::OverlayCorner::BottomLeft;
+        config.sample_ms = 500;
+        store.set_developer_config(config.clone()).unwrap();
+        drop(store);
+
+        let mut reopened = Store::open(folder.path()).unwrap();
+        assert_eq!(*reopened.developer_config(), config);
+
+        // Re-hiding returns to default cleanly.
+        reopened.set_developer_config(crate::diagnostics::DeveloperConfig::default()).unwrap();
+        let raw_after = fs::read_to_string(folder.path().join("state.json")).unwrap();
+        assert!(!raw_after.contains("\"developer\""));
     }
 }

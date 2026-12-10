@@ -263,6 +263,7 @@ impl UsageWriter {
 /// Appends one record to this writer's file for the record's month. Only our own unfinished
 /// tail is repaired after a failed write; readers wait for a newline.
 fn append(root: &Path, writer: &str, record: &Record) -> Result<(), String> {
+    let started = std::time::Instant::now();
     let dir = root.join(month(record.ts));
     fs::DirBuilder::new()
         .recursive(true)
@@ -293,9 +294,18 @@ fn append(root: &Path, writer: &str, record: &Record) -> Result<(), String> {
     file.seek(SeekFrom::End(0)).map_err(|_| "Could not seek the usage ledger.")?;
     let mut bytes = serde_json::to_vec(record).map_err(|_| "Could not encode usage.")?;
     bytes.push(b'\n');
-    file.write_all(&bytes)
+    let result = file
+        .write_all(&bytes)
         .and_then(|_| file.sync_data())
-        .map_err(|_| "Could not save usage. Recording will retry.".to_string())
+        .map_err(|_| "Could not save usage. Recording will retry.".to_string());
+    crate::diagnostics::record_disk_call(
+        crate::diagnostics::DiskCategory::UsageLedger,
+        "usage/v1 append",
+        bytes.len() as u64,
+        started.elapsed(),
+        result.is_ok(),
+    );
+    result
 }
 
 /// The ledger's recorder for one run: what every call of that run shares, and the writer they

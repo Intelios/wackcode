@@ -90,6 +90,55 @@ impl KeptImages {
     pub fn new(capacity: usize) -> Self {
         Self { capacity: capacity.max(1), items: HashMap::new(), order: VecDeque::new() }
     }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    fn drain_images(&mut self) -> Vec<Arc<RenderImage>> {
+        self.order.clear();
+        self.items
+            .drain()
+            .filter_map(|(_, mut item)| match item.get() {
+                Some(Ok(image)) => Some(image),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// `(canvas_count, canvas_cap, backdrops_count, backdrops_cap)` for Developer diagnostics.
+pub fn stats(cx: &App) -> (usize, usize, usize, usize) {
+    let Some(caches) = cx.try_global::<Caches>() else {
+        return (0, CANVAS_KEPT, 0, BACKDROPS_KEPT);
+    };
+    let canvas = caches.canvas.as_ref().map_or(0, |c| c.read(cx).len());
+    let backdrops = caches.backdrops.as_ref().map_or(0, |c| c.read(cx).len());
+    (canvas, CANVAS_KEPT, backdrops, BACKDROPS_KEPT)
+}
+
+/// Releases every cached canvas and backdrop image from the GPU atlas.
+pub fn clear_all(cx: &mut App) -> usize {
+    let (canvas, backdrops) = match cx.try_global::<Caches>() {
+        Some(caches) => (caches.canvas.clone(), caches.backdrops.clone()),
+        None => return 0,
+    };
+    let mut freed = Vec::new();
+    if let Some(cache) = canvas {
+        freed.extend(cache.update(cx, |cache, _| cache.drain_images()));
+    }
+    if let Some(cache) = backdrops {
+        freed.extend(cache.update(cx, |cache, _| cache.drain_images()));
+    }
+    let count = freed.len();
+    for image in freed {
+        release(image, cx);
+    }
+    count
 }
 
 impl ImageCache for KeptImages {

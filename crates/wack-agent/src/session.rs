@@ -29,7 +29,8 @@ use std::{
     fs::{File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::OnceLock,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
@@ -43,6 +44,21 @@ use crate::{
 
 const VERSION: u32 = 1;
 const INTERRUPTED: &str = "This tool was interrupted before it finished: the app quit while it ran. Check what it changed before running it again.";
+
+/// Optional process-wide observer for session file I/O: `(is_write, bytes, duration_us, ok)`.
+/// Never receives message content or file paths.
+static IO_OBSERVER: OnceLock<fn(bool, u64, u64, bool)> = OnceLock::new();
+
+/// Registers the diagnostics observer for session reads and appends (first caller wins).
+pub fn set_io_observer(observer: fn(bool, u64, u64, bool)) {
+    let _ = IO_OBSERVER.set(observer);
+}
+
+fn observe_io(is_write: bool, bytes: u64, started: Instant, ok: bool) {
+    if let Some(observer) = IO_OBSERVER.get() {
+        observer(is_write, bytes, started.elapsed().as_micros() as u64, ok);
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -195,7 +211,17 @@ fn prompt_position(entries: &[Entry], prompt: usize) -> Result<usize, String> {
 
 /// Every complete line of a chat's file, parsed, and how many bytes they take.
 fn read_lines(path: &Path) -> Result<(Vec<Entry>, usize), String> {
-    let bytes = std::fs::read(path).map_err(|error| format!("Could not read the chat: {error}"))?;
+    let started = Instant::now();
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => {
+            observe_io(false, bytes.len() as u64, started, true);
+            bytes
+        }
+        Err(error) => {
+            observe_io(false, 0, started, false);
+            return Err(format!("Could not read the chat: {error}"));
+        }
+    };
     // A line that never got its newline was cut off mid-write.
     let complete = bytes.iter().rposition(|byte| *byte == b'\n').map_or(0, |index| index + 1);
     let entries = String::from_utf8_lossy(&bytes[..complete])
@@ -207,11 +233,23 @@ fn read_lines(path: &Path) -> Result<(Vec<Entry>, usize), String> {
 
 /// Appends one line to a chat's file outside a run, dropping a cut-off last line first.
 fn append_line(path: &Path, complete: usize, entry: &Entry) -> Result<(), String> {
-    let mut file = OpenOptions::new().append(true).open(path).map_err(|error| format!("Could not open the chat: {error}"))?;
-    file.set_len(complete as u64).map_err(|error| format!("Could not repair the chat: {error}"))?;
-    let mut line = serde_json::to_vec(entry).map_err(|error| format!("Could not save the chat: {error}"))?;
+    let started = Instant::now();
+    let mut file = OpenOptions::new().append(true).open(path).map_err(|error| {
+        observe_io(true, 0, started, false);
+        format!("Could not open the chat: {error}")
+    })?;
+    file.set_len(complete as u64).map_err(|error| {
+        observe_io(true, 0, started, false);
+        format!("Could not repair the chat: {error}")
+    })?;
+    let mut line = serde_json::to_vec(entry).map_err(|error| {
+        observe_io(true, 0, started, false);
+        format!("Could not save the chat: {error}")
+    })?;
     line.push(b'\n');
-    file.write_all(&line).and_then(|()| file.flush()).map_err(|error| format!("Could not save the chat: {error}"))
+    let result = file.write_all(&line).and_then(|()| file.flush()).map_err(|error| format!("Could not save the chat: {error}"));
+    observe_io(true, line.len() as u64, started, result.is_ok());
+    result
 }
 
 /// The checkpoint taken just before the user's `prompt`-th message (from 0): the tree of the
@@ -310,7 +348,17 @@ impl Session {
 
     /// Opens an existing session and repairs what a crash may have left behind.
     pub fn open(path: &Path) -> Result<Self, String> {
-        let bytes = std::fs::read(path).map_err(|error| format!("Could not read the session file: {error}"))?;
+        let started = Instant::now();
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => {
+                observe_io(false, bytes.len() as u64, started, true);
+                bytes
+            }
+            Err(error) => {
+                observe_io(false, 0, started, false);
+                return Err(format!("Could not read the session file: {error}"));
+            }
+        };
         // A line that never got its newline was cut off mid-write.
         let complete = bytes.iter().rposition(|byte| *byte == b'\n').map_or(0, |index| index + 1);
         let file = OpenOptions::new()
@@ -376,13 +424,20 @@ impl Session {
     }
 
     fn append(&mut self, entry: &Entry) -> Result<(), String> {
-        let mut line = serde_json::to_vec(entry).map_err(|error| format!("Could not save the chat: {error}"))?;
+        let started = Instant::now();
+        let mut line = serde_json::to_vec(entry).map_err(|error| {
+            observe_io(true, 0, started, false);
+            format!("Could not save the chat: {error}")
+        })?;
         line.push(b'\n');
         // One write per line: an append of this size lands whole or not at all.
-        self.file
+        let result = self
+            .file
             .write_all(&line)
             .and_then(|()| self.file.flush())
-            .map_err(|error| format!("Could not save the chat: {error}"))
+            .map_err(|error| format!("Could not save the chat: {error}"));
+        observe_io(true, line.len() as u64, started, result.is_ok());
+        result
     }
 
     fn remember(&mut self, message: Message, usage: Option<Usage>, note: Option<String>) {

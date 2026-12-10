@@ -200,6 +200,26 @@ actions!(
         CancelDeleteMcpServer,
         /// Settings › Integrations: turns the usage ledger's recording on or off.
         ToggleUsageRecording,
+        /// Settings sidebar footer: clicks on the WackCode duck + version (5 clicks unlock Developer).
+        ClickVersionFooter,
+        /// Toggles the always-on-top Developer overlay (⌥⌘I, active only once Developer is unlocked).
+        ToggleDevOverlay,
+        /// Expands or collapses the floating Developer overlay between its compact HUD and inspector.
+        ToggleDevOverlayExpanded,
+        /// Cycles the floating Developer overlay through the four window corners.
+        CycleDevOverlayCorner,
+        /// Settings › Developer: rescans the `v3/` data folder size breakdown off-thread.
+        RescanDevStorage,
+        /// Settings › Developer: opens WackCode's `v3/` data folder in Finder.
+        RevealDataFolder,
+        /// Settings › Developer: evicts all GPU image/backdrop/ring caches.
+        ClearGpuCaches,
+        /// Settings › Developer & overlay: copies a redacted Markdown bug-report bundle.
+        CopyDiagnosticsReport,
+        /// Settings › Developer: saves a redacted JSON diagnostic report via the system save sheet.
+        SaveDiagnosticsReport,
+        /// Settings › Developer: hides Developer mode again and closes the overlay.
+        HideDeveloperSection,
         /// Settings › Git: turns commit co-author attribution on or off.
         ToggleCommitAttribution,
         /// Settings › Browser: whether the Browser pane opens when the agent opens a tab.
@@ -1340,6 +1360,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("alt-cmd-2", EnterChatArea, Some(CONTEXT)),
         KeyBinding::new("cmd-o", AddFolder, Some(CONTEXT)),
         KeyBinding::new("cmd-,", OpenSettings, Some(CONTEXT)),
+        KeyBinding::new("alt-cmd-i", ToggleDevOverlay, Some(CONTEXT)),
         KeyBinding::new("cmd-c", crate::text_field::Copy, Some(CONTEXT)),
         KeyBinding::new("escape", Back, Some(CONTEXT)),
         KeyBinding::new("escape", CancelRename, Some(RENAME_CONTEXT)),
@@ -1467,4 +1488,25 @@ pub struct SwitchAgentFolder {
 #[action(namespace = wackcode, no_json)]
 pub struct OpenPrompt {
     pub id: wack_core::PromptId,
+}
+
+/// Settings › Developer & overlay: docks the floating overlay to one corner.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = wackcode, no_json)]
+pub struct SetDevOverlayCorner {
+    pub corner: wack_core::OverlayCorner,
+}
+
+/// Floating Developer overlay: switches the expanded inspector tab.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = wackcode, no_json)]
+pub struct SetDevOverlayTab {
+    pub tab: wack_core::OverlayTab,
+}
+
+/// Settings › Developer: changes the live sampling interval in milliseconds (500, 1000, 2000).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = wackcode, no_json)]
+pub struct SetDevSampleInterval {
+    pub ms: u32,
 }

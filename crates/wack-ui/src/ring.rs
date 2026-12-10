@@ -63,6 +63,24 @@ struct Rings(Vec<(Look, Arc<RenderImage>)>);
 
 impl Global for Rings {}
 
+/// `(cached_rings, capacity)` for Developer diagnostics.
+pub fn cache_stats(cx: &App) -> (usize, usize) {
+    (cx.try_global::<Rings>().map_or(0, |r| r.0.len()), KEPT)
+}
+
+/// Evicts all cached context-ring textures from the GPU atlas.
+pub fn clear_cache(cx: &mut App) -> usize {
+    if !cx.has_global::<Rings>() {
+        return 0;
+    }
+    let freed: Vec<Arc<RenderImage>> = cx.default_global::<Rings>().0.drain(..).map(|(_, img)| img).collect();
+    let count = freed.len();
+    for image in freed {
+        crate::kept_images::release(image, cx);
+    }
+    count
+}
+
 fn picture(look: Look, window: &mut Window, cx: &mut App) -> Arc<RenderImage> {
     let rings = cx.default_global::<Rings>();
     if let Some(index) = rings.0.iter().position(|(kept, _)| *kept == look) {

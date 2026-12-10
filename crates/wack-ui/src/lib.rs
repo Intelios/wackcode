@@ -28,6 +28,8 @@ pub mod computer_page;
 pub mod context_menu;
 pub mod conversation;
 pub mod copy;
+pub mod dev_overlay;
+pub mod dev_page;
 pub mod edge_fade;
 pub mod fixtures;
 pub mod flock;

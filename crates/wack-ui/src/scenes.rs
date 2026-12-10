@@ -1967,6 +1967,9 @@ pub fn all() -> Vec<Scene> {
         mcp: Default::default(),
         browser: Default::default(),
         computer: Default::default(),
+        developer: Default::default(),
+        dev_unlocked: false,
+        version_hint: None,
                 };
                 cx.new(|_| Shell::showing(fixtures::sidebar(Selected::None), Screen::Settings(Box::new(data)))).into()
             },
@@ -2072,6 +2075,45 @@ pub fn all() -> Vec<Scene> {
             description: "Settings › Computer use, on, over a backdrop.",
             size: size(px(1180.), px(1000.)),
             build: |_, cx| computer_settings_scene(true, Some(over(fixtures::backdrop(wack_core::Texture::None), cx)), cx),
+        },
+        Scene {
+            name: "settings-version-unlock",
+            description: "Settings › Appearance (locked) showing the pinned WackCode duck + version footer mid-click with its countdown hint.",
+            size: WINDOW,
+            build: |_, cx| version_unlock_scene(cx),
+        },
+        Scene {
+            name: "settings-developer",
+            description: "Settings › Developer unlocked: overlay controls, live memory & processes, disk breakdown, GPU caches and redacted report export.",
+            size: size(px(1180.), px(1200.)),
+            build: |_, cx| developer_settings_scene(None, cx),
+        },
+        Scene {
+            name: "settings-developer-backdrop",
+            description: "Settings › Developer rendered over a backdrop.",
+            size: size(px(1180.), px(1200.)),
+            build: |_, cx| developer_settings_scene(Some(over(fixtures::backdrop(wack_core::Texture::None), cx)), cx),
+        },
+        Scene {
+            name: "dev-overlay-hud",
+            description: "A chat with the collapsed compact Developer HUD pill docked in the top-right corner.",
+            size: WINDOW,
+            build: |_, cx| dev_overlay_scene(false, wack_core::OverlayTab::Overview, None, cx),
+        },
+        Scene {
+            name: "dev-overlay-expanded",
+            description: "A chat with the expanded 4-tab Developer inspector card docked in the top-right corner.",
+            size: WINDOW,
+            build: |_, cx| dev_overlay_scene(true, wack_core::OverlayTab::Overview, None, cx),
+        },
+        Scene {
+            name: "dev-overlay-expanded-backdrop",
+            description: "A chat over a backdrop with the expanded Developer inspector on the Disk tab.",
+            size: WINDOW,
+            build: |_, cx| {
+                let picture = over(fixtures::backdrop(wack_core::Texture::None), cx);
+                dev_overlay_scene(true, wack_core::OverlayTab::Disk, Some(picture), cx)
+            },
         },
         Scene {
             name: "settings-browser",
@@ -3052,6 +3094,9 @@ fn computer_settings_scene(on: bool, backdrop: Option<crate::backdrop::Picture>,
         mcp: Default::default(),
         browser: Default::default(),
         computer,
+        developer: Default::default(),
+        dev_unlocked: false,
+        version_hint: None,
     };
     cx.new(|_| {
         let shell = Shell::showing(fixtures::sidebar(Selected::None), Screen::Settings(Box::new(data)));
@@ -3291,6 +3336,9 @@ fn providers_scene_over(state: Providers, sidebar_hidden: bool, backdrop: Option
         mcp: Default::default(),
         browser: Default::default(),
         computer: Default::default(),
+        developer: Default::default(),
+        dev_unlocked: false,
+        version_hint: None,
     };
     cx.new(|_| {
         let shell = Shell::showing(fixtures::sidebar(Selected::None), Screen::Settings(Box::new(data)));
@@ -3322,6 +3370,9 @@ fn settings_scene(backdrop: Option<crate::backdrop::Picture>, cx: &mut App) -> A
         mcp: Default::default(),
         browser: Default::default(),
         computer: Default::default(),
+        developer: Default::default(),
+        dev_unlocked: false,
+        version_hint: None,
     };
     cx.new(|_| {
         let shell = Shell::showing(fixtures::sidebar(Selected::None), Screen::Settings(Box::new(data)));
@@ -3814,6 +3865,9 @@ fn subagents_scene(scene: SubagentsScene, backdrop: Option<crate::backdrop::Pict
         mcp: Default::default(),
         browser: Default::default(),
         computer: Default::default(),
+        developer: Default::default(),
+        dev_unlocked: false,
+        version_hint: None,
     };
     cx.new(|_| {
         let shell = Shell::showing(fixtures::sidebar(Selected::None), Screen::Settings(Box::new(data)));
@@ -4055,6 +4109,9 @@ fn memory_scene(scene: MemoryScene, backdrop: Option<crate::backdrop::Picture>, 
         mcp: Default::default(),
         browser: Default::default(),
         computer: Default::default(),
+        developer: Default::default(),
+        dev_unlocked: false,
+        version_hint: None,
     };
     cx.new(|_| {
         let shell = Shell::showing(fixtures::sidebar(Selected::None), Screen::Settings(Box::new(data)));
@@ -4304,6 +4361,9 @@ fn skills_scene(scene: SkillsScene, backdrop: bool, cx: &mut App) -> AnyView {
         mcp: Default::default(),
         browser: Default::default(),
         computer: Default::default(),
+        developer: Default::default(),
+        dev_unlocked: false,
+        version_hint: None,
     };
     cx.new(|_| {
         let shell = Shell::showing(fixtures::sidebar(Selected::None), Screen::Settings(Box::new(data)));
@@ -4360,6 +4420,9 @@ fn prompts_scene(scene: PromptsScene, backdrop: bool, cx: &mut App) -> AnyView {
         mcp: Default::default(),
         browser: Default::default(),
         computer: Default::default(),
+        developer: Default::default(),
+        dev_unlocked: false,
+        version_hint: None,
     };
     cx.new(|_| {
         let shell = Shell::showing(fixtures::sidebar(Selected::None), Screen::Settings(Box::new(data)));
@@ -4418,6 +4481,9 @@ fn commands_scene(editing: bool, cx: &mut App) -> AnyView {
         mcp: Default::default(),
         browser: Default::default(),
         computer: Default::default(),
+        developer: Default::default(),
+        dev_unlocked: false,
+        version_hint: None,
     };
     cx.new(|_| Shell::showing(fixtures::sidebar(Selected::None), Screen::Settings(Box::new(data)))).into()
 }
@@ -4565,6 +4631,9 @@ fn mcp_scene(scene: McpScene, backdrop: Option<crate::backdrop::Picture>, cx: &m
         mcp,
         browser: Default::default(),
         computer: Default::default(),
+        developer: Default::default(),
+        dev_unlocked: false,
+        version_hint: None,
     };
     cx.new(|_| {
         let shell = Shell::showing(fixtures::sidebar(Selected::None), Screen::Settings(Box::new(data)));
@@ -4691,6 +4760,9 @@ fn web_scene(scene: WebScene, backdrop: Option<crate::backdrop::Picture>, cx: &m
         mcp: Default::default(),
         browser: Default::default(),
         computer: Default::default(),
+        developer: Default::default(),
+        dev_unlocked: false,
+        version_hint: None,
     };
     cx.new(|_| {
         let shell = Shell::showing(fixtures::sidebar(Selected::None), Screen::Settings(Box::new(data)));
@@ -4750,6 +4822,9 @@ fn integrations_scene(scene: UsageScene, backdrop: Option<crate::backdrop::Pictu
         mcp: Default::default(),
         browser: Default::default(),
         computer: Default::default(),
+        developer: Default::default(),
+        dev_unlocked: false,
+        version_hint: None,
     };
     cx.new(|_| {
         let shell = Shell::showing(fixtures::sidebar(Selected::None), Screen::Settings(Box::new(data)));
@@ -4780,6 +4855,9 @@ fn git_scene(commit_attribution: bool, backdrop: Option<crate::backdrop::Picture
         mcp: Default::default(),
         browser: Default::default(),
         computer: Default::default(),
+        developer: Default::default(),
+        dev_unlocked: false,
+        version_hint: None,
     };
     cx.new(|_| {
         let shell = Shell::showing(fixtures::sidebar(Selected::None), Screen::Settings(Box::new(data)));
@@ -4815,6 +4893,9 @@ fn browser_settings_scene(clearing: crate::browser_page::Clearing, backdrop: Opt
             error: None,
         },
         computer: Default::default(),
+        developer: Default::default(),
+        dev_unlocked: false,
+        version_hint: None,
     };
     cx.new(|_| {
         let shell = Shell::showing(fixtures::sidebar(Selected::None), Screen::Settings(Box::new(data)));
@@ -4859,6 +4940,86 @@ fn rewind_scene(body: Body, menu: Option<(gpui::Point<gpui::Pixels>, crate::cont
         );
         match menu {
             Some((position, facts)) => shell.with_prompt_menu(position, facts),
+            None => shell,
+        }
+    })
+    .into()
+}
+
+fn version_unlock_scene(cx: &mut App) -> AnyView {
+    let form = ProviderForm::new(cx);
+    let data = SettingsData {
+        section: Section::Appearance,
+        providers: ProvidersData::new(&fixtures::connections(), |_| true, &form, cx),
+        appearance: fixtures::appearance(None, cx),
+        prompts: Default::default(),
+        tools: Default::default(),
+        memory: Default::default(),
+        skills: Default::default(),
+        commands: Default::default(),
+        subagents: Default::default(),
+        git: Default::default(),
+        integrations: Default::default(),
+        web: Default::default(),
+        mcp: Default::default(),
+        browser: Default::default(),
+        computer: Default::default(),
+        developer: Default::default(),
+        dev_unlocked: false,
+        version_hint: Some("2 more clicks to unlock Developer".into()),
+    };
+    cx.new(|_| Shell::showing(fixtures::sidebar(Selected::None), Screen::Settings(Box::new(data)))).into()
+}
+
+fn developer_settings_scene(backdrop: Option<crate::backdrop::Picture>, cx: &mut App) -> AnyView {
+    let form = ProviderForm::new(cx);
+    let data = SettingsData {
+        section: Section::Developer,
+        providers: ProvidersData::new(&fixtures::connections(), |_| true, &form, cx),
+        appearance: fixtures::appearance(backdrop.clone(), cx),
+        prompts: Default::default(),
+        tools: Default::default(),
+        memory: Default::default(),
+        skills: Default::default(),
+        commands: Default::default(),
+        subagents: Default::default(),
+        git: Default::default(),
+        integrations: Default::default(),
+        web: Default::default(),
+        mcp: Default::default(),
+        browser: Default::default(),
+        computer: Default::default(),
+        developer: fixtures::developer_data(false, wack_core::OverlayTab::Overview),
+        dev_unlocked: true,
+        version_hint: None,
+    };
+    cx.new(|_| {
+        let shell = Shell::showing(fixtures::sidebar(Selected::None), Screen::Settings(Box::new(data)));
+        match backdrop {
+            Some(picture) => shell.with_backdrop(picture),
+            None => shell,
+        }
+    })
+    .into()
+}
+
+fn dev_overlay_scene(expanded: bool, tab: wack_core::OverlayTab, backdrop: Option<crate::backdrop::Picture>, cx: &mut App) -> AnyView {
+    let composer = fixtures::composer_after_turn(Input::Drawn { text: None, placeholder: crate::chat::FOLLOW_UP_PLACEHOLDER.into() });
+    let overlay = fixtures::developer_data(expanded, tab);
+    cx.new(|_| {
+        let shell = Shell::showing_tabs(
+            fixtures::sidebar(Selected::Finished),
+            Screen::Chat {
+                title: fixtures::FINISHED_TITLE.into(),
+                project: fixtures::project(),
+                body: Body::Items(fixtures::finished_turn()),
+                composer,
+            },
+            fixtures::strip(Some(fixtures::FINISHED_TITLE)),
+        )
+        .with_dev_overlay(overlay);
+        match backdrop {
+            Some(picture) => shell.with_backdrop(picture),
             None => shell,
         }
     })

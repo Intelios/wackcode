@@ -468,6 +468,57 @@ pub fn baked(picture: &Picture, drawn: f32, cx: &mut App) -> Option<Baked> {
     near
 }
 
+/// `(artworks, vibrant, baked_pairs, decoded_sources)` for Developer diagnostics.
+pub fn cache_stats(cx: &App) -> (usize, usize, usize, usize) {
+    let (artworks, art_sources) = cx
+        .try_global::<Artworks>()
+        .map_or((0, 0), |a| (a.images.iter().filter(|(_, img)| img.is_some()).count(), a.sources.len()));
+    let vibrant = cx
+        .try_global::<Vibrant>()
+        .map_or(0, |v| v.images.iter().filter(|(_, img)| img.is_some()).count());
+    let (baked, bake_sources) = cx
+        .try_global::<BakedCopies>()
+        .map_or((0, 0), |b| (b.copies.iter().filter(|(_, copy)| copy.is_some()).count(), b.sources.len()));
+    (artworks, vibrant, baked, art_sources + bake_sources)
+}
+
+/// Evicts every cached backdrop artwork, vibrant and baked copy and releases its GPU textures.
+pub fn clear_caches(cx: &mut App) -> usize {
+    let mut freed = Vec::new();
+    if cx.has_global::<Artworks>() {
+        let artworks = cx.default_global::<Artworks>();
+        artworks.sources.clear();
+        for (_, image) in artworks.images.drain(..) {
+            if let Some(image) = image {
+                freed.push(image);
+            }
+        }
+    }
+    if cx.has_global::<Vibrant>() {
+        let vibrant = cx.default_global::<Vibrant>();
+        for (_, image) in vibrant.images.drain(..) {
+            if let Some(image) = image {
+                freed.push(image);
+            }
+        }
+    }
+    if cx.has_global::<BakedCopies>() {
+        let copies = cx.default_global::<BakedCopies>();
+        copies.sources.clear();
+        for (_, copy) in copies.copies.drain(..) {
+            if let Some(copy) = copy {
+                freed.push(copy.plain);
+                freed.push(copy.vibrant);
+            }
+        }
+    }
+    let count = freed.len();
+    for image in freed {
+        crate::kept_images::release(image, cx);
+    }
+    count
+}
+
 /// `source` brought down to `width` by `height` and blurred `sigma` of those pixels, as it is and
 /// with its colour boosted by [`VIBRANCY`] first, in the BGRA order GPUI draws.
 fn bake(source: &image::DynamicImage, width: u32, height: u32, sigma: f32) -> Baked {

@@ -63,6 +63,7 @@ impl RenderOnce for Stage {
             Section::Web => web(&mut scene, ink),
             Section::Browser => browser(&mut scene, ink),
             Section::Computer => computer(&mut scene, ink),
+            Section::Developer => developer(&mut scene, ink),
         }
         div().relative().flex_none().w(px(STAGE_WIDTH)).h(px(STAGE_HEIGHT)).children(scene.parts)
     }
@@ -438,6 +439,41 @@ fn computer(scene: &mut Scene, ink: Ink) {
         let y = lerp(lerp(lerp(92., 62., to_button), 38., to_field), 92., away);
         glyph(Icon::Cursor, x, y, 16., ink.text).opacity(span(t, 0.04, 0.1, 0.9, 0.97))
     });
+}
+
+/// A live telemetry card: three meter bars rise to their readings and a status dot lights up.
+fn developer(scene: &mut Scene, ink: Ink) {
+    scene.put(block(14., 12., 122., 72., 10.).bg(ink.card).border_1().border_color(ink.line));
+    // Header line with activity glyph and pulsing live dot.
+    scene.put(glyph(Icon::Activity, 29., 26., 13., ink.accent));
+    scene.put(block(42., 24., 38., 4., 2.).bg(ink.line));
+    scene.act(move |t| {
+        let on = shown(t, 0.12, 0.22);
+        dot(122., 26., 3.).bg(ink.success).opacity(on)
+    });
+    // Three rising meter bars (Memory, Disk, Frames).
+    for (k, (x, target)) in [(26., 28.), (48., 20.), (70., 32.)].into_iter().enumerate() {
+        let start = 0.14 + 0.09 * k as f32;
+        scene.put(block(x, 38., 14., 36., 4.).bg(ink.well));
+        scene.act(move |t| {
+            let h = target * shown(t, start, start + 0.18);
+            block(x, 74. - h, 14., h, 4.)
+                .bg(if k == 0 { ink.accent } else { ink.wash })
+                .border_1()
+                .border_color(if k == 0 { ink.accent } else { ink.rim })
+        });
+    }
+    // Right-hand stat pills.
+    for (k, width) in [32., 24., 28.].into_iter().enumerate() {
+        let start = 0.26 + 0.08 * k as f32;
+        scene.act(move |t| {
+            block(94., 40. + 12. * k as f32, width, 6., 3.)
+                .bg(if k == 0 { ink.wash } else { ink.well })
+                .border_1()
+                .border_color(if k == 0 { ink.rim } else { ink.line })
+                .opacity(shown(t, start, start + 0.1))
+        });
+    }
 }
 
 #[cfg(test)]

@@ -23,6 +23,7 @@ pub mod checkpoints;
 pub mod chat_refs;
 pub mod clock;
 pub mod computer;
+pub mod diagnostics;
 pub mod files;
 pub mod git;
 pub mod mcp;
@@ -43,6 +44,7 @@ pub mod web;
 pub mod web_usage;
 
 pub use appearance::{Appearance, Backdrop, Mode, Texture, ThemeName};
+pub use diagnostics::{DeveloperConfig, OverlayCorner, OverlayTab};
 pub use git::GitConfig;
 pub use prompts::{MAX_PROMPT_CHARS, PromptConfig, PromptGroup, PromptId};
 pub use run::{ChatParts, Job, RunEvent, RunSetup, chat_agent, discard_plan, run, save_plan};

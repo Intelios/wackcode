@@ -33,8 +33,19 @@ pub const GUESSED_EFFORTS: &str = "These efforts are the maker's; this endpoint 
 /// The catalogue to use: the refreshed copy at `path` when it reads and is newer than the
 /// built-in snapshot, else the snapshot.
 pub fn load(path: &Path) -> Arc<Catalog> {
+    let started = std::time::Instant::now();
     let bundled = wack_catalog::bundled();
-    match fs::read_to_string(path).ok().and_then(|text| Catalog::parse(&text)) {
+    let read = fs::read_to_string(path);
+    if let Ok(text) = &read {
+        crate::diagnostics::record_disk_call(
+            crate::diagnostics::DiskCategory::Catalog,
+            "model-catalog read",
+            text.len() as u64,
+            started.elapsed(),
+            true,
+        );
+    }
+    match read.ok().and_then(|text| Catalog::parse(&text)) {
         Some(copy) if copy.captured > bundled.captured => Arc::new(copy),
         _ => bundled,
     }
@@ -69,8 +80,17 @@ pub async fn refresh_from(url: &str, limits: Limits, path: PathBuf, current: Arc
     let catalog = wack_catalog::import(&body, captured).map_err(kept)?.catalog;
     let temporary = path.with_extension("json.tmp");
     let failed = |error: std::io::Error| kept(format!("Could not save the new catalogue: {error}."));
-    fs::write(&temporary, catalog.to_json()).map_err(failed)?;
-    fs::rename(&temporary, &path).map_err(failed)?;
+    let started = std::time::Instant::now();
+    let json = catalog.to_json();
+    let result = fs::write(&temporary, &json).and_then(|()| fs::rename(&temporary, &path)).map_err(failed);
+    crate::diagnostics::record_disk_call(
+        crate::diagnostics::DiskCategory::Catalog,
+        "model-catalog save",
+        json.len() as u64,
+        started.elapsed(),
+        result.is_ok(),
+    );
+    result?;
     Ok(Refreshed { new: catalog.count_new(&current), models: catalog.model_count(), catalog: Arc::new(catalog) })
 }
 

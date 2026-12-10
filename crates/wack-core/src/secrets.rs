@@ -138,9 +138,22 @@ impl SecretStore {
     /// Writes a private temporary file, fsyncs it, keeps the previous file as `secrets.json.bak`
     /// (mode 0600), moves the new file into place, and fsyncs the directory.
     fn save(&self) -> Result<(), String> {
+        let started = std::time::Instant::now();
         let failed = |error: std::io::Error| format!("Could not save the credentials file: {error}");
-        let json = serde_json::to_vec_pretty(&self.keys).map_err(|_| "Could not save the credentials file.".to_string())?;
-        write_durable(&self.path, &json, Some(0o600), true).map_err(failed)
+        let json = serde_json::to_vec_pretty(&self.keys).map_err(|_| {
+            crate::diagnostics::record_disk_call(crate::diagnostics::DiskCategory::SecretsSave, "secrets.json", 0, started.elapsed(), false);
+            "Could not save the credentials file.".to_string()
+        })?;
+        let result = write_durable(&self.path, &json, Some(0o600), true).map_err(failed);
+        // Records count, byte size and duration only — never key names or values.
+        crate::diagnostics::record_disk_call(
+            crate::diagnostics::DiskCategory::SecretsSave,
+            "secrets.json",
+            json.len() as u64,
+            started.elapsed(),
+            result.is_ok(),
+        );
+        result
     }
 }
 

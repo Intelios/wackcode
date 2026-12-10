@@ -40,10 +40,19 @@ const MAX_DIFF_BYTES: usize = 1_500_000;
 /// outside a repository (or when Git is missing).
 pub fn branch(folder: &Path) -> Option<String> {
     let run = |args: &[&str]| {
+        let started = std::time::Instant::now();
         let output = Command::new("git").arg("-C").arg(folder).args(args).output().ok()?;
+        let ok = output.status.success();
+        crate::diagnostics::record_disk_call(
+            crate::diagnostics::DiskCategory::GitCli,
+            "git branch",
+            output.stdout.len() as u64,
+            started.elapsed(),
+            ok,
+        );
         let text = String::from_utf8(output.stdout).ok()?;
         let text = text.trim();
-        (output.status.success() && !text.is_empty()).then(|| text.to_string())
+        (ok && !text.is_empty()).then(|| text.to_string())
     };
     run(&["symbolic-ref", "--quiet", "--short", "HEAD"]).or_else(|| run(&["rev-parse", "--short", "HEAD"]))
 }
@@ -107,14 +116,33 @@ pub enum Changes {
 }
 
 fn git(folder: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let started = std::time::Instant::now();
+    let label = match args.first().copied() {
+        Some("status") => "git status",
+        Some("diff") => "git diff",
+        Some("ls-files") => "git ls-files",
+        Some("rev-parse") => "git rev-parse",
+        _ => "git",
+    };
     let output = Command::new("git")
         .arg("-C")
         .arg(folder)
         .args(["-c", "core.quotepath=off", "-c", "color.ui=false"])
         .args(args)
         .output()
-        .map_err(|error| format!("Could not run git: {error}"))?;
-    if output.status.success() {
+        .map_err(|error| {
+            crate::diagnostics::record_disk_call(crate::diagnostics::DiskCategory::GitCli, label, 0, started.elapsed(), false);
+            format!("Could not run git: {error}")
+        })?;
+    let ok = output.status.success();
+    crate::diagnostics::record_disk_call(
+        crate::diagnostics::DiskCategory::GitCli,
+        label,
+        output.stdout.len() as u64,
+        started.elapsed(),
+        ok,
+    );
+    if ok {
         Ok(output.stdout)
     } else {
         let message = String::from_utf8_lossy(&output.stderr).trim().to_string();

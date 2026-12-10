@@ -2084,14 +2084,14 @@ pub fn all() -> Vec<Scene> {
         },
         Scene {
             name: "settings-developer",
-            description: "Settings › Developer unlocked: overlay controls, live memory & processes, disk breakdown, GPU caches and redacted report export.",
-            size: size(px(1180.), px(1200.)),
+            description: "Settings › Developer unlocked: overlay controls, live memory/CPU/disk/frame graphs, process tree, disk breakdown, GPU caches and redacted report export.",
+            size: size(px(1180.), px(1460.)),
             build: |_, cx| developer_settings_scene(None, cx),
         },
         Scene {
             name: "settings-developer-backdrop",
             description: "Settings › Developer rendered over a backdrop.",
-            size: size(px(1180.), px(1200.)),
+            size: size(px(1180.), px(1460.)),
             build: |_, cx| developer_settings_scene(Some(over(fixtures::backdrop(wack_core::Texture::None), cx)), cx),
         },
         Scene {
@@ -2102,18 +2102,30 @@ pub fn all() -> Vec<Scene> {
         },
         Scene {
             name: "dev-overlay-expanded",
-            description: "A chat with the expanded 4-tab Developer inspector card docked in the top-right corner.",
+            description: "A chat with the expanded 4-tab Developer inspector card on Overview showing live Memory and CPU graphs.",
             size: WINDOW,
             build: |_, cx| dev_overlay_scene(true, wack_core::OverlayTab::Overview, None, cx),
         },
         Scene {
+            name: "dev-overlay-memory",
+            description: "A chat with the expanded Developer inspector on Memory showing Total + Browser (CEF) memory history and the live process tree.",
+            size: WINDOW,
+            build: |_, cx| dev_overlay_scene(true, wack_core::OverlayTab::Memory, None, cx),
+        },
+        Scene {
             name: "dev-overlay-expanded-backdrop",
-            description: "A chat over a backdrop with the expanded Developer inspector on the Disk tab.",
+            description: "A chat over a backdrop with the expanded Developer inspector on Disk showing Read/Write throughput over time and storage breakdown.",
             size: WINDOW,
             build: |_, cx| {
                 let picture = over(fixtures::backdrop(wack_core::Texture::None), cx);
                 dev_overlay_scene(true, wack_core::OverlayTab::Disk, Some(picture), cx)
             },
+        },
+        Scene {
+            name: "dev-overlay-app",
+            description: "A chat with the expanded Developer inspector on App showing frame draw time with the 16.7 ms budget line, GPU caches and subsystems.",
+            size: WINDOW,
+            build: |_, cx| dev_overlay_scene(true, wack_core::OverlayTab::App, None, cx),
         },
         Scene {
             name: "settings-browser",

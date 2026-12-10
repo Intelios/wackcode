@@ -3041,17 +3041,53 @@ pub fn developer_data(expanded: bool, tab: wack_core::OverlayTab) -> crate::dev_
         },
         children,
     };
-    let history = [
-        340u64, 344, 348, 352, 360, 358, 365, 372, 380, 392, 388, 396, 410, 418, 415, 422, 420, 428, 424, 424,
-    ]
-    .into_iter()
-    .enumerate()
-    .map(|(i, mb)| crate::dev_page::HistoryPoint {
-        footprint_bytes: mb * 1024 * 1024,
-        cpu_percent: 2.4 + ((i * 7) % 11) as f32 * 0.7,
-        disk_bps: 4_096 + ((i * 5) % 9) as u64 * 3_072,
-    })
-    .collect();
+    const MB: u64 = 1024 * 1024;
+    const KB: u64 = 1024;
+    let main_mb: [u64; 36] = [
+        142, 143, 144, 144, 145, 147, 148, 149, 150, 151, 152, 153,
+        154, 155, 156, 156, 157, 158, 158, 159, 160, 160, 161, 161,
+        162, 162, 162, 163, 163, 163, 164, 164, 164, 164, 164, 164,
+    ];
+    let browser_mb: [u64; 36] = [
+        148, 149, 150, 152, 151, 153, 155, 156, 158, 162, 170, 178,
+        186, 192, 196, 195, 198, 204, 208, 212, 210, 214, 218, 216,
+        215, 218, 220, 219, 217, 216, 218, 217, 216, 216, 216, 216,
+    ];
+    let cpu_series: [f32; 36] = [
+        2.8, 3.1, 3.4, 2.9, 4.2, 5.8, 4.9, 3.6, 4.1, 7.5, 11.4, 14.8,
+        13.2, 9.6, 7.1, 5.4, 6.2, 8.9, 11.2, 9.4, 6.8, 5.1, 4.6, 5.9,
+        8.2, 7.4, 5.8, 4.9, 4.4, 5.2, 6.7, 6.1, 5.4, 5.6, 6.0, 5.9,
+    ];
+    let read_kb: [u64; 36] = [
+        2, 3, 2, 4, 6, 14, 18, 9, 5, 12, 24, 34,
+        28, 16, 11, 8, 6, 12, 19, 14, 7, 5, 4, 6,
+        10, 8, 5, 4, 3, 5, 7, 6, 4, 3, 4, 4,
+    ];
+    let write_kb: [u64; 36] = [
+        4, 6, 5, 8, 12, 18, 14, 9, 7, 11, 16, 22,
+        28, 46, 38, 24, 15, 12, 18, 26, 20, 14, 11, 9,
+        16, 28, 22, 14, 10, 12, 18, 16, 12, 10, 11, 12,
+    ];
+    let history = (0..36)
+        .map(|i| {
+            let main_b = main_mb[i] * MB;
+            let browser_b = browser_mb[i] * MB;
+            let child_b = 44 * MB;
+            crate::dev_page::HistoryPoint {
+                footprint_bytes: main_b + browser_b + child_b,
+                main_footprint: main_b,
+                browser_footprint: browser_b,
+                cpu_percent: cpu_series[i],
+                disk_read_bps: read_kb[i] * KB,
+                disk_write_bps: write_kb[i] * KB,
+            }
+        })
+        .collect();
+    let frame_history_ms = vec![
+        1.7, 1.9, 2.2, 2.0, 1.8, 2.6, 3.4, 2.9, 2.1, 1.9, 2.4, 4.1,
+        5.8, 4.6, 2.9, 2.3, 2.0, 3.2, 7.4, 18.4, 11.2, 5.1, 3.0, 2.4,
+        2.1, 2.8, 3.9, 3.1, 2.3, 2.0, 1.9, 2.5, 2.2, 1.9, 1.8, 1.84,
+    ];
     let disk_io = DiskIoSnapshot {
         total_calls: 194,
         total_bytes: 6_840_000,
@@ -3100,10 +3136,10 @@ pub fn developer_data(expanded: bool, tab: wack_core::OverlayTab) -> crate::dev_
             fps_1s: 1,
             idle: true,
             last_draw_ms: 1.84,
-            avg_draw_ms: 2.31,
-            p95_draw_ms: 4.92,
-            max_draw_ms: 7.45,
-            slow_16ms: 0,
+            avg_draw_ms: 2.86,
+            p95_draw_ms: 7.40,
+            max_draw_ms: 18.40,
+            slow_16ms: 1,
             late_25ms: 0,
             total_frames: 412,
             drawables: Some(3),
@@ -3172,6 +3208,7 @@ pub fn developer_data(expanded: bool, tab: wack_core::OverlayTab) -> crate::dev_
         },
         process,
         history,
+        frame_history_ms,
         disk_io,
         storage,
         storage_scanning: false,

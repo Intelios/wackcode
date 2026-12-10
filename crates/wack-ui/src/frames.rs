@@ -151,6 +151,15 @@ pub fn snapshot(window: Option<&Window>) -> FrameSnapshot {
     MONITOR.with(|monitor| monitor.borrow().snapshot(now, drawables))
 }
 
+/// Recent per-frame CPU draw times in milliseconds (oldest first), for Developer frame graphs.
+pub fn recent_draw_ms(limit: usize) -> Vec<f32> {
+    MONITOR.with(|monitor| {
+        let samples = &monitor.borrow().samples;
+        let skip = samples.len().saturating_sub(limit);
+        samples.iter().skip(skip).map(|(_, d)| d.as_secs_f32() * 1000.0).collect()
+    })
+}
+
 fn with_layer<R>(window: &Window, act: impl FnOnce(&AnyObject) -> R) -> Option<R> {
     let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(window).ok()?.as_raw() else { return None };
     // SAFETY: `ns_view` is the window's live content view, whose backing layer GPUI sets to its

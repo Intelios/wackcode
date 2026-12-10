@@ -7177,7 +7177,8 @@ impl AppState {
         let pics = crate::pictures::clear_cache(cx);
         let backs = crate::backdrop::clear_caches(cx);
         let rings = crate::ring::clear_cache(cx);
-        let total = kept + pics + backs + rings;
+        let charts = crate::chart::clear_cache(cx);
+        let total = kept + pics + backs + rings + charts;
         cx.refresh_windows();
         let message = if total == 0 {
             "GPU caches were already empty".to_string()
@@ -7286,8 +7287,11 @@ impl AppState {
                 if let Some(snapshot) = sample {
                     let point = crate::dev_page::HistoryPoint {
                         footprint_bytes: snapshot.totals.phys_footprint,
+                        main_footprint: snapshot.groups.main_footprint,
+                        browser_footprint: snapshot.groups.browser_footprint,
                         cpu_percent: snapshot.totals.cpu_percent,
-                        disk_bps: snapshot.totals.disk_read_bps.saturating_add(snapshot.totals.disk_write_bps),
+                        disk_read_bps: snapshot.totals.disk_read_bps,
+                        disk_write_bps: snapshot.totals.disk_write_bps,
                     };
                     if app.dev.history.len() >= 60 {
                         app.dev.history.pop_front();
@@ -7341,6 +7345,7 @@ impl AppState {
             system: wack_core::diagnostics::SystemInfo::current().clone(),
             process: self.dev.process.clone(),
             history: self.dev.history.iter().copied().collect(),
+            frame_history_ms: crate::frames::recent_draw_ms(60),
             disk_io: wack_core::diagnostics::disk_io_snapshot(),
             storage: self.dev.storage.clone(),
             storage_scanning: self.dev.storage_scanning,

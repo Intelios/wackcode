@@ -3,11 +3,12 @@
 //!
 //! Hidden until the user clicks the WackCode duck + version footer in Settings five times
 //! ([`VersionClicks`]), persisted in `v3/state.json` until re-hidden from the bottom of this page.
-//! Every colour comes from [`Theme`] and every sparkline/bar uses plain GPUI quads (no `Path`s).
+//! Every colour comes from [`Theme`], and time-series graphs use cached CPU-rasterized bitmaps
+//! (`chart.rs`) with zero GPUI `Path` passes.
 
 use std::time::{Duration, Instant};
 
-use gpui::{AnyElement, Hsla, SharedString, div, prelude::*, px, relative};
+use gpui::{Hsla, SharedString, div, prelude::*, px, relative};
 use wack_core::{
     DeveloperConfig, OverlayCorner,
     diagnostics::{
@@ -21,6 +22,7 @@ use crate::{
         ClearGpuCaches, CopyDiagnosticsReport, HideDeveloperSection, RescanDevStorage, RevealDataFolder, SaveDiagnosticsReport,
         SetDevOverlayCorner, SetDevSampleInterval, ToggleDevOverlay, ToggleDevOverlayExpanded,
     },
+    chart::{ChartSpec, ReferenceLine, Series, line_chart},
     icon::Icon,
     settings::Section,
     settings_kit::{card, dispatch, pill, row, segmented, staged_head},
@@ -86,12 +88,15 @@ impl VersionClicks {
     }
 }
 
-/// One historical telemetry sample for the mini quad-bar sparklines.
+/// One historical telemetry sample for the live time-series graphs.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct HistoryPoint {
     pub footprint_bytes: u64,
+    pub main_footprint: u64,
+    pub browser_footprint: u64,
     pub cpu_percent: f32,
-    pub disk_bps: u64,
+    pub disk_read_bps: u64,
+    pub disk_write_bps: u64,
 }
 
 /// Complete plain data snapshot rendered by Settings › Developer (and shared with the overlay).
@@ -105,6 +110,7 @@ pub struct DeveloperData {
     pub system: SystemInfo,
     pub process: ProcessSnapshot,
     pub history: Vec<HistoryPoint>,
+    pub frame_history_ms: Vec<f32>,
     pub disk_io: DiskIoSnapshot,
     pub storage: Option<StorageBreakdown>,
     pub storage_scanning: bool,
@@ -124,6 +130,7 @@ impl Default for DeveloperData {
             system: SystemInfo::current().clone(),
             process: ProcessSnapshot::default(),
             history: Vec::new(),
+            frame_history_ms: Vec::new(),
             disk_io: DiskIoSnapshot::default(),
             storage: None,
             storage_scanning: false,
@@ -215,9 +222,9 @@ pub fn page(data: DeveloperData, theme: &Theme) -> impl IntoElement {
             col.child(div().typography(Type::Ui).text_color(theme.danger).child(error))
         })
         .child(overlay_card(&data.config, theme))
-        .child(memory_card(&data.process, &data.history, theme))
+        .child(memory_card(&data, theme))
         .child(disk_card(&data, theme))
-        .child(render_and_subsystems_card(&data.ui, theme))
+        .child(render_and_subsystems_card(&data, theme))
         .child(report_card(theme))
         .child(access_card(theme))
 }
@@ -271,7 +278,8 @@ fn overlay_card(config: &DeveloperConfig, theme: &Theme) -> impl IntoElement {
         )
 }
 
-fn memory_card(proc: &ProcessSnapshot, history: &[HistoryPoint], theme: &Theme) -> impl IntoElement {
+fn memory_card(data: &DeveloperData, theme: &Theme) -> impl IntoElement {
+    let proc = &data.process;
     let pressure_colour = pressure_ink(proc.pressure, theme);
     let badge: SharedString = format!("{} proc{}", proc.totals.process_count, if proc.totals.process_count == 1 { "" } else { "s" }).into();
     let header_stats = div()
@@ -333,19 +341,15 @@ fn memory_card(proc: &ProcessSnapshot, history: &[HistoryPoint], theme: &Theme) 
             theme,
         ));
 
-    let spark_row = (!history.is_empty()).then(|| {
-        let mem_vals: Vec<f32> = history.iter().map(|p| p.footprint_bytes as f32).collect();
-        let cpu_vals: Vec<f32> = history.iter().map(|p| p.cpu_percent).collect();
-        div()
-            .px(px(18.))
-            .py(px(12.))
-            .border_t_1()
-            .border_color(theme.border)
-            .flex()
-            .gap(px(18.))
-            .child(sparkline_block("Memory footprint trend", &mem_vals, true, theme.accent, theme))
-            .child(sparkline_block("CPU activity trend", &cpu_vals, false, theme.code_keyword, theme))
-    });
+    let graphs_row = div()
+        .px(px(18.))
+        .py(px(12.))
+        .border_t_1()
+        .border_color(theme.border)
+        .flex()
+        .gap(px(16.))
+        .child(div().flex_1().min_w_0().child(memory_chart(data, 96., true, theme)))
+        .child(div().flex_1().min_w_0().child(cpu_chart(data, 96., theme)));
 
     let mut proc_table = div().px(px(18.)).py(px(12.)).border_t_1().border_color(theme.border).flex().flex_col().gap(px(6.)).child(
         div()
@@ -376,7 +380,7 @@ fn memory_card(proc: &ProcessSnapshot, history: &[HistoryPoint], theme: &Theme) 
 
     card(Some("Memory & processes"), Some(badge), Some("Activity Monitor physical footprint"), theme)
         .child(header_stats)
-        .children(spark_row)
+        .child(graphs_row)
         .child(proc_table)
 }
 
@@ -534,11 +538,19 @@ fn disk_card(data: &DeveloperData, theme: &Theme) -> impl IntoElement {
         col
     });
 
+    let io_graph = div()
+        .px(px(18.))
+        .py(px(12.))
+        .border_t_1()
+        .border_color(theme.border)
+        .child(disk_io_chart(data, 82., theme));
+
     let calls_section = disk_calls_block(&data.disk_io, theme);
 
     card(Some("Disk usage & app I/O calls"), badge, Some("v3/ data folder & instrumented writes"), theme)
         .child(controls)
         .child(os_io)
+        .child(io_graph)
         .children(storage_section)
         .child(calls_section)
 }
@@ -610,7 +622,8 @@ pub(crate) fn recent_disk_event_row(event: &DiskEvent, theme: &Theme) -> impl In
         )
 }
 
-fn render_and_subsystems_card(ui: &UiDiagnosticsSnapshot, theme: &Theme) -> impl IntoElement {
+fn render_and_subsystems_card(data: &DeveloperData, theme: &Theme) -> impl IntoElement {
+    let ui = &data.ui;
     let f = &ui.frames;
     let g = &ui.gpu_caches;
     let s = &ui.subsystems;
@@ -709,8 +722,16 @@ fn render_and_subsystems_card(ui: &UiDiagnosticsSnapshot, theme: &Theme) -> impl
             theme,
         ));
 
+    let frame_graph = div()
+        .px(px(18.))
+        .py(px(12.))
+        .border_t_1()
+        .border_color(theme.border)
+        .child(frame_time_chart(data, 82., theme));
+
     card(Some("Render, GPU caches & subsystems"), Some(format!("{} textures", g.total_textures()).into()), None, theme)
         .child(render_stats)
+        .child(frame_graph)
         .child(row("GPU texture caches", None).about(gpu_summary).control(clear_gpu).view(theme))
         .child(subsystems)
 }
@@ -798,53 +819,146 @@ fn stat_tile(label: &'static str, value: String, sub: String, value_colour: Hsla
         .child(div().typography(Type::Small).text_color(theme.text_faint).truncate().child(sub))
 }
 
-fn sparkline_block(label: &'static str, values: &[f32], zoom_range: bool, colour: Hsla, theme: &Theme) -> impl IntoElement {
-    div()
-        .flex_1()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap(px(6.))
-        .child(div().typography(Type::Small).text_color(theme.text_dim).child(label))
-        .child(quad_sparkline(values, 40, 28., zoom_range, colour, theme))
+/// Memory footprint over time; optionally overlays Browser (CEF) or Main app alongside Total.
+pub(crate) fn memory_chart(data: &DeveloperData, height: f32, show_breakdown: bool, theme: &Theme) -> impl IntoElement {
+    let total: Vec<f32> = data.history.iter().map(|p| p.footprint_bytes as f32).collect();
+    let now = data.history.last().map_or(data.process.totals.phys_footprint, |p| p.footprint_bytes);
+    let peak = data.history.iter().map(|p| p.footprint_bytes).max().unwrap_or(now).max(now);
+    let mut series = vec![Series { label: "Total", values: total, colour: theme.accent, fill_alpha: 0.22 }];
+    let mut has_breakdown = false;
+    if show_breakdown {
+        if data.history.iter().any(|p| p.browser_footprint > 0) {
+            let browser: Vec<f32> = data.history.iter().map(|p| p.browser_footprint as f32).collect();
+            series.push(Series { label: "Browser (CEF)", values: browser, colour: theme.code_keyword, fill_alpha: 0.14 });
+            has_breakdown = true;
+        } else if data.history.iter().any(|p| p.main_footprint > 0 && p.main_footprint < p.footprint_bytes) {
+            let main: Vec<f32> = data.history.iter().map(|p| p.main_footprint as f32).collect();
+            series.push(Series { label: "Main app", values: main, colour: theme.code_keyword, fill_alpha: 0.14 });
+            has_breakdown = true;
+        }
+    }
+    line_chart(
+        ChartSpec {
+            title: "Memory over time",
+            summary: format!("{} · peak {}", format_bytes(now), format_bytes(peak)).into(),
+            series,
+            y_max: None,
+            zoom_floor: !has_breakdown,
+            binary_scale: true,
+            min_ceiling: 64.0 * 1024.0 * 1024.0,
+            format_y: format_bytes_f32,
+            x_start: history_window_label(data.history.len(), data.config.clamped_sample_ms()),
+            x_end: "now".into(),
+            reference: None,
+            height,
+        },
+        theme,
+    )
 }
 
-/// Pure-quad bar sparkline: draws vertical rounded bars with zero GPUI `Path` passes.
-/// When `zoom_range` is true, normalises against the sample window's min..max so steady metrics
-/// like memory footprint visibly reveal growth instead of drawing a flat wall of tall bars.
-pub(crate) fn quad_sparkline(values: &[f32], max_bars: usize, height: f32, zoom_range: bool, colour: Hsla, theme: &Theme) -> AnyElement {
-    let shown: &[f32] = if values.len() > max_bars {
-        &values[values.len() - max_bars..]
+/// Process-tree CPU activity over time.
+pub(crate) fn cpu_chart(data: &DeveloperData, height: f32, theme: &Theme) -> impl IntoElement {
+    let values: Vec<f32> = data.history.iter().map(|p| p.cpu_percent).collect();
+    let now = data.history.last().map_or(data.process.totals.cpu_percent, |p| p.cpu_percent);
+    let peak = values.iter().copied().fold(0.0f32, f32::max).max(now);
+    line_chart(
+        ChartSpec {
+            title: "CPU over time",
+            summary: format!("{now:.1}% · peak {peak:.1}%").into(),
+            series: vec![Series { label: "CPU", values, colour: theme.code_keyword, fill_alpha: 0.22 }],
+            y_max: None,
+            zoom_floor: false,
+            binary_scale: false,
+            min_ceiling: 20.0,
+            format_y: format_percent_f32,
+            x_start: history_window_label(data.history.len(), data.config.clamped_sample_ms()),
+            x_end: "now".into(),
+            reference: None,
+            height,
+        },
+        theme,
+    )
+}
+
+/// OS disk write and read throughput over time.
+pub(crate) fn disk_io_chart(data: &DeveloperData, height: f32, theme: &Theme) -> impl IntoElement {
+    let writes: Vec<f32> = data.history.iter().map(|p| p.disk_write_bps as f32).collect();
+    let reads: Vec<f32> = data.history.iter().map(|p| p.disk_read_bps as f32).collect();
+    let now_w = data.history.last().map_or(data.process.totals.disk_write_bps, |p| p.disk_write_bps);
+    let now_r = data.history.last().map_or(data.process.totals.disk_read_bps, |p| p.disk_read_bps);
+    line_chart(
+        ChartSpec {
+            title: "Disk throughput",
+            summary: format!("W {} · R {}", format_rate(now_w), format_rate(now_r)).into(),
+            series: vec![
+                Series { label: "Write", values: writes, colour: theme.accent, fill_alpha: 0.20 },
+                Series { label: "Read", values: reads, colour: theme.code_keyword, fill_alpha: 0.14 },
+            ],
+            y_max: None,
+            zoom_floor: false,
+            binary_scale: true,
+            min_ceiling: 4096.0,
+            format_y: format_rate_f32,
+            x_start: history_window_label(data.history.len(), data.config.clamped_sample_ms()),
+            x_end: "now".into(),
+            reference: None,
+            height,
+        },
+        theme,
+    )
+}
+
+/// Recent per-frame CPU draw times with a dashed 16.7 ms (60 Hz) frame-budget reference line.
+pub(crate) fn frame_time_chart(data: &DeveloperData, height: f32, theme: &Theme) -> impl IntoElement {
+    let values = data.frame_history_ms.clone();
+    let now = values.last().copied().unwrap_or(data.ui.frames.last_draw_ms);
+    let peak = values.iter().copied().fold(0.0f32, f32::max).max(now);
+    let count = values.len();
+    line_chart(
+        ChartSpec {
+            title: "Frame draw time",
+            summary: format!("{now:.1} ms · max {peak:.1} ms").into(),
+            series: vec![Series { label: "CPU draw", values, colour: theme.accent, fill_alpha: 0.20 }],
+            y_max: None,
+            zoom_floor: false,
+            binary_scale: false,
+            min_ceiling: 20.0,
+            format_y: format_ms_f32,
+            x_start: if count > 1 { format!("{count} frames") } else { "0 frames".into() }.into(),
+            x_end: "latest".into(),
+            reference: Some(ReferenceLine { value: 16.7, label: "16.7 ms (60 Hz)", colour: theme.warning }),
+            height,
+        },
+        theme,
+    )
+}
+
+fn history_window_label(samples: usize, sample_ms: u32) -> SharedString {
+    if samples <= 1 {
+        return "0s".into();
+    }
+    let secs = ((samples - 1) as u64 * sample_ms as u64) / 1000;
+    if secs >= 60 {
+        format!("-{}m {}s", secs / 60, secs % 60).into()
     } else {
-        values
-    };
-    let max = shown.iter().copied().fold(0.0f32, f32::max).max(1.0);
-    let min = if zoom_range {
-        let low = shown.iter().copied().fold(f32::INFINITY, f32::min);
-        if low.is_finite() && max > low { low * 0.92 } else { 0.0 }
-    } else {
-        0.0
-    };
-    let span = (max - min).max(1.0);
-    div()
-        .w_full()
-        .min_w_0()
-        .h(px(height))
-        .px(px(4.))
-        .py(px(3.))
-        .rounded(px(8.))
-        .bg(theme.window)
-        .border_1()
-        .border_color(theme.border)
-        .overflow_hidden()
-        .flex()
-        .items_end()
-        .gap(px(2.))
-        .children(shown.iter().copied().map(|val| {
-            let ratio = ((val - min) / span).clamp(0.10, 1.0);
-            div().flex_1().min_w_0().h(relative(ratio)).rounded(px(1.5)).bg(colour)
-        }))
-        .into_any_element()
+        format!("-{secs}s").into()
+    }
+}
+
+fn format_bytes_f32(value: f32) -> String {
+    format_bytes(value.max(0.0).round() as u64)
+}
+
+fn format_rate_f32(value: f32) -> String {
+    format_rate(value.max(0.0).round() as u64)
+}
+
+fn format_percent_f32(value: f32) -> String {
+    format!("{:.0}%", value.max(0.0))
+}
+
+fn format_ms_f32(value: f32) -> String {
+    format!("{:.0} ms", value.max(0.0))
 }
 
 pub(crate) fn pressure_ink(pressure: MemoryPressure, theme: &Theme) -> Hsla {

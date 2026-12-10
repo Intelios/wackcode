@@ -4,7 +4,8 @@
 //! stays visible above every pane—including live native CEF Browser panes—while letting all mouse
 //! and scroll input outside its own bounds pass straight through to the app.
 //!
-//! Draws strictly from [`Theme`] tokens and plain GPUI quads (zero `Path`s, zero raw colours).
+//! Draws strictly from [`Theme`] tokens, plain GPUI quads, and cached chart bitmaps (`chart.rs`)
+//! with zero GPUI `Path` passes and zero raw colours.
 
 use gpui::{
     Anchor, AnchoredPositionMode, AnyElement, Hsla, MouseButton, Pixels, SharedString, Size, anchored, deferred, div, point,
@@ -20,7 +21,9 @@ use crate::{
         ClearGpuCaches, CopyDiagnosticsReport, CycleDevOverlayCorner, OpenSettingsSection, RescanDevStorage, RevealDataFolder,
         SetDevOverlayTab, ToggleDevOverlay, ToggleDevOverlayExpanded,
     },
-    dev_page::{DeveloperData, pressure_ink, quad_sparkline, recent_disk_event_row},
+    dev_page::{
+        DeveloperData, cpu_chart, disk_io_chart, frame_time_chart, memory_chart, pressure_ink, recent_disk_event_row,
+    },
     icon::Icon,
     settings::Section,
     settings_kit::dispatch,
@@ -247,7 +250,7 @@ fn expanded_card(data: &DeveloperData, theme: &Theme) -> impl IntoElement {
         .child(
             div()
                 .id("dev-overlay-body")
-                .max_h(px(430.))
+                .max_h(px(490.))
                 .overflow_y_scroll()
                 .px(px(12.))
                 .pb(px(12.))
@@ -262,8 +265,6 @@ fn tab_overview(data: &DeveloperData, theme: &Theme) -> impl IntoElement {
     let f = &data.ui.frames;
     let s = &data.ui.subsystems;
     let io_bps = totals.disk_read_bps.saturating_add(totals.disk_write_bps);
-    let mem_vals: Vec<f32> = data.history.iter().map(|p| p.footprint_bytes as f32).collect();
-    let cpu_vals: Vec<f32> = data.history.iter().map(|p| p.cpu_percent).collect();
 
     div()
         .flex()
@@ -307,34 +308,8 @@ fn tab_overview(data: &DeveloperData, theme: &Theme) -> impl IntoElement {
                     theme,
                 )),
         )
-        .when(!mem_vals.is_empty(), |col| {
-            col.child(
-                div()
-                    .w_full()
-                    .flex()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.))
-                            .child(div().typography(Type::Small).text_color(theme.text_faint).child("RAM trend"))
-                            .child(quad_sparkline(&mem_vals, 20, 24., true, theme.accent, theme)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.))
-                            .child(div().typography(Type::Small).text_color(theme.text_faint).child("CPU trend"))
-                            .child(quad_sparkline(&cpu_vals, 20, 24., false, theme.code_keyword, theme)),
-                    ),
-            )
-        })
+        .child(memory_chart(data, 68., false, theme))
+        .child(cpu_chart(data, 56., theme))
         .child(
             div()
                 .px(px(10.))
@@ -423,6 +398,7 @@ fn tab_memory(data: &DeveloperData, theme: &Theme) -> impl IntoElement {
         .flex()
         .flex_col()
         .gap(px(10.))
+        .child(memory_chart(data, 82., true, theme))
         .child(bar)
         .child(
             div()
@@ -535,6 +511,7 @@ fn tab_disk(data: &DeveloperData, theme: &Theme) -> impl IntoElement {
         .flex()
         .flex_col()
         .gap(px(9.))
+        .child(disk_io_chart(data, 72., theme))
         .child(
             div()
                 .px(px(10.))
@@ -569,6 +546,7 @@ fn tab_app(data: &DeveloperData, theme: &Theme) -> impl IntoElement {
         .flex()
         .flex_col()
         .gap(px(9.))
+        .child(frame_time_chart(data, 72., theme))
         .child(
             div()
                 .px(px(10.))

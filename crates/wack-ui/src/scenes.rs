@@ -12,6 +12,7 @@ use crate::{
     run_button::{CommandButtonData, CommandEditorData},
     settings::{ProviderForm, ProvidersData, Section, SettingsData},
     fixtures::{self, Selected},
+    flock::FlockSheet,
     shell::{Body, Screen, Shell},
     specimen::Specimen,
     tags,
@@ -2468,6 +2469,12 @@ pub fn all() -> Vec<Scene> {
             description: "Every text style and colour token in the current theme.",
             size: size(px(1180.), px(960.)),
             build: |_, cx| cx.new(|_| Specimen).into(),
+        },
+        Scene {
+            name: "working-mark",
+            description: "Every figure the working mark flies, drawn large with its last moments trailing behind it, and at its real size beside its name.",
+            size: size(px(760.), px(720.)),
+            build: |_, cx| cx.new(|_| FlockSheet).into(),
         },
         Scene {
             name: "build-run-buttons",

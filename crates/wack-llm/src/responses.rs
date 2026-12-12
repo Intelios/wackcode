@@ -91,7 +91,21 @@ pub fn plan_body(request: &Request, compat: &Compat) -> Value {
             }]),
         );
     }
+    // From GPT-6.2 on, top-level instructions follow the conversation, beyond every
+    // cache breakpoint. Keep the guide and project instructions in the reusable prefix.
+    let instructions = fields.remove("instructions");
+    let mark_prefix = fields.contains_key("prompt_cache_key") && supports_cache_breakpoints(&request.model);
     let input = fields.get_mut("input").unwrap().as_array_mut().unwrap();
+    if let Some(Value::String(text)) = instructions
+        && !text.is_empty()
+    {
+        let mut part = json!({"type": "input_text", "text": text});
+        // Keep implicit caching of the latest user message or tool result too.
+        if mark_prefix {
+            part["prompt_cache_breakpoint"] = json!({"mode": "explicit"});
+        }
+        input.insert(0, json!({"role": "developer", "content": [part]}));
+    }
     input.retain_mut(|item| match item["type"].as_str() {
         Some("function_call") => {
             item["namespace"] = json!("wackcode");
@@ -101,6 +115,16 @@ pub fn plan_body(request: &Request, compat: &Compat) -> Value {
         _ => false,
     });
     value
+}
+
+/// Explicit prompt cache breakpoints are supported starting with GPT-5.6.
+fn supports_cache_breakpoints(model: &str) -> bool {
+    let Some(id) = model.strip_prefix("gpt-") else {
+        return false;
+    };
+    let version = id.split('-').next().unwrap_or_default();
+    let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
+    matches!((major.parse::<u32>(), minor.parse::<u32>()), (Ok(6..), Ok(_)) | (Ok(5), Ok(6..)))
 }
 
 fn has_encrypted_reasoning(request: &Request) -> bool {
@@ -322,11 +346,12 @@ impl Decoder {
         let usage = finished.get("usage").filter(|usage| usage.is_object()).map(|usage| {
             let input = usage["input_tokens"].as_u64().unwrap_or(0);
             let cached = usage["input_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
+            let written = usage["input_tokens_details"]["cache_write_tokens"].as_u64().unwrap_or(0);
             Usage {
-                input: input.saturating_sub(cached),
+                input: input.saturating_sub(cached).saturating_sub(written),
                 output: usage["output_tokens"].as_u64().unwrap_or(0),
                 cache_read: cached,
-                cache_write: 0,
+                cache_write: written,
             }
         });
         Ok(Response { message: Message { role: Role::Assistant, content }, stop, usage })
@@ -368,10 +393,10 @@ mod tests {
     }
 
     #[test]
-    fn subscription_keeps_local_search_calls_in_a_namespace_and_omits_caps() {
+    fn plan_keeps_the_prefix_stable_across_a_namespaced_tool_call() {
         let request = Request {
-            model: "m".into(),
-            system: vec![crate::SystemPart { text: "guide".into() }],
+            model: "gpt-6.2-sol".into(),
+            system: vec![crate::SystemPart { text: "guide".into() }, crate::SystemPart { text: "project".into() }],
             messages: vec![
                 Message::user("go"),
                 Message {
@@ -407,22 +432,59 @@ mod tests {
             max_output_tokens: Some(64),
             output_limit: None,
             effort: Some(Effort::High),
-            session_id: None,
+            session_id: Some("chat-9".into()),
         };
         let plan = plan_body(&request, &openai());
         assert_eq!(plan["store"], false);
         assert_eq!(plan["stream"], true);
-        assert_eq!(plan["instructions"], "guide");
+        assert!(plan.get("instructions").is_none());
+        assert_eq!(plan["input"][0], json!({
+            "role": "developer",
+            "content": [{"type": "input_text", "text": "guide\n\nproject", "prompt_cache_breakpoint": {"mode": "explicit"}}]
+        }));
+        assert_eq!(plan["prompt_cache_key"], "chat-9");
+        assert!(plan.get("prompt_cache_retention").is_none());
+        assert!(plan.get("prompt_cache_options").is_none(), "keep automatic caching of later messages");
         assert!(plan.get("max_output_tokens").is_none());
         assert_eq!(plan["tools"][0]["type"], "namespace");
         assert_eq!(plan["tools"][0]["tools"][0]["type"], "function");
         assert_eq!(plan["tools"][0]["tools"][0]["name"], "tool_search");
-        assert_eq!(plan["input"][1]["encrypted_content"], "abc");
-        assert_eq!(plan["input"][2]["namespace"], "wackcode");
-        assert_eq!(plan["input"][2]["call_id"], plan["input"][3]["call_id"]);
+        assert_eq!(plan["input"][2]["encrypted_content"], "abc");
+        assert_eq!(plan["input"][3]["namespace"], "wackcode");
+        assert_eq!(plan["input"][3]["call_id"], plan["input"][4]["call_id"]);
+        let mut first = request.clone();
+        first.messages.truncate(1);
+        let initial = plan_body(&first, &openai());
+        assert_eq!(initial["tools"], plan["tools"]);
+        assert_eq!(initial["prompt_cache_key"], plan["prompt_cache_key"]);
+        assert!(plan["input"].as_array().unwrap().starts_with(initial["input"].as_array().unwrap()));
+
+        for model in ["gpt-5.5", "gpt-5-2025-08-07", "unknown"] {
+            first.model = model.into();
+            let older = plan_body(&first, &openai());
+            assert!(older["input"][0]["content"][0].get("prompt_cache_breakpoint").is_none());
+        }
+        first.system.clear();
+        assert_eq!(plan_body(&first, &openai())["input"][0]["role"], "user");
         let key = body(&request, &openai());
+        assert_eq!(key["instructions"], "guide\n\nproject");
         assert_eq!(key["max_output_tokens"], 64);
         assert_eq!(key["tools"][0]["type"], "function");
+    }
+
+    #[test]
+    fn plan_counts_cache_writes_separately_from_hits_and_uncached_tokens() {
+        for (read, write) in [(0, 12_000), (12_000, 3_000)] {
+            let mut decoder = Decoder::new(true);
+            let completed = json!({"type":"response.completed","response":{"status":"completed","usage":{
+                "input_tokens": read + write + 100, "output_tokens": 13,
+                "input_tokens_details": {"cached_tokens": read, "cache_write_tokens": write}
+            }}});
+            decoder.event(&completed, &|_| {}).unwrap();
+            let usage = decoder.finish().unwrap().usage.unwrap();
+            assert_eq!(usage, Usage { input: 100, output: 13, cache_read: read, cache_write: write });
+            assert_eq!(usage.context_tokens(), read + write + 100);
+        }
     }
 
     #[test]

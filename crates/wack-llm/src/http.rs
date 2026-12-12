@@ -352,7 +352,7 @@ impl Provider for HttpProvider {
             WireFormat::MistralConversations => mistral::body(request),
         };
         let url = self.url(&request.model).map_err(|error| self.fail(error))?;
-        let mut call = self.client()?.post(url).header("accept", "text/event-stream").json(&body);
+        let mut call = self.client()?.post(url).header("accept", "text/event-stream");
         if self.format == WireFormat::AnthropicMessages {
             call = call.header("anthropic-version", compat.anthropic_version);
         }
@@ -370,28 +370,12 @@ impl Provider for HttpProvider {
             }
         }
         let reply = if let Some(session) = &self.plan {
-            let token = session.access(None).await?;
-            let retry = call.try_clone().ok_or_else(|| LlmError::new(ErrorKind::Invalid, "Could not build the ChatGPT request."))?;
-            let first = call.bearer_auth(&token).send().await.map_err(network)?;
-            if first.status() == reqwest::StatusCode::UNAUTHORIZED {
-                let renewed = session.access(Some(&token)).await?;
-                retry.bearer_auth(renewed).send().await.map_err(network)?
-            } else {
-                first
-            }
+            send_plan(session.as_ref(), call, body).await?
         } else {
-            call.send().await.map_err(|error| self.fail(network(error)))?
+            call.json(&body).send().await.map_err(|error| self.fail(network(error)))?
         };
 
         let status = reply.status();
-        if plan && !status.is_success() {
-            let retry_after = parse_retry_after(reply.headers(), SystemTime::now());
-            let body = read_capped(reply, 65536, "OpenAI").await.unwrap_or_default();
-            let error = serde_json::from_slice::<Value>(&body).unwrap_or_default();
-            let mut problem = plan_error(status.as_u16(), &error["error"]);
-            problem.retry_after = retry_after;
-            return Err(problem);
-        }
         if status.is_redirection() {
             return Err(self.fail(moved(&reply)));
         }
@@ -451,6 +435,42 @@ impl Provider for HttpProvider {
     /// may not, and the agent's own search tool works everywhere.
     fn native_tool_search(&self) -> bool {
         self.format == WireFormat::AnthropicMessages && self.host_is("api.anthropic.com")
+    }
+}
+
+/// Only a validation failure identifying the leading developer message or missing
+/// instructions can switch formats. Never replay a started stream or a usage failure.
+async fn send_plan(session: &dyn ChatGptSession, call: reqwest::RequestBuilder, mut body: Value) -> Result<reqwest::Response, LlmError> {
+    let mut token = session.access(None).await?;
+    let mut renewed = false;
+    loop {
+        let request = call.try_clone().ok_or_else(|| LlmError::new(ErrorKind::Invalid, "Could not build the ChatGPT request."))?;
+        let reply = request.json(&body).bearer_auth(&token).send().await.map_err(network)?;
+        let status = reply.status();
+        if status.is_success() {
+            return Ok(reply);
+        }
+        if status == reqwest::StatusCode::UNAUTHORIZED && !renewed {
+            token = session.access(Some(&token)).await?;
+            renewed = true;
+            continue;
+        }
+        let retry_after = parse_retry_after(reply.headers(), SystemTime::now());
+        let bytes = read_capped(reply, 65536, "OpenAI").await.unwrap_or_default();
+        let parsed = serde_json::from_slice::<Value>(&bytes).unwrap_or_default();
+        let error = &parsed["error"];
+        let code = error["code"].as_str().or_else(|| error["type"].as_str());
+        if matches!(status.as_u16(), 400 | 422)
+            && matches!(code, None | Some("invalid_request_error" | "invalid_value" | "missing_required_parameter"
+                | "unsupported_value" | "unsupported_parameter" | "subscription_sharing_unsupported_capability"))
+            && matches!(error["param"].as_str(), Some("instructions" | "input[0]" | "input[0].role" | "input[0].content"))
+            && responses::restore_plan_instructions(&mut body)
+        {
+            continue;
+        }
+        let mut problem = plan_error(status.as_u16(), error);
+        problem.retry_after = retry_after;
+        return Err(problem);
     }
 }
 
@@ -781,8 +801,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plan_recovers_from_a_rejected_developer_message_once() {
+        let rejection = json_reply("400 Bad Request", r#"{"error":{"type":"invalid_request_error","param":"input[0].role"}}"#);
+        let completed = sse(concat!(
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",",
+            "\"output\":[{\"type\":\"message\",\"content\":[{\"text\":\"Hello!\"}]}]}}\n\n"
+        ));
+        let (address, seen) = serve(vec![rejection.clone(), completed, rejection.clone(), rejection]).await;
+        let mut provider = HttpProvider::chatgpt(Arc::new(Session));
+        provider.base_url = address;
+        let greeting = Request {
+            model: "gpt-6.2-sol".into(),
+            system: vec![crate::SystemPart { text: "guide".into() }],
+            messages: vec![Message::user("Hello")],
+            session_id: Some("chat-1".into()),
+            ..request()
+        };
+        let reply = provider.stream(&greeting, &|_| {}).await.unwrap();
+        assert_eq!(reply.message.text(), "Hello!");
+        let problem = provider.stream(&greeting, &|_| {}).await.unwrap_err();
+        assert_eq!(problem.kind, ErrorKind::Invalid);
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.len(), 4);
+        let sent = |index: usize| serde_json::from_str::<Value>(calls[index].split_once("\r\n\r\n").unwrap().1).unwrap();
+        let mut first = sent(0);
+        assert_eq!(first["input"][0], serde_json::json!({"role":"developer","content":"guide"}));
+        assert_eq!(first["input"][1]["content"][0]["text"], "Hello");
+        first["input"].as_array_mut().unwrap().remove(0);
+        first["instructions"] = Value::from("guide");
+        assert_eq!(sent(1), first);
+    }
+
+    #[tokio::test]
     async fn plan_limits_and_incomplete_streams_never_succeed_or_auto_retry() {
         for reply in [
+            json_reply("400 Bad Request", r#"{"error":{"type":"invalid_request_error","param":"model"}}"#),
             json_reply(
                 "429 Too Many Requests",
                 r#"{"error":{"code":"subscription_sharing_usage_limit_exceeded","message":"first-token"}}"#,
@@ -795,9 +848,11 @@ mod tests {
             let (address, seen) = serve(vec![reply]).await;
             let mut provider = HttpProvider::chatgpt(Arc::new(Session));
             provider.base_url = address;
-            let problem = provider.stream(&request(), &|_| {}).await.unwrap_err();
+            let mut request = request();
+            request.system.push(crate::SystemPart { text: "guide".into() });
+            let problem = provider.stream(&request, &|_| {}).await.unwrap_err();
             assert!(!problem.retryable());
-            assert!(problem.message == CHATGPT_LIMIT || problem.message.contains("incomplete"));
+            assert!(problem.message == CHATGPT_LIMIT || problem.message.contains("incomplete") || problem.message.contains("selected model"));
             assert_eq!(seen.lock().unwrap().len(), 1);
         }
     }

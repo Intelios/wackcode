@@ -94,17 +94,13 @@ pub fn plan_body(request: &Request, compat: &Compat) -> Value {
     // From GPT-6.2 on, top-level instructions follow the conversation, beyond every
     // cache breakpoint. Keep the guide and project instructions in the reusable prefix.
     let instructions = fields.remove("instructions");
-    let mark_prefix = fields.contains_key("prompt_cache_key") && supports_cache_breakpoints(&request.model);
     let input = fields.get_mut("input").unwrap().as_array_mut().unwrap();
     if let Some(Value::String(text)) = instructions
         && !text.is_empty()
     {
-        let mut part = json!({"type": "input_text", "text": text});
-        // Keep implicit caching of the latest user message or tool result too.
-        if mark_prefix {
-            part["prompt_cache_breakpoint"] = json!({"mode": "explicit"});
-        }
-        input.insert(0, json!({"role": "developer", "content": [part]}));
+        // Plan access can reject explicit cache controls even on a model that
+        // supports them via API key. Use automatic caching with plain text.
+        input.insert(0, json!({"role": "developer", "content": text}));
     }
     input.retain_mut(|item| match item["type"].as_str() {
         Some("function_call") => {
@@ -117,14 +113,15 @@ pub fn plan_body(request: &Request, compat: &Compat) -> Value {
     value
 }
 
-/// Explicit prompt cache breakpoints are supported starting with GPT-5.6.
-fn supports_cache_breakpoints(model: &str) -> bool {
-    let Some(id) = model.strip_prefix("gpt-") else {
+/// Recover the original plan format if the endpoint rejects the leading developer
+/// message. Only move the text we inserted, and never drop the instructions.
+pub fn restore_plan_instructions(body: &mut Value) -> bool {
+    if body.get("instructions").is_some() || body["input"][0]["role"] != "developer" || !body["input"][0]["content"].is_string() {
         return false;
-    };
-    let version = id.split('-').next().unwrap_or_default();
-    let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
-    matches!((major.parse::<u32>(), minor.parse::<u32>()), (Ok(6..), Ok(_)) | (Ok(5), Ok(6..)))
+    }
+    let mut message = body["input"].as_array_mut().unwrap().remove(0);
+    body["instructions"] = message["content"].take();
+    true
 }
 
 fn has_encrypted_reasoning(request: &Request) -> bool {
@@ -438,10 +435,7 @@ mod tests {
         assert_eq!(plan["store"], false);
         assert_eq!(plan["stream"], true);
         assert!(plan.get("instructions").is_none());
-        assert_eq!(plan["input"][0], json!({
-            "role": "developer",
-            "content": [{"type": "input_text", "text": "guide\n\nproject", "prompt_cache_breakpoint": {"mode": "explicit"}}]
-        }));
+        assert_eq!(plan["input"][0], json!({"role": "developer", "content": "guide\n\nproject"}));
         assert_eq!(plan["prompt_cache_key"], "chat-9");
         assert!(plan.get("prompt_cache_retention").is_none());
         assert!(plan.get("prompt_cache_options").is_none(), "keep automatic caching of later messages");
@@ -459,11 +453,18 @@ mod tests {
         assert_eq!(initial["prompt_cache_key"], plan["prompt_cache_key"]);
         assert!(plan["input"].as_array().unwrap().starts_with(initial["input"].as_array().unwrap()));
 
-        for model in ["gpt-5.5", "gpt-5-2025-08-07", "unknown"] {
+        for model in ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-5.6", "gpt-5.5", "unknown"] {
             first.model = model.into();
-            let older = plan_body(&first, &openai());
-            assert!(older["input"][0]["content"][0].get("prompt_cache_breakpoint").is_none());
+            let sent = plan_body(&first, &openai());
+            assert!(!sent.to_string().contains("prompt_cache_breakpoint"));
+            assert_eq!(sent["input"], initial["input"]);
         }
+        let mut fallback = plan.clone();
+        assert!(restore_plan_instructions(&mut fallback));
+        assert_eq!(fallback["instructions"], "guide\n\nproject");
+        assert_eq!(fallback["input"].as_array().unwrap(), &plan["input"].as_array().unwrap()[1..]);
+        assert_eq!(fallback["prompt_cache_key"], "chat-9");
+        assert!(!restore_plan_instructions(&mut fallback));
         first.system.clear();
         assert_eq!(plan_body(&first, &openai())["input"][0]["role"], "user");
         let key = body(&request, &openai());

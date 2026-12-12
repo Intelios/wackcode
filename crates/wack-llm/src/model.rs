@@ -209,7 +209,7 @@ pub struct Request {
     /// `None` sends no reasoning settings at all, for models without reasoning.
     pub effort: Option<Effort>,
     /// Opaque conversation id for prompt-cache session affinity (`prompt_cache_key`,
-    /// `x-opencode-session`). Never a filesystem path or credential.
+    /// ChatGPT's `session-id`, OpenCode's `x-opencode-session`). Never a filesystem path or credential.
     pub session_id: Option<String>,
 }
 

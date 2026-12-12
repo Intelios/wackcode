@@ -341,8 +341,8 @@ enum Decoder {
 #[async_trait]
 impl Provider for HttpProvider {
     async fn stream(&self, request: &Request, deltas: DeltaSink<'_>) -> Result<Response, LlmError> {
-        let compat = Compat::resolve(self.format, &self.base_url, &request.model);
         let plan = self.plan.is_some();
+        let compat = Compat::resolve(self.format, if plan { CHATGPT_API } else { &self.base_url }, &request.model);
         let body = match self.format {
             WireFormat::OpenaiResponses if plan => responses::plan_body(request, &compat),
             WireFormat::AnthropicMessages => anthropic::body(request, &compat),
@@ -370,6 +370,13 @@ impl Provider for HttpProvider {
             }
         }
         let reply = if let Some(session) = &self.plan {
+            // ChatGPT derives the effective cache key from session-id. Without it
+            // the service can replace even a stable prompt_cache_key on each turn.
+            if let Some(key) = body["prompt_cache_key"].as_str()
+                && let Ok(id) = reqwest::header::HeaderValue::from_str(key)
+            {
+                call = call.header("session-id", id);
+            }
             send_plan(session.as_ref(), call, body).await?
         } else {
             call.json(&body).send().await.map_err(|error| self.fail(network(error)))?
@@ -782,6 +789,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plan_routes_followups_by_the_chat_id_and_counts_only_reported_hits() {
+        let completed = |cached| sse(&format!(
+            "data: {}\n\n",
+            serde_json::json!({"type":"response.completed","response":{"status":"completed",
+                "output":[{"type":"message","content":[{"text":"red"}]}],
+                "usage":{"input_tokens":1457,"output_tokens":5,"input_tokens_details":{"cached_tokens":cached,"cache_write_tokens":0}}
+            }})
+        ));
+        let (address, seen) = serve(vec![completed(0), completed(1408), completed(0), completed(0), completed(0)]).await;
+        let mut provider = HttpProvider::chatgpt(Arc::new(Session));
+        provider.base_url = address.clone();
+        let mut chat = Request { model: "gpt-6.3-astra".into(), session_id: Some("chat-a".into()), ..request() };
+        let first = provider.stream(&chat, &|_| {}).await.unwrap();
+        assert_eq!(first.usage.unwrap().cache_read, 0);
+        chat.messages.extend([first.message, Message::user("again")]);
+        let next = provider.stream(&chat, &|_| {}).await.unwrap();
+        assert_eq!(next.usage.unwrap(), crate::Usage { input: 49, output: 5, cache_read: 1408, cache_write: 0 });
+        chat.session_id = Some("chat-b".into());
+        provider.stream(&chat, &|_| {}).await.unwrap();
+        HttpProvider::new(WireFormat::OpenaiResponses, &address, "test").unwrap().stream(&chat, &|_| {}).await.unwrap();
+        chat.session_id = None;
+        provider.stream(&chat, &|_| {}).await.unwrap();
+
+        let calls = seen.lock().unwrap();
+        for (call, expected) in calls.iter().zip([Some("chat-a"), Some("chat-a"), Some("chat-b"), None, None]) {
+            let (headers, body) = call.split_once("\r\n\r\n").unwrap();
+            assert_eq!(headers.lines().find_map(|line| line.strip_prefix("session-id: ")), expected);
+            assert_eq!(serde_json::from_str::<Value>(body).unwrap()["prompt_cache_key"].as_str(), expected);
+        }
+    }
+
+    #[tokio::test]
     async fn plan_reauthenticates_once_and_streams_local_tools() {
         let (address, seen) = serve(vec![json_reply("401 Unauthorized","{}"), sse(concat!(
             "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"id\":\"fc\",\"call_id\":\"c1\",\"namespace\":\"wackcode\",\"name\":\"read\"}}\n\n",
@@ -791,13 +830,15 @@ mod tests {
         let mut provider = HttpProvider::chatgpt(Arc::new(Session));
         assert_eq!(provider.base_url(), CHATGPT_API);
         provider.base_url = address;
-        let response = provider.stream(&request(), &|_| {}).await.unwrap();
+        let chat = Request { session_id: Some("chat-1".into()), ..request() };
+        let response = provider.stream(&chat, &|_| {}).await.unwrap();
         assert_eq!(response.stop, StopReason::ToolUse);
         assert_eq!(response.usage.unwrap().output, 3);
         let calls = seen.lock().unwrap();
         assert_eq!(calls.len(), 2);
         assert!(calls[0].contains("Bearer first-token"));
         assert!(calls[1].contains("Bearer renewed-token"));
+        assert!(calls.iter().all(|call| call.contains("\r\nsession-id: chat-1\r\n")));
     }
 
     #[tokio::test]
@@ -823,6 +864,7 @@ mod tests {
         assert_eq!(problem.kind, ErrorKind::Invalid);
         let calls = seen.lock().unwrap();
         assert_eq!(calls.len(), 4);
+        assert!(calls.iter().all(|call| call.contains("\r\nsession-id: chat-1\r\n")));
         let sent = |index: usize| serde_json::from_str::<Value>(calls[index].split_once("\r\n\r\n").unwrap().1).unwrap();
         let mut first = sent(0);
         assert_eq!(first["input"][0], serde_json::json!({"role":"developer","content":"guide"}));

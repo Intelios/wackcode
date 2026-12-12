@@ -26,7 +26,7 @@ pub mod url;
 use async_trait::async_trait;
 
 pub use error::{ErrorKind, LlmError};
-pub use http::HttpProvider;
+pub use http::{CHATGPT_API, CHATGPT_LIMIT, ChatGptSession, HttpProvider, plan_error};
 pub use model::{
     Block, Delta, Effort, Image, Message, Request, Response, Role, StopReason, SystemPart, ToolDef, Usage, WireFormat,
 };

@@ -92,6 +92,13 @@ actions!(
         DiscardConnection,
         /// Settings › Providers: show the editor for a new connection.
         OpenConnectionForm,
+        ConnectChatGpt,
+        ReconnectChatGpt,
+        CancelChatGpt,
+        EnableChatGpt,
+        RefreshChatGpt,
+        SignOutChatGpt,
+        ChatGptUsage,
         /// Settings › Providers: back to the connections list, forgetting the editor's changes.
         CloseConnectionForm,
         /// Settings › Providers: adds a blank model row to the connection editor.

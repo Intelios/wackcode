@@ -132,7 +132,7 @@ impl TitlesData {
     pub fn new(helper: Helper, config: &AutoTitleConfig, connections: &[Connection], show_logos: bool, open: bool, error: Option<SharedString>) -> Self {
         let models: Vec<TitleModel> = connections
             .iter()
-            .filter(|connection| connection.enabled)
+            .filter(|connection| connection.usable())
             .flat_map(|connection| {
                 connection.models.iter().map(move |model| TitleModel {
                     connection: connection.id.clone(),
@@ -228,6 +228,7 @@ mod tests {
 
     fn connection(id: &str, enabled: bool, models: &[&str]) -> Connection {
         Connection {
+            chatgpt: None,
             id: id.into(),
             name: id.to_uppercase(),
             format: WireFormat::OpenaiChat,

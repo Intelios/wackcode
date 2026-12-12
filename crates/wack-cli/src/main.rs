@@ -30,8 +30,8 @@ const HELP: &str = "wack: the WackCode agent without the app
   wack connect                 Add a provider connection. Asks for what it needs; the key is typed hidden.
       --name <name>  --format anthropic|openai-responses|openai-chat|google|mistral  --base-url <url>
       --model <id> (repeatable)  --context-window <tokens>
-  wack connections             List connections.
-  wack disconnect <name>       Remove a connection and its key.
+  wack connections             List connections. Manage ChatGPT sign-in in Settings › Providers.
+  wack disconnect <name>       Remove an API key or local connection.
   wack run [options] <prompt>  Run the agent in the current folder.
       --connection <name>      Which connection to use (needed when there are several).
       --model <id>             Defaults to the connection's first model.
@@ -66,8 +66,15 @@ async fn main() -> ExitCode {
         Ok(code) => return code,
         Err(message) => message,
     };
-    eprintln!("{result}");
+    print_failure(&result);
     ExitCode::FAILURE
+}
+
+fn print_failure(message: &str) {
+    eprintln!("{message}");
+    if message.contains(wack_core::chatgpt::CHATGPT_LIMIT) {
+        eprintln!("Manage usage at {}", wack_core::chatgpt::USAGE);
+    }
 }
 
 async fn run(args: &mut Args) -> Result<ExitCode, String> {
@@ -185,6 +192,11 @@ fn connections(folder: &Path) -> Result<ExitCode, String> {
     }
     for connection in store.connections() {
         let models: Vec<&str> = connection.models.iter().map(|model| model.id.as_str()).collect();
+        if let Some(plan) = &connection.chatgpt {
+            let off = if connection.enabled { "" } else { " · switched off" };
+            println!("{}  ·  ChatGPT plan  ·  {}{off}\n  models: {}", connection.name, plan.status.label(), models.join(", "));
+            continue;
+        }
         let off = if connection.enabled { "" } else { "  (switched off)" };
         println!("{}{off}\n  {}  {}\n  models: {}", connection.name, format_name(connection.format), connection.base_url, models.join(", "));
     }
@@ -428,6 +440,9 @@ async fn chat_run(store: &Store, connection: Connection, model: Model, effort: O
     };
     let mut agent = wack_core::chat_agent(parts)?;
     let mut header = format!("{} · {} · Chat · {}", connection.name, model.id, agent.session().cwd().display());
+    if connection.chatgpt.is_some() {
+        header.push_str(" · Using ChatGPT plan");
+    }
     if effort.is_ultra() {
         header.push_str(" · Ultra");
     }
@@ -456,7 +471,7 @@ async fn chat_run(store: &Store, connection: Connection, model: Model, effort: O
         }
         Ok(Outcome::CutOff | Outcome::Refused) => 1,
         Err(message) => {
-            eprintln!("{message}");
+            print_failure(&message);
             1
         }
     })
@@ -509,10 +524,13 @@ async fn agent(args: &mut Args, folder: &Path) -> Result<ExitCode, String> {
         Some(name) => match store.connection(name) {
             None => return Err(format!("There is no connection named {name}.")),
             Some(connection) if !connection.enabled => return Err(format!("{} is switched off in Settings › Providers.", connection.name)),
+            Some(connection) if !connection.usable() => return Err("Check this ChatGPT connection in Settings › Providers.".into()),
             Some(connection) => connection,
         },
         None => match on.as_slice() {
             [] if store.connections().is_empty() => return Err("No connections yet. Add one with: wack connect".to_string()),
+            [] if store.connections().iter().any(|c| c.chatgpt.is_some() && c.enabled) =>
+                return Err("Sign in and enable a ChatGPT plan with a listed model in Settings › Providers.".into()),
             [] => return Err("Every connection is switched off. Switch one on in Settings › Providers.".to_string()),
             [only] => *only,
             several => {
@@ -522,6 +540,8 @@ async fn agent(args: &mut Args, folder: &Path) -> Result<ExitCode, String> {
         },
     };
     let model = match model {
+        Some(id) if connection.chatgpt.is_some() && !connection.models.iter().any(|m| m.id == id) =>
+            return Err("Choose a listed ChatGPT model or refresh models in Settings › Providers.".into()),
         Some(id) => connection.models.iter().find(|model| model.id == id).cloned().unwrap_or(Model::new(id, None)),
         None => connection.models.first().cloned().ok_or("This connection has no models.")?,
     };
@@ -666,6 +686,9 @@ async fn agent(args: &mut Args, folder: &Path) -> Result<ExitCode, String> {
     if kit.plan.mode().planning() {
         header.push_str(&format!(" · {}", kit.plan.mode().label()));
     }
+    if connection.chatgpt.is_some() {
+        header.push_str(" · Using ChatGPT plan");
+    }
     if effort.is_ultra() {
         header.push_str(" · Ultra");
     }
@@ -750,7 +773,7 @@ async fn agent(args: &mut Args, folder: &Path) -> Result<ExitCode, String> {
             1
         }
         Err(message) => {
-            eprintln!("{message}");
+            print_failure(&message);
             1
         }
     })

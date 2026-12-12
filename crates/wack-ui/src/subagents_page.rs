@@ -213,7 +213,7 @@ impl SubagentsState {
         let (titles, summaries) = helpers;
         let models: Vec<TitleModel> = connections
             .iter()
-            .filter(|connection| connection.enabled)
+            .filter(|connection| connection.usable())
             .flat_map(|connection| {
                 connection.models.iter().map(move |model| TitleModel {
                     connection: connection.id.clone(),

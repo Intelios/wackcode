@@ -12,6 +12,9 @@
 //! the efforts its endpoint accepts (the chat's effort menu offers only those). A new model does
 //! not reason; switching Reasoning on starts it at Off, Low, Medium and High, version 2's default.
 //!
+//! ChatGPT uses a separate sign-in card. Its provider fixes the address and model list.
+//! Users can edit the connection name and model capabilities within the advertised limits.
+//!
 //! The model catalogue fills those (`model_catalog.rs`, `wack_core::catalog`): typing in an id
 //! field offers the catalogue's models under it, and picking one fills the row, which stays
 //! editable. Fetch models lists what the connection's own address offers.
@@ -39,6 +42,7 @@ use wack_core::{
 
 use crate::{
     actions::{
+        CancelChatGpt, ChatGptUsage, ConnectChatGpt, EnableChatGpt, ReconnectChatGpt, RefreshChatGpt, SignOutChatGpt,
         AddModelRow, ChooseFormat, ClickVersionFooter, CloseConnectionForm, CloseSettings, DiscardConnection, EditConnection, OpenConnectionForm,
         OpenSettingsSection, RemoveConnection, RemoveModelRow, SaveConnection, SetModelFormat, SwitchConnection, ToggleAutoRetry,
         ToggleConnectionKey, ToggleModelEffort, ToggleModelReasoning, ToggleModelRow, ToggleModelVision,
@@ -185,6 +189,8 @@ fn saved_efforts(efforts: &[Reasoning]) -> Vec<Reasoning> {
 
 /// The new or edited connection, kept while the user looks elsewhere.
 pub struct ProviderForm {
+    pub waiting: bool,
+    pub refreshing_plan: bool,
     /// The saved connection being edited; `None` while adding one.
     pub editing: Option<String>,
     pub name: Entity<TextField>,
@@ -213,6 +219,8 @@ pub struct ProviderForm {
 impl ProviderForm {
     pub fn new(cx: &mut App) -> Self {
         Self {
+            waiting: false,
+            refreshing_plan: false,
             editing: None,
             name: cx.new(|cx| TextField::new(Type::Ui, "Work, Local, OpenRouter…", cx)),
             address: cx.new(|cx| TextField::new(Type::Ui, format_placeholder(WireFormat::OpenaiChat), cx)),
@@ -278,7 +286,7 @@ impl ProviderForm {
                 }
             }
         }
-        if self.models.is_empty() {
+        if self.models.is_empty() && connection.chatgpt.is_none() {
             self.models.push(Self::model_field(cx));
         }
     }
@@ -368,6 +376,8 @@ impl ProviderForm {
         }
         self.clear_key(cx);
         self.models.clear();
+        self.waiting = false;
+        self.refreshing_plan = false;
         self.editing = None;
         self.format = WireFormat::OpenaiChat;
         self.address.update(cx, |field, cx| field.set_placeholder(format_placeholder(WireFormat::OpenaiChat), cx));
@@ -647,7 +657,7 @@ impl ProviderForm {
     }
 
     /// The form differs from the saved connection. A new connection always does.
-    fn dirty(&self, cx: &App, saved: Option<&Connection>) -> bool {
+    pub(crate) fn dirty(&self, cx: &App, saved: Option<&Connection>) -> bool {
         let Some(saved) = saved else {
             return true;
         };
@@ -806,6 +816,9 @@ pub struct ConnectionRow {
 /// The connection editor, as the page shows it.
 #[derive(Clone)]
 pub struct ProviderEditor {
+    pub plan: Option<wack_core::chatgpt::Config>,
+    pub waiting: bool,
+    pub refreshing_plan: bool,
     /// The saved connection being edited; `None` while adding one.
     pub editing: Option<String>,
     /// Whether a saved connection is switched on; `None` while adding one.
@@ -841,6 +854,7 @@ pub struct ProviderEditor {
 /// Everything the page shows.
 #[derive(Clone)]
 pub struct ProvidersData {
+    pub waiting: bool,
     pub connections: Vec<ConnectionRow>,
     pub editor: Option<ProviderEditor>,
     /// A failure from the overview: switching or removing a connection.
@@ -867,6 +881,9 @@ impl ProvidersData {
             let key_revealed = !key.is_masked();
             let key_from_store = form.key_is_saved(cx);
             ProviderEditor {
+                plan: saved.as_ref().and_then(|row| row.connection.chatgpt.clone()),
+                waiting: form.waiting,
+                refreshing_plan: form.refreshing_plan,
                 editing: form.editing.clone(),
                 enabled: saved.as_ref().map(|row| row.connection.enabled),
                 has_saved_key: saved.as_ref().is_some_and(|row| row.has_key),
@@ -901,12 +918,13 @@ impl ProvidersData {
                 error: form.error.clone(),
                 notice: form.notice.clone(),
                 dirty: form.dirty(cx, saved.as_ref().map(|row| &row.connection)),
-                complete: form.complete(cx, saved.as_ref().is_some_and(|row| row.has_key)),
+                complete: form.complete(cx, saved.as_ref().is_some_and(|row| row.has_key || row.connection.chatgpt.is_some())),
                 suggest: form.suggest_view(),
                 fetch: form.fetch_view(cx),
             }
         });
         Self {
+            waiting: form.waiting,
             connections: rows,
             editor,
             error: form.error.clone().filter(|_| !form.open),
@@ -1116,7 +1134,7 @@ impl NavConnection {
             .map(|row| NavConnection {
                 id: row.connection.id.clone(),
                 name: row.connection.name.clone().into(),
-                enabled: row.connection.enabled,
+                enabled: row.connection.usable(),
                 open: open.as_deref() == Some(row.connection.id.as_str()),
             })
             .collect()
@@ -1352,10 +1370,10 @@ fn providers(data: ProvidersData, stack_form: bool, theme: &Theme) -> impl IntoE
 /// The connections and the way to add one.
 fn overview(data: ProvidersData, theme: &Theme) -> impl IntoElement {
     let empty = data.connections.is_empty();
-    let on = data.connections.iter().filter(|row| row.connection.enabled).count();
+    let on = data.connections.iter().filter(|row| row.connection.usable()).count();
     let mut list = None;
     if !empty {
-        let mut connections = card(Some("Connections"), Some(format!("{on} on").into()), Some("Off keeps the key and models, out of the model menu"), theme);
+        let mut connections = card(Some("Connections"), Some(format!("{on} on").into()), Some("Off keeps the connection and hides its models"), theme);
         for (index, row) in data.connections.iter().enumerate() {
             connections = connections.child(connection_row(index, row, theme));
         }
@@ -1381,23 +1399,23 @@ fn overview(data: ProvidersData, theme: &Theme) -> impl IntoElement {
         .gap(px(18.))
         .child(staged_head(Section::Providers, 
             "Providers",
-            "Connections to model APIs. A key is kept in WackCode’s own secrets file and only ever sent to the address it belongs to.",
+            "Connect a ChatGPT plan, an API or a server on your Mac. Credentials stay on this Mac and go only to their provider.",
             None,
             theme,
         ))
         .when_some(data.error, |page, error| page.child(div().typography(Type::Ui).text_color(theme.danger).child(error)))
         .children(list)
-        .child(add_connection(empty, theme))
+        .child(add_connection(empty, data.waiting, theme))
         .child(retries_card)
         .when_some(data.catalog, |page, line| page.child(catalog_card(&line, theme)))
 }
 
-fn add_connection(empty: bool, theme: &Theme) -> impl IntoElement {
+fn add_connection(empty: bool, waiting: bool, theme: &Theme) -> impl IntoElement {
     let title = if empty { "Connect your first model" } else { "Add a connection" };
     let note: SharedString = if empty {
-        "WackCode needs at least one model to chat with. Add a connection with an API key.".into()
+        "Choose how to connect your first model.".into()
     } else {
-        "Another provider, a gateway or a local server.".into()
+        "Use another account or add a provider.".into()
     };
     let tile = div()
         .id("new-connection")
@@ -1445,6 +1463,25 @@ fn add_connection(empty: bool, theme: &Theme) -> impl IntoElement {
             .flex_col()
             .gap(px(11.))
             .child(div().typography(Type::Small).text_color(theme.text_faint).child(note))
+            .child(
+                div().id("connect-chatgpt").p(px(14.)).rounded(px(12.)).border_1().border_color(theme.border)
+                    .bg(theme.window).flex().items_center().gap(px(12.))
+                    .when(!waiting, |tile| tile.cursor_pointer()
+                        .hover(|tile| tile.bg(theme.hover).border_color(theme.border_strong)).on_click(dispatch(ConnectChatGpt)))
+                    .child(div().flex_none().size(px(34.)).rounded_full().bg(theme.hover).flex().items_center().justify_center()
+                        .child(crate::brand::Brand::Openai.view(px(20.), theme)))
+                    .child(div().flex_1().min_w_0().flex().flex_col().gap(px(3.))
+                        .child(div().typography(Type::UiStrong).text_color(theme.text)
+                            .child(if waiting { "Waiting for ChatGPT…" } else { "Continue with ChatGPT" }))
+                        .child(div().typography(Type::Small).text_color(theme.text_dim).child(if waiting {
+                            "Finish signing in through your browser, then return here."
+                        } else {
+                            "Use your eligible plan or credits. WackCode saves account details on this Mac and sends chat context and tool results to OpenAI."
+                        })))
+                    .when(!waiting, |tile| tile.child(Icon::ChevronRight.view(px(14.), theme.text_faint)))
+                    .when(waiting, |tile| tile.child(cancel_login(false)))
+                    .tag("connect-chatgpt"),
+            )
             .child(tile),
     )
 }
@@ -1476,8 +1513,11 @@ const MODEL_OUTPUT_TAGS: [&str; 12] = [
 fn connection_row(index: usize, row: &ConnectionRow, theme: &Theme) -> impl IntoElement {
     let connection = &row.connection;
     let on = connection.enabled;
-    let (state, state_ink) = if !on {
+    let can_switch = connection.chatgpt.as_ref().is_none_or(|p| p.status == wack_core::chatgpt::Status::Connected);
+    let (state, state_ink) = if can_switch && !on {
         ("Off", theme.text_faint)
+    } else if let Some(plan) = &connection.chatgpt {
+        (plan.status.label(), theme.text_dim)
     } else if row.has_key {
         ("Key saved", theme.text_faint)
     } else if wack_core::is_local_url(&connection.base_url) {
@@ -1500,7 +1540,7 @@ fn connection_row(index: usize, row: &ConnectionRow, theme: &Theme) -> impl Into
         .gap(px(14.))
         .hover(|row| row.bg(theme.hover))
         .on_click(dispatch(EditConnection { id }))
-        .child(monogram(&connection.name, on, false, theme))
+        .child(monogram(&connection.name, on && can_switch, false, theme))
         .child(
             div()
                 .flex_1()
@@ -1521,7 +1561,7 @@ fn connection_row(index: usize, row: &ConnectionRow, theme: &Theme) -> impl Into
                         .items_center()
                         .gap(px(6.))
                         .min_w_0()
-                        .child(div().flex_none().typography(Type::Small).text_color(theme.text_dim).child(format_name(connection.format)))
+                        .child(div().flex_none().typography(Type::Small).text_color(theme.text_dim).child(if connection.chatgpt.is_some() { "ChatGPT plan" } else { format_name(connection.format) }))
                         .child(div().flex_none().typography(Type::Small).text_color(theme.text_faint).child("·"))
                         .child(
                             div()
@@ -1544,7 +1584,7 @@ fn connection_row(index: usize, row: &ConnectionRow, theme: &Theme) -> impl Into
                 .child(div().typography(Type::Small).text_color(if count == 0 { theme.warning } else { theme.text_faint }).child(models)),
         )
         .child(Icon::ChevronRight.view(px(14.), theme.text_faint))
-        .child(
+        .when(can_switch, |row| row.child(
             div()
                 .id(("switch-connection", index))
                 .flex_none()
@@ -1555,7 +1595,7 @@ fn connection_row(index: usize, row: &ConnectionRow, theme: &Theme) -> impl Into
                 })
                 .child(switch(on, theme))
                 .tag(SWITCH_TAGS.get(index).copied().unwrap_or("switch-connection")),
-        )
+        ))
         .tag(ROW_TAGS.get(index).copied().unwrap_or("connection-row"))
 }
 
@@ -1566,8 +1606,10 @@ fn editor_page(editor: &ProviderEditor, stack_form: bool, theme: &Theme) -> impl
         .flex_col()
         .child(back_link(theme))
         .child(editor_head(editor, theme))
-        .child(connection_card(editor, stack_form, theme))
-        .child(div().pt(px(18.)).child(models_card(editor, theme)))
+        .when(editor.plan.is_none(), |page| page.child(connection_card(editor, stack_form, theme)))
+        .when_some(editor.plan.as_ref(), |page, plan| page.child(chatgpt_card(editor, plan, theme)))
+        .when(editor.plan.as_ref().is_none_or(|p| p.status == wack_core::chatgpt::Status::Connected && !editor.models.is_empty()), |page|
+            page.child(div().pt(px(18.)).child(models_card(editor, theme))))
 }
 
 fn back_link(theme: &Theme) -> impl IntoElement {
@@ -1590,7 +1632,7 @@ fn back_link(theme: &Theme) -> impl IntoElement {
 
 fn editor_head(editor: &ProviderEditor, theme: &Theme) -> impl IntoElement {
     let switch = match (editor.editing.clone(), editor.enabled) {
-        (Some(id), Some(on)) => Some(
+        (Some(id), Some(on)) if editor.plan.as_ref().is_none_or(|plan| plan.status == wack_core::chatgpt::Status::Connected) => Some(
             div()
                 .flex_none()
                 .flex()
@@ -1646,7 +1688,8 @@ fn editor_head(editor: &ProviderEditor, theme: &Theme) -> impl IntoElement {
 
 fn editor_status(editor: &ProviderEditor, theme: &Theme) -> impl IntoElement {
     let (state, ink) = match editor.enabled {
-        Some(false) => ("Off", theme.text_dim),
+        Some(false) if editor.plan.as_ref().is_none_or(|plan| plan.status == wack_core::chatgpt::Status::Connected) => ("Off", theme.text_dim),
+        _ if editor.plan.is_some() => (editor.plan.as_ref().unwrap().status.label(), theme.text_soft),
         _ if editor.editing.is_some() && !editor.has_saved_key && editor.is_local => ("Local", theme.text_faint),
         _ if editor.editing.is_some() && !editor.has_saved_key => ("No key", theme.warning),
         Some(_) => ("Key saved", theme.text_faint),
@@ -1724,18 +1767,186 @@ fn connection_card(editor: &ProviderEditor, _stack_form: bool, theme: &Theme) ->
     card
 }
 
+fn cancel_login(reconnect: bool) -> impl IntoElement {
+    let retry = Button::new("retry-chatgpt", "Retry", Kind::Secondary);
+    div()
+        .flex()
+        .flex_wrap()
+        .gap(px(8.))
+        .child(if reconnect {
+            retry.action(ReconnectChatGpt)
+        } else {
+            retry.action(ConnectChatGpt)
+        })
+        .child(
+            Button::new("cancel-chatgpt", "Cancel", Kind::Secondary)
+                .action(CancelChatGpt)
+                .tag("cancel-chatgpt"),
+        )
+}
+
+fn chatgpt_card(editor: &ProviderEditor, plan: &wack_core::chatgpt::Config, theme: &Theme) -> impl IntoElement {
+    use wack_core::chatgpt::Status;
+    let id = editor.editing.clone().unwrap_or_default();
+    let status = plan.status;
+    let active = status == Status::Connected;
+    let confirm = status == Status::Confirm;
+    let words = if editor.waiting {
+        "Finish signing in through your browser, then return to WackCode."
+    } else {
+        match status {
+            Status::Connected if editor.refreshing_plan => "Fetching the models available on your ChatGPT plan…",
+            Status::Connected if editor.models.is_empty() => {
+                "No models are available yet. Refresh models to check what your plan offers."
+            }
+            Status::Connected => "Eligible requests use your ChatGPT plan or credits. Manage your limits in ChatGPT settings.",
+            Status::Confirm => {
+                "Enable your ChatGPT plan or credits for WackCode, including background tasks. When selected, this connection can run agents, generate titles and step summaries, and resume chats when tasks finish. You can switch it off at any time."
+            }
+            Status::Permission => "You’re signed in. Allow plan usage in ChatGPT to use models, or choose a separate API key connection.",
+            Status::SignedOut => "Sign in again to use this account. Your chats and model preferences are saved.",
+        }
+    };
+    let connect = if status == Status::Permission {
+        "Allow plan usage"
+    } else {
+        "Sign in again"
+    };
+    let actions = div()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap(px(8.))
+        .when(editor.waiting, |row| row.child(cancel_login(true)))
+        .when(!editor.waiting, |row| {
+            row.when(confirm, |row| {
+                row.child(
+                    Button::new("enable-plan", "Enable ChatGPT plan", Kind::Primary)
+                        .action(EnableChatGpt)
+                        .tag("enable-plan"),
+                )
+            })
+            .when(!confirm, |row| {
+                row.child(
+                    Button::new("sign-in-plan", connect, if active { Kind::Secondary } else { Kind::Primary })
+                        .action(ReconnectChatGpt)
+                        .enabled(!editor.dirty)
+                        .tag("sign-in-plan"),
+                )
+            })
+            .when(active, |row| {
+                row.child(
+                    Button::new(
+                        "refresh-plan",
+                        if editor.refreshing_plan {
+                            "Refreshing…"
+                        } else {
+                            "Refresh models"
+                        },
+                        Kind::Secondary,
+                    )
+                    .action(RefreshChatGpt)
+                    .enabled(!editor.dirty && !editor.refreshing_plan)
+                    .tag("refresh-plan"),
+                )
+            })
+            .when(status != Status::SignedOut, |row| {
+                row.child(
+                    Button::new("sign-out-plan", "Sign out", Kind::Secondary)
+                        .action(SignOutChatGpt)
+                        .enabled(!editor.dirty)
+                        .tag("sign-out-plan"),
+                )
+            })
+        });
+    card(
+        Some(if confirm { "Use your ChatGPT plan" } else { "ChatGPT account" }),
+        None,
+        None,
+        theme,
+    )
+    .child(
+        div()
+            .px(px(18.))
+            .pb(px(16.))
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(crate::brand::Brand::Openai.view(px(24.), theme))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .typography(Type::UiStrong)
+                            .text_color(theme.text)
+                            .child(if plan.email.is_empty() {
+                                "ChatGPT".to_string()
+                            } else {
+                                plan.email.clone()
+                            }),
+                    )
+                    .child(
+                        Button::new("manage-plan", "Manage usage", Kind::Secondary)
+                            .action(ChatGptUsage)
+                            .tag("manage-plan"),
+                    ),
+            )
+            .child(div().typography(Type::Ui).text_color(theme.text_dim).child(words))
+            .child(actions)
+            .when(active && !editor.models.is_empty(), |row| {
+                row.child(field(
+                    "Name",
+                    None,
+                    text_input(editor.name.clone(), "connection-name", theme),
+                    theme,
+                ))
+            }),
+    )
+    .child(
+        div()
+            .px(px(18.))
+            .py(px(12.))
+            .border_t_1()
+            .border_color(theme.border)
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex_1()
+                    .typography(Type::Small)
+                    .text_color(theme.text_dim)
+                    .child("Removing this account keeps its chats on your Mac."),
+            )
+            .child(
+                Button::new("delete-connection", "Remove connection", Kind::Danger)
+                    .action(RemoveConnection { id })
+                    .tag("delete-connection"),
+            ),
+    )
+}
+
 fn models_card(editor: &ProviderEditor, theme: &Theme) -> impl IntoElement {
     let count = editor.model_count;
     let badge: SharedString = format!("{count} model{}", if count == 1 { "" } else { "s" }).into();
-    let mut card = card(Some("Models"), Some(badge), Some("Type an id to fill it from the model catalogue"), theme);
+    let plan = editor.plan.is_some();
+    let note = if plan { "Listed by ChatGPT. Expand a model to adjust its settings." } else { "Type an id to fill it from the model catalogue" };
+    let mut card = card(Some("Models"), Some(badge), Some(note), theme);
     if editor.models.is_empty() {
         card = card.child(div().px(px(18.)).pt(px(2.)).pb(px(14.)).typography(Type::Ui).text_color(theme.text_dim).child("No models yet. Add at least one below."));
     } else {
         for (index, row) in editor.models.iter().enumerate() {
             let suggest = editor.suggest.as_ref().filter(|suggest| suggest.row == index);
-            card = card.child(model_row(index, row, editor.format, suggest, theme));
+            card = card.child(model_row(index, row, editor.format, suggest, plan, theme));
         }
     }
+    if plan { return card; }
     let fetching = !matches!(editor.fetch, FetchView::Idle);
     card.children(fetch_picker(&editor.fetch, theme)).child(
         div()
@@ -1762,7 +1973,7 @@ fn models_card(editor: &ProviderEditor, theme: &Theme) -> impl IntoElement {
 const CONTEXT_WIDTH: f32 = 140.;
 const OUTPUT_WIDTH: f32 = 124.;
 
-fn model_row(index: usize, row: &ModelField, connection_format: WireFormat, suggest: Option<&SuggestView>, theme: &Theme) -> impl IntoElement {
+fn model_row(index: usize, row: &ModelField, connection_format: WireFormat, suggest: Option<&SuggestView>, plan: bool, theme: &Theme) -> impl IntoElement {
     let ModelSummary { id, name, context, output } = row.summary.clone().unwrap_or_default();
     let limits: SharedString = match (context.is_empty(), output.is_empty()) {
         (false, false) => format!("{context} context · {output} out").into(),
@@ -1805,7 +2016,7 @@ fn model_row(index: usize, row: &ModelField, connection_format: WireFormat, sugg
         .when_some(override_format, |head, format| head.child(badge(format_short(format))))
         .when(row.reasoning, |head| head.child(badge("Reasoning")))
         .when(row.accepts_images, |head| head.child(badge("Vision")))
-        .when(!row.open, |head| head.child(remove_button(("remove-model-head", index), index, None, theme)));
+        .when(!row.open && !plan, |head| head.child(remove_button(("remove-model-head", index), index, None, theme)));
     div()
         .px(px(18.))
         .py(px(10.))
@@ -1823,9 +2034,9 @@ fn model_row(index: usize, row: &ModelField, connection_format: WireFormat, sugg
                     .flex_col()
                     .gap(px(10.))
                     .pl(px(21.))
-                    .child(model_fields(index, row, suggest, theme))
-                    .child(limits_line(index, row, theme))
-                    .child(model_format_block(index, row, connection_format, theme))
+                    .when(!plan, |body| body.child(model_fields(index, row, suggest, theme)))
+                    .child(limits_line(index, row, plan, theme))
+                    .when(!plan, |body| body.child(model_format_block(index, row, connection_format, theme)))
                     .children(row.reasoning.then(|| efforts_block(index, row, theme)))
                     .children(row.filled.as_ref().filter(|filled| row.summary.as_ref().is_some_and(|summary| summary.id == filled.id)).map(|filled| filled_note(filled, theme))),
             ))
@@ -1936,7 +2147,7 @@ const REASONING_TAGS: [&str; 4] = ["model-reasoning-0", "model-reasoning-1", "mo
 /// The model's limits, then its Vision and Reasoning switches. Vision off and the model is
 /// never sent pictures (screenshots, image files, the user's attachments), and is told they were
 /// left out.
-fn limits_line(index: usize, row: &ModelField, theme: &Theme) -> impl IntoElement {
+fn limits_line(index: usize, row: &ModelField, plan: bool, theme: &Theme) -> impl IntoElement {
     let rule = || div().flex_none().h(px(16.)).w(px(1.)).bg(theme.border);
     div()
         .flex()
@@ -1949,13 +2160,13 @@ fn limits_line(index: usize, row: &ModelField, theme: &Theme) -> impl IntoElemen
             MODEL_CONTEXT_TAGS.get(index).copied().unwrap_or("model-context"),
             theme,
         )))
-        .child(div().w(px(OUTPUT_WIDTH)).flex_none().ml(px(-4.)).child(tokens_input(
+        .when(!plan, |line| line.child(div().w(px(OUTPUT_WIDTH)).flex_none().ml(px(-4.)).child(tokens_input(
             row.output.clone(),
             "out",
             "The most the model writes in one reply. Requests never ask for more.",
             MODEL_OUTPUT_TAGS.get(index).copied().unwrap_or("model-output"),
             theme,
-        )))
+        ))))
         .child(rule())
         .child(model_switch(
             ("model-vision", index),

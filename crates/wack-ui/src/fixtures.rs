@@ -237,6 +237,7 @@ pub fn connections() -> Vec<wack_core::Connection> {
     let model = |id: &str, window: Option<u64>| Model { efforts: reasoning_model().efforts, ..Model::new(id, window) };
     vec![
         Connection {
+            chatgpt: None,
             id: "c1".into(),
             name: "Work".into(),
             format: WireFormat::AnthropicMessages,
@@ -245,6 +246,7 @@ pub fn connections() -> Vec<wack_core::Connection> {
             enabled: true,
         },
         Connection {
+            chatgpt: None,
             id: "c2".into(),
             name: "Local".into(),
             format: WireFormat::OpenaiChat,
@@ -261,6 +263,7 @@ pub fn model_menu() -> crate::composer::MenuData {
     let groups = connections()
         .into_iter()
         .map(|connection| MenuGroup {
+            plan: connection.chatgpt.is_some(),
             title: Some(connection.name.clone().into()),
             items: connection
                 .models
@@ -300,6 +303,7 @@ pub fn crew_menu() -> crate::composer::MenuData {
     let mut groups: Vec<MenuGroup> = connections()
         .into_iter()
         .map(|connection| MenuGroup {
+            plan: connection.chatgpt.is_some(),
             title: Some(connection.name.clone().into()),
             items: connection
                 .models
@@ -316,6 +320,7 @@ pub fn crew_menu() -> crate::composer::MenuData {
         .collect();
     let levels = ["Default", "Low", "Medium", "High"];
     groups.push(MenuGroup {
+        plan: false,
         title: None,
         items: levels
             .iter()

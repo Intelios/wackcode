@@ -46,6 +46,7 @@ use gpui::{AnimationExt as _,
 use crate::{
     actions::{
         self, ActivatePane, AddFolder, Back, ChooseBackdrop, ChooseEffort, SlideEffort, ToggleTodos, PreviewCrop, CommitCrop, ChooseZoom, ResetCrop, ClearCommandOutput, CloseCommandEditor, CycleAgentMode, SetAgentMode, PickOption, ShowQuestion, NextQuestion, PreviousQuestion, SubmitAnswers, CancelQuestion, WrapUpQuestion, ShowDoneTodos, DiscardPlan, KeepPlan, ConfirmDiscardPlan, ApprovePlan, SavePlan, CopyPlan, ToggleUnrestrictedPlanning, ToggleWebFetch, ToggleWebSearch, ToggleRouteFetch, CloseSearchEditor, SaveSearchProvider, TestSearchProvider, AskDeleteSearchProvider, ConfirmDeleteSearchProvider, CancelDeleteSearchProvider, ResetWebUsage, ChooseSearchProvider, AddSearchProvider, EditSearchProvider, ChooseSearchKey, ChooseSearchMethod, AddMcpServer, EditMcpServer, ToggleMcpServer, ToggleMcpTool, ExpandMcpServer, TestMcpServer, AskDeleteMcpServer, RemoveMcpEntry, ChooseMcpTransport, ChooseMcpArea, ChooseMcpProjectFilter, ToggleMcpProject, CloseMcpEditor, SaveMcpServer, TestMcpDraft, AddMcpEntry, ConfirmDeleteMcpServer, CancelDeleteMcpServer, ConfirmUnrestrictedPlanning, CancelUnrestrictedPlanning, ToggleMemory, SwitchProjectMemory, NewMemory, EditMemory, ChooseMemoryKind, SaveMemory, CloseMemoryEditor, AskDeleteMemory, AskRemoveMemoryFolder, ConfirmMemoryDelete, CancelMemoryDelete, RevealMemory, ToggleCommitAttribution, ToggleUsageRecording, RevealUsageFolder,
+        CancelChatGpt, ChatGptUsage, ConnectChatGpt, EnableChatGpt, ReconnectChatGpt, RefreshChatGpt, SignOutChatGpt,
         ChooseBlur, ChooseDim, ChooseFormat, OpenCommandEditor, OpenConnectionForm, CloseConnectionForm, SwitchConnection, ChooseMode, ChooseModel, ChooseTexture, ChooseTheme, CloseChatTab, CloseMenu, ClosePane,
         ClosePaneId, CloseSettings, CloseTab, Compact, DeleteChat, DiscardConnection, EditConnection, ToggleConnectionKey, EqualizeSplit, FocusNext, FocusPrevious, MovePane, AddModelRow, RemoveModelRow, SaveCommandEditor, SaveConnection,
         CloseModelSuggestions, RefreshCatalog, FetchModels, TickAllFetched, AddFetchedModels, CloseFetchedModels, PickModelSuggestion, ToggleFetchedModel,
@@ -171,7 +172,7 @@ pub struct FailedData {
 #[derive(Clone)]
 pub enum Screen {
     /// No project yet: the first launch.
-    Welcome { notice: Option<SharedString> },
+    Welcome { notice: Option<SharedString>, unconfigured: bool },
     NewChat { project: ProjectInfo, composer: ComposerData, notice: Option<SharedString> },
     /// The Chat area's new chat: a greeting for the hour ("Good evening"), a few ideas to start
     /// from (indexes into `chat_area::IDEAS`), and the composer.
@@ -655,10 +656,12 @@ impl Shell {
         let Some(name) = app.read(cx).store().connections().iter().find(|connection| connection.id == action.id).map(|connection| connection.name.clone()) else {
             return;
         };
+        let plan = app.read(cx).store().connection(&action.id).is_some_and(|c| c.chatgpt.is_some());
         let answer = window.prompt(
             PromptLevel::Warning,
             &format!("Remove “{name}”?"),
-            Some("Its key is deleted from WackCode. Chats that used it switch to another connection."),
+            Some(if plan { "WackCode will sign out and remove this registration. Existing chats stay readable and need another model." }
+                else { "Its key is deleted from WackCode. Existing chats stay readable and need another model." }),
             &["Remove", "Cancel"],
             cx,
         );
@@ -1528,9 +1531,9 @@ impl Render for Shell {
         // Files dragged in from the Finder land anywhere on a chat, not only on the composer.
         let droppable = matches!(screen, Screen::NewChat { .. } | Screen::ChatHero { .. } | Screen::Chat { .. });
         let (strip, body) = match screen {
-            Screen::Welcome { notice } => {
+            Screen::Welcome { notice, unconfigured } => {
                 let ground = (clearness > 0.).then_some(Hsla { a: theme.cover(), ..theme.window });
-                (div(), arrive("arrive-welcome".into(), welcome(notice, ground, &theme).into_any_element()))
+                (div(), arrive("arrive-welcome".into(), welcome(notice, unconfigured, ground, &theme).into_any_element()))
             }
             Screen::NewChat { project, composer, notice } => {
                 let id = format!("arrive-new-chat-{}", project.path);
@@ -2397,6 +2400,17 @@ impl Render for Shell {
                     });
                 }))
                 .on_action(cx.listener(|shell, _: &SaveConnection, _, cx| shell.with_app(cx, |app, cx| app.save_connection(cx))))
+                .on_action(cx.listener(|shell, _: &ConnectChatGpt, _, cx| shell.with_app(cx, |app, cx| app.sign_in_chatgpt(false, cx))))
+                .on_action(cx.listener(|shell, _: &ReconnectChatGpt, _, cx| shell.with_app(cx, |app, cx| app.sign_in_chatgpt(true, cx))))
+                .on_action(cx.listener(|shell, _: &CancelChatGpt, _, cx| shell.with_app(cx, |app, cx| app.cancel_chatgpt(cx))))
+                .on_action(cx.listener(|shell, _: &EnableChatGpt, _, cx| shell.with_app(cx, |app, cx| app.enable_chatgpt(cx))))
+                .on_action(cx.listener(|shell, _: &RefreshChatGpt, _, cx| shell.with_app(cx, |app, cx| {
+                    if let Some(id) = app.form.editing.clone() { app.refresh_chatgpt(&id, cx); }
+                })))
+                .on_action(cx.listener(|shell, _: &SignOutChatGpt, _, cx| shell.with_app(cx, |app, cx| {
+                    if let Some(id) = app.form.editing.clone() { app.disconnect_chatgpt(&id, false, cx); }
+                })))
+                .on_action(cx.listener(|_, _: &ChatGptUsage, _, cx| cx.open_url(wack_core::chatgpt::USAGE)))
                 .on_action(cx.listener(|shell, _: &OpenConnectionForm, window, cx| {
                     // The editor opens ready to type its name.
                     let Some(app) = shell.app() else {
@@ -3063,7 +3077,7 @@ fn live_view(app: &AppState, window: &Window, cx: &App) -> (SidebarData, Screen,
         })
     };
     let screen = match app.selection() {
-        Selection::Welcome => Screen::Welcome { notice: app.notice.clone() },
+        Selection::Welcome => Screen::Welcome { notice: app.notice.clone(), unconfigured: store.connections().is_empty() },
         Selection::Settings => {
             let appearance = store.appearance();
             Screen::Settings(Box::new(SettingsData {
@@ -3210,11 +3224,11 @@ fn live_view(app: &AppState, window: &Window, cx: &App) -> (SidebarData, Screen,
                     notice: app.notice.clone(),
                 }
             }
-            None => Screen::Welcome { notice: None },
+            None => Screen::Welcome { notice: None, unconfigured: store.connections().is_empty() },
         },
         Selection::Chat(id) => {
             let (Some(chat), Some(session)) = (store.chat(id), app.session(id)) else {
-                return (sidebar, Screen::Welcome { notice: None }, StripData::default());
+                return (sidebar, Screen::Welcome { notice: None, unconfigured: store.connections().is_empty() }, StripData::default());
             };
             let project = info(chat.project.as_deref().unwrap_or_default()).unwrap_or(ProjectInfo { name: "".into(), path: "".into(), branch: None });
             let resolved = store.resolve(&chat.choice);
@@ -3385,6 +3399,7 @@ fn menu_data(app: &AppState, resolved: Option<&wack_core::Resolved>, team: Optio
             .store()
             .enabled_connections()
             .map(|connection| MenuGroup {
+                plan: connection.chatgpt.is_some(),
                 title: Some(connection.name.clone().into()),
                 items: connection
                     .models
@@ -3425,6 +3440,7 @@ fn crew_menu(app: &AppState, team: Option<TeamRow>) -> Option<MenuData> {
         .enabled_connections()
         .filter(|connection| !connection.models.is_empty())
         .map(|connection| MenuGroup {
+            plan: connection.chatgpt.is_some(),
             title: Some(connection.name.clone().into()),
             items: connection
                 .models
@@ -3450,7 +3466,7 @@ fn crew_menu(app: &AppState, team: Option<TeamRow>) -> Option<MenuData> {
                 selected: crew.effort == Some(level),
                 choice: Choice::CrewEffort(Some(level)),
             }));
-            groups.push(MenuGroup { title: None, items });
+            groups.push(MenuGroup { plan: false, title: None, items });
         }
     }
     let _ = team;
@@ -3467,6 +3483,7 @@ pub fn effort_groups(choices: &[wack_core::Reasoning], current: wack_core::Reaso
         _ => None,
     };
     vec![MenuGroup {
+        plan: false,
         title: Some("Reasoning effort".into()),
         items: choices
             .iter()
@@ -3698,7 +3715,7 @@ fn centred(block: impl IntoElement) -> gpui::Div {
 
 /// The first-launch screen. Over the clear picture its smaller words sit on frosted pills
 /// (`ground`, [`on_ground`]); the display line stands on the picture.
-fn welcome(notice: Option<SharedString>, ground: Option<Hsla>, theme: &Theme) -> impl IntoElement {
+fn welcome(notice: Option<SharedString>, unconfigured: bool, ground: Option<Hsla>, theme: &Theme) -> impl IntoElement {
     centred(
         div()
             .relative()
@@ -3740,6 +3757,16 @@ fn welcome(notice: Option<SharedString>, ground: Option<Hsla>, theme: &Theme) ->
                     )
                     .child(on_ground(div().typography(Type::Small).text_color(theme.text_faint).child("⌘O"), ground, theme)),
             )
+            .when(unconfigured, |block| block.child(div().pt(px(24.)).child(on_ground(
+                div().flex().flex_col().items_center().gap(px(8.))
+                    .child(div().flex().items_center().gap(px(10.))
+                        .child(crate::button::Button::new("welcome-chatgpt", "Continue with ChatGPT", crate::button::Kind::Secondary)
+                            .action(ConnectChatGpt).tag("welcome-chatgpt"))
+                        .child(crate::button::Button::new("welcome-api", "API key or local model", crate::button::Kind::Secondary)
+                            .action(OpenConnectionForm).tag("welcome-api")))
+                    .child(div().text_center().typography(Type::Small).text_color(theme.text_dim)
+                        .child("ChatGPT sign-in stores account details on this Mac. Using the plan sends chat context and tool results to OpenAI.")),
+                ground, theme))))
             .child(notice_line(notice, None, theme)),
     )
 }

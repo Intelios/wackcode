@@ -209,6 +209,7 @@ pub struct TeamRow {
 
 #[derive(Clone, Debug)]
 pub struct MenuGroup {
+    pub plan: bool,
     pub title: Option<SharedString>,
     pub items: Vec<MenuItem>,
 }
@@ -2361,6 +2362,9 @@ impl RenderOnce for ModelPicker {
             .child(div().flex_1().min_w_0().truncate().typography(Type::UiStrong).text_color(theme.text).child(group.title.clone().unwrap_or_else(|| "Models".into())))
             .tag("picker-back");
         let mut models = panel("picker-models").child(back).child(div().flex_none().mx(px(12.)).mb(px(4.)).h(px(1.)).bg(theme.border));
+        if group.plan {
+            models = models.child(plan_usage(models_of, group.items.iter().any(|i| i.selected), &theme));
+        }
         for (number, item) in group.items.iter().enumerate() {
             let action = item.choice.action();
             models = models.child(
@@ -2387,7 +2391,7 @@ impl RenderOnce for ModelPicker {
         // The pair of panels in a window as tall as the list in view, sliding across together.
         let height = |content: f32| content.min(PICKER_LIST_MAX);
         let providers_height = height(PICKER_PROVIDERS_HEAD + PICKER_ROW * groups.len() as f32);
-        let models_height = height(PICKER_MODELS_HEAD + PICKER_ROW * group.items.len() as f32);
+        let models_height = height(PICKER_MODELS_HEAD + PICKER_ROW * (group.items.len() + usize::from(group.plan)) as f32);
         let track = div()
             .relative()
             .left(px(-PICKER_PANEL * across))
@@ -2399,6 +2403,27 @@ impl RenderOnce for ModelPicker {
         card.child(div().w_full().h(px(providers_height + (models_height - providers_height) * across)).overflow_hidden().child(track))
             .when_some(self.menu.team, |card, team| card.child(team_row(team, &theme)))
     }
+}
+
+fn plan_usage(index: usize, selected: bool, theme: &Theme) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_none()
+        .h(px(PICKER_ROW))
+        .px(px(14.))
+        .items_center()
+        .gap(px(6.))
+        .typography(Type::Small)
+        .text_color(theme.text_dim)
+        .child(div().flex_1().child(if selected { "Using ChatGPT plan" } else { "ChatGPT plan" }))
+        .child(
+            div()
+                .id(("plan-usage", index))
+                .cursor_pointer()
+                .text_color(theme.accent_text)
+                .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::actions::ChatGptUsage), cx))
+                .child("Manage usage"),
+        )
 }
 
 impl Choice {
@@ -2531,6 +2556,9 @@ impl RenderOnce for CrewPicker {
             }
             if let Some(title) = &group.title {
                 list = list.child(div().px(px(14.)).pt(px(6.)).pb(px(2.)).typography(Type::Small).text_color(theme.text_faint).child(title.clone()));
+            }
+            if group.plan {
+                list = list.child(plan_usage(index, group.items.iter().any(|i| i.selected), &theme));
             }
             for (number, item) in group.items.iter().enumerate() {
                 let action = item.choice.action();

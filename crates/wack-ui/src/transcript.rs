@@ -1329,7 +1329,8 @@ fn retry_banner(banner: &RetryBanner, theme: &Theme, handlers: &Handlers) -> Any
 
 /// Inline failure card for a turn that ended in error, with a one-click Retry action when idle.
 fn failed_banner(key: &SharedString, message: &SharedString, can_retry: bool, indented: bool, theme: &Theme, handlers: &Handlers) -> AnyElement {
-    let offer_retry = can_retry && (!handlers.prompts.chat || handlers.prompts.idle);
+    let plan_limit = message.contains(wack_core::chatgpt::CHATGPT_LIMIT);
+    let offer_retry = !plan_limit && can_retry && (!handlers.prompts.chat || handlers.prompts.idle);
     let hover = theme.hover;
     let edge = theme.border_strong;
     let retry = offer_retry.then(|| {
@@ -1379,6 +1380,8 @@ fn failed_banner(key: &SharedString, message: &SharedString, can_retry: bool, in
                 .gap(px(10.))
                 .child(badge)
                 .child(div().flex_1().min_w_0().typography(Type::Step).text_color(theme.danger).child(handlers.selectable_plain(message.clone(), Join::Paragraph, theme)))
+                .when(plan_limit, |card| card.child(crate::button::Button::new(format!("{key}-plan-usage"), "Manage usage", crate::button::Kind::Primary)
+                    .action(crate::actions::ChatGptUsage)))
                 .children(retry),
         )
         .tag("failed-banner");

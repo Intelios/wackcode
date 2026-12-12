@@ -4,10 +4,16 @@
 //! under the connection's id. A key is read to build the provider that sends requests, and, only
 //! when the user asks to see it in Settings › Providers, by `Store::reveal_connection_key`.
 //!
+//! ChatGPT uses a separate registration in the same private file. Only the account label and
+//! status reach the provider editor. Its provider gets a handle to the renewable session.
+//!
 //! A chat's conversation is its session file (`sessions/<file>`); `state.json` holds only what
 //! the sidebar needs to list it. Every change is saved at once, written whole to a temp file,
 //! fsynced, backed up as `state.json.bak`, renamed into place, and its directory fsynced, so a
 //! crash or power loss leaves a valid file (or its backup), never a half-written one.
+
+#[path = "chatgpt/mod.rs"]
+pub mod chatgpt;
 
 use std::{
     fs,
@@ -134,6 +140,9 @@ impl Model {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Connection {
+    /// Absent for API-key and keyless local connections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chatgpt: Option<chatgpt::Config>,
     pub id: String,
     pub name: String,
     pub format: WireFormat,
@@ -422,6 +431,8 @@ pub struct Ui {
 
 #[derive(Default, Serialize, Deserialize)]
 struct State {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chatgpt_host: Option<String>,
     #[serde(default)]
     connections: Vec<Connection>,
     #[serde(default)]
@@ -957,6 +968,7 @@ impl Store {
             home: None,
             app_lock: None,
         };
+        store.load_chatgpt();
         store.tend_pictures();
         Ok(store)
     }
@@ -1029,6 +1041,7 @@ impl Store {
         if state_reset {
             store.save()?;
         }
+        store.load_chatgpt();
         store.tend_pictures();
         Ok((store, RecoverySummary { state_reset, secrets_reset, chats, projects }))
     }
@@ -1223,6 +1236,7 @@ impl Store {
             return Err("Enter the API key.".to_string());
         }
         let connection = Connection {
+            chatgpt: None,
             id: new_id("connection"),
             name,
             format,
@@ -1257,6 +1271,17 @@ impl Store {
             .ok_or("That connection is no longer there.")?;
         let format = new.format;
         let (name, base_url, models) = self.clean_connection(Some(id), new)?;
+        let current = &self.state.connections[index];
+        if let Some(mut plan) = current.chatgpt.clone() {
+            if key.is_some() || base_url != wack_llm::CHATGPT_API || format != WireFormat::OpenaiResponses {
+                return Err("ChatGPT connections have a fixed address and sign-in method.".into());
+            }
+            plan.update(&current.models, &models)?;
+            let updated = Connection { name, models, chatgpt: Some(plan), ..current.clone() };
+            self.state.connections[index] = updated.clone();
+            self.save()?;
+            return Ok(updated);
+        }
         let new_key = key.map(str::trim).filter(|key| !key.is_empty());
         if !wack_llm::url::is_local_url(&base_url) && new_key.is_none() && !self.has_key(id) {
             return Err("Enter the API key.".to_string());
@@ -1328,7 +1353,7 @@ impl Store {
 
     /// The connections switched on: the ones a chat may use.
     pub fn enabled_connections(&self) -> impl Iterator<Item = &Connection> {
-        self.state.connections.iter().filter(|connection| connection.enabled)
+        self.state.connections.iter().filter(|connection| connection.usable())
     }
 
     /// Whether a key is kept for the connection. The key itself is not handed out here.
@@ -1353,6 +1378,9 @@ impl Store {
     }
 
     pub fn remove_connection(&mut self, id: &str) -> Result<(), String> {
+        if self.connection(id).is_some_and(|c| c.chatgpt.is_some()) {
+            return Err("Remove ChatGPT connections from Settings › Providers.".into());
+        }
         let borrowing = self.search_providers_borrowing(id);
         if !borrowing.is_empty() {
             return Err(format!(
@@ -1822,7 +1850,7 @@ impl Store {
             .iter()
             .find(|listed| listed.id == connection)
             .ok_or("That model's connection is gone. Choose another model.")?;
-        if !connection.enabled {
+        if !connection.usable() {
             return Err(format!("Switch on {} before using it for {what}.", connection.name));
         }
         let listed = connection
@@ -2244,6 +2272,13 @@ impl Store {
         if self.resolve(&chat.choice).is_some() {
             return None;
         }
+        if let Some(plan) = chat.choice.connection.as_deref().and_then(|id| self.connection(id)).and_then(|c| c.chatgpt.as_ref()) {
+            match plan.status {
+                chatgpt::Status::SignedOut => return Some("Sign in to ChatGPT again in Settings › Providers."),
+                chatgpt::Status::Permission | chatgpt::Status::Confirm => return Some("Enable ChatGPT plan usage in Settings › Providers."),
+                _ => {}
+            }
+        }
         if chat.choice.connection.is_some() || chat.choice.model.is_some() || !self.state.connections.is_empty() {
             Some(MODEL_MISSING_MESSAGE)
         } else {
@@ -2269,6 +2304,9 @@ impl Store {
     /// override and deriving the endpoint base URL that format expects. Loopback servers without
     /// a saved key send no auth header instead of failing.
     pub fn provider_for(&self, connection: &Connection, model: Option<&Model>) -> Result<HttpProvider, String> {
+        if connection.chatgpt.is_some() {
+            return self.chatgpt_provider(&connection.id, model);
+        }
         let format = model.and_then(|model| model.format).unwrap_or(connection.format);
         let base_url = wack_llm::url::resolve_base_url(&connection.base_url, connection.format, format)?;
         let key = match self.secrets.get(&connection.id) {
@@ -2316,6 +2354,7 @@ impl Store {
         let Some(saved) = editing.and_then(|id| self.state.connections.iter().find(|connection| connection.id == id)) else {
             return HttpProvider::new(format, &base_url, "");
         };
+        if saved.chatgpt.is_some() { return Err("Use Refresh models on the ChatGPT connection.".into()); }
         if !self.has_key(&saved.id) && wack_llm::url::is_local_url(&base_url) {
             return HttpProvider::new(format, &base_url, "");
         }

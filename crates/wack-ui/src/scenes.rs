@@ -42,7 +42,7 @@ pub fn all() -> Vec<Scene> {
             description: "First launch: no projects yet.",
             size: WINDOW,
             build: |_, cx| {
-                cx.new(|_| Shell::showing(Default::default(), Screen::Welcome { notice: None })).into()
+                cx.new(|_| Shell::showing(Default::default(), Screen::Welcome { notice: None, unconfigured: true })).into()
             },
         },
         Scene {
@@ -452,6 +452,36 @@ pub fn all() -> Vec<Scene> {
                             project: fixtures::project(),
                             body: Body::Items(fixtures::failed_turn()),
                             composer: fixtures::composer_empty(false),
+                        },
+                        fixtures::strip(Some(fixtures::WORKING_TITLE)),
+                    )
+                })
+                .into()
+            },
+        },
+        Scene {
+            name: "chatgpt-limit",
+            description: "A plan limit offers Manage usage in the chat.",
+            size: WINDOW,
+            build: |_, cx| {
+                cx.new(|_| {
+                    let mut items = fixtures::failed_turn();
+                    for item in &mut items {
+                        if let crate::transcript::Item::Failed { message, .. } = item {
+                            *message = wack_core::chatgpt::CHATGPT_LIMIT.into();
+                        }
+                    }
+                    Shell::showing_tabs(
+                        fixtures::sidebar(Selected::Finished),
+                        Screen::Chat {
+                            title: fixtures::WORKING_TITLE.into(),
+                            project: fixtures::project(),
+                            body: Body::Items(items),
+                            composer: ComposerData {
+                                model: "GPT-6.2 Sol".into(),
+                                brand: Some(crate::brand::Brand::Openai),
+                                ..fixtures::composer_empty(false)
+                            },
                         },
                         fixtures::strip(Some(fixtures::WORKING_TITLE)),
                     )
@@ -897,6 +927,40 @@ pub fn all() -> Vec<Scene> {
                         model: "claude-opus-5-5".into(),
                         brand: Some(crate::brand::Brand::Claude),
                         menu: Some(fixtures::model_menu()),
+                        ..fixtures::composer_after_turn(Input::Drawn { text: None, placeholder: crate::chat::FOLLOW_UP_PLACEHOLDER.into() })
+                    };
+                    Shell::showing(
+                        fixtures::sidebar(Selected::Finished),
+                        Screen::Chat {
+                            title: fixtures::FINISHED_TITLE.into(),
+                            project: fixtures::project(),
+                            body: Body::Items(fixtures::finished_turn()),
+                            composer,
+                        },
+                    )
+                })
+                .into()
+            },
+        },
+        Scene {
+            name: "chatgpt-menu",
+            description: "Model picker with plan usage and the link to ChatGPT settings.",
+            size: WINDOW,
+            build: |_, cx| {
+                cx.new(|_| {
+                    let mut menu = fixtures::model_menu();
+                    let group = &mut menu.groups[0];
+                    group.plan = true;
+                    group.title = Some("ChatGPT".into());
+                    group.items.truncate(1);
+                    group.items[0].label = "GPT-6.2 Sol".into();
+                    group.items[0].brand = Some(crate::brand::Brand::Openai);
+                    let composer = ComposerData {
+                        chat_area: false,
+                        archived: None,
+                        model: "GPT-6.2 Sol".into(),
+                        brand: Some(crate::brand::Brand::Openai),
+                        menu: Some(menu),
                         ..fixtures::composer_after_turn(Input::Drawn { text: None, placeholder: crate::chat::FOLLOW_UP_PLACEHOLDER.into() })
                     };
                     Shell::showing(
@@ -1832,6 +1896,36 @@ pub fn all() -> Vec<Scene> {
             build: |_, cx| title_scene(TitleScene::RenameSidebar, cx),
         },
         Scene {
+            name: "chatgpt-waiting",
+            description: "Waiting for browser sign-in with ChatGPT.",
+            size: size(px(1180.), px(1020.)),
+            build: |_, cx| providers_scene(Providers::Waiting, false, cx),
+        },
+        Scene {
+            name: "chatgpt-confirm",
+            description: "First activation with background use explained.",
+            size: size(px(1020.), px(760.)),
+            build: |_, cx| providers_scene(Providers::ChatGpt(wack_core::chatgpt::Status::Confirm), false, cx),
+        },
+        Scene {
+            name: "chatgpt-permission",
+            description: "An account signed in without plan permission.",
+            size: size(px(1020.), px(760.)),
+            build: |_, cx| providers_scene(Providers::ChatGpt(wack_core::chatgpt::Status::Permission), false, cx),
+        },
+        Scene {
+            name: "chatgpt-signed-out",
+            description: "Sign back in to a retained ChatGPT registration.",
+            size: size(px(1020.), px(760.)),
+            build: |_, cx| providers_scene(Providers::ChatGpt(wack_core::chatgpt::Status::SignedOut), false, cx),
+        },
+        Scene {
+            name: "chatgpt-connected",
+            description: "ChatGPT account, usage controls and local model settings.",
+            size: size(px(1180.), px(970.)),
+            build: |_, cx| providers_scene(Providers::ChatGpt(wack_core::chatgpt::Status::Connected), false, cx),
+        },
+        Scene {
             name: "settings-providers-form",
             description: "Settings › Providers' new-connection editor, with two models and a problem to fix.",
             size: size(px(1180.), px(1080.)),
@@ -2320,7 +2414,7 @@ pub fn all() -> Vec<Scene> {
             size: WINDOW,
             build: |_, cx| {
                 let picture = over(fixtures::backdrop(wack_core::Texture::None), cx);
-                cx.new(|_| Shell::showing(Default::default(), Screen::Welcome { notice: None }).with_backdrop(picture)).into()
+                cx.new(|_| Shell::showing(Default::default(), Screen::Welcome { notice: None, unconfigured: true }).with_backdrop(picture)).into()
             },
         },
         Scene {
@@ -3145,6 +3239,8 @@ fn over(picture: crate::backdrop::Picture, cx: &mut App) -> crate::backdrop::Pic
 
 #[derive(Clone, Copy, PartialEq)]
 enum Providers {
+    ChatGpt(wack_core::chatgpt::Status),
+    Waiting,
     Listed,
     Adding,
     Editing,
@@ -3206,6 +3302,29 @@ fn providers_scene_over(state: Providers, sidebar_hidden: bool, backdrop: Option
     let mut line = CatalogLine { date: Some("26 Nov 2026".into()), built_in: true, models: 1_266, refreshing: false, outcome: None };
     match state {
         Providers::Listed => {}
+        Providers::Waiting => form.waiting = true,
+        Providers::ChatGpt(status) => {
+            let mut plan = wack_core::chatgpt::Config::default();
+            plan.status = status;
+            plan.email = "alex@example.com".into();
+            let mut connection = connections[0].clone();
+            connection.name = "ChatGPT".into();
+            connection.format = wack_core::WireFormat::OpenaiResponses;
+            connection.base_url = "https://api.openai.com/v1".into();
+            connection.chatgpt = Some(plan);
+            connection.models = vec![];
+            if status == wack_core::chatgpt::Status::Connected {
+                for (id, name) in [("gpt-6.2-sol", "GPT-6.2 Sol"), ("gpt-6.1-sol", "GPT-6.1 Sol")] {
+                    let mut model = wack_core::Model::new(id, Some(256_000));
+                    model.name = Some(name.into());
+                    model.efforts = wack_core::DEFAULT_EFFORTS.to_vec();
+                    connection.models.push(model);
+                }
+            }
+            connections[0] = connection;
+            form.edit(&connections[0], cx);
+            if let Some(row) = form.models.first_mut() { row.open = true; }
+        }
         Providers::Adding => {
             form.open_new(cx);
             form.name.update(cx, |field, cx| field.set_text("OpenRouter", cx));
@@ -3220,6 +3339,7 @@ fn providers_scene_over(state: Providers, sidebar_hidden: bool, backdrop: Option
         Providers::MixedFormats => {
             use wack_core::{Connection, Model, WireFormat};
             let gateway = Connection {
+                chatgpt: None,
                 id: "c-go".into(),
                 name: "OpenCode Go".into(),
                 format: WireFormat::OpenaiChat,

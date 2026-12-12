@@ -13,6 +13,8 @@
 //!   last one was left. The sidebar's side and the project last worked in are saved, and a
 //!   chat's pane layout shortly after it changes (a drag changes it on every frame).
 
+mod chatgpt;
+
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -207,6 +209,8 @@ pub struct AppState {
     pub notice: Option<SharedString>,
     /// Settings › Providers' connection editor.
     pub form: ProviderForm,
+    chatgpt_login: Option<Task<()>>,
+    chatgpt_refresh: HashSet<String>,
     /// The model catalogue that fills the editor's model rows.
     pub catalog: crate::model_catalog::CatalogState,
     /// Fetch models' filter field, watched while the list is open.
@@ -584,6 +588,8 @@ impl AppState {
             team_pane_opened: HashSet::new(),
             notice: None,
             form,
+            chatgpt_login: None,
+            chatgpt_refresh: HashSet::new(),
             menu: None,
             settings_section: Section::default(),
             confirming_unrestricted: false,
@@ -1904,6 +1910,9 @@ impl AppState {
     }
 
     pub fn select(&mut self, selection: Selection, cx: &mut Context<Self>) {
+        if self.form.waiting && selection != Selection::Settings {
+            self.cancel_chatgpt(cx);
+        }
         self.project_picker = false;
         // Leaving an area parks where it was, and its new chat's draft, so coming back finds
         // both; Settings shows over an area without leaving it.
@@ -3143,6 +3152,9 @@ impl AppState {
         if locked {
             return;
         }
+        if let Some(id) = connection.as_deref() && Some(id) != current.connection.as_deref() {
+            self.refresh_chatgpt(id, cx);
+        }
         let model_changed = model.is_some() && model != current.model;
         let crew = ModelChoice {
             connection: connection.or(current.connection),
@@ -3292,11 +3304,17 @@ impl AppState {
         if section == Section::Developer && !self.store.developer_config().unlocked {
             return;
         }
+        if self.form.waiting && section != Section::Providers {
+            self.cancel_chatgpt(cx);
+        }
         self.settings_section = section;
         if self.selection != Selection::Settings {
             self.select(Selection::Settings, cx);
         }
         if section == Section::Providers {
+            if self.store.connections().iter().any(|c| c.chatgpt.is_some()) {
+                let _ = self.store.reload_chatgpt();
+            }
             self.ensure_catalog(cx);
         }
         if section == Section::Memory {
@@ -4067,6 +4085,9 @@ impl AppState {
         let Some(session) = self.sessions.get(chat).cloned() else {
             return;
         };
+        if result.is_err() && self.store.connections().iter().any(|c| c.chatgpt.is_some()) {
+            let _ = self.store.reload_chatgpt();
+        }
         let _ = self.store.touch_chat(chat);
         if let Some(project) = self.store.chat(chat).and_then(|chat| chat.project.clone()) {
             // The agent may have switched branches.
@@ -4330,6 +4351,8 @@ impl AppState {
 
     /// A new connection's editor, with one empty model row.
     pub fn open_connection_form(&mut self, cx: &mut Context<Self>) {
+        self.cancel_chatgpt(cx);
+        self.open_settings_section(Section::Providers, cx);
         self.form.open_new(cx);
         self.watch_form(cx);
         cx.notify();
@@ -4337,16 +4360,22 @@ impl AppState {
 
     /// The editor for a saved connection; its key field starts empty, since blank keeps the key.
     pub fn edit_connection(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.cancel_chatgpt(cx);
+        if self.store.connection(id).is_some_and(|c| c.chatgpt.is_some()) {
+            let _ = self.store.reload_chatgpt();
+        }
         let Some(connection) = self.store.connections().iter().find(|connection| connection.id == id).cloned() else {
             return;
         };
         self.form.edit(&connection, cx);
+        self.form.refreshing_plan = self.chatgpt_refresh.contains(id);
         self.watch_form(cx);
         cx.notify();
     }
 
     /// Back to the overview: the editor forgets what was typed.
     pub fn close_connection_form(&mut self, cx: &mut Context<Self>) {
+        self.cancel_chatgpt(cx);
         self.form.close(cx);
         self.watch_form(cx);
         cx.notify();
@@ -4427,7 +4456,8 @@ impl AppState {
         let editing = self.form.editing.clone();
         let has_saved_key = editing.as_deref().is_some_and(|id| self.store.has_key(id));
         let is_local = wack_core::is_local_url(self.form.address.read(cx).text());
-        let (new, key) = match self.form.read(cx, !has_saved_key && !is_local) {
+        let plan = editing.as_deref().and_then(|id| self.store.connection(id)).is_some_and(|c| c.chatgpt.is_some());
+        let (new, key) = match self.form.read(cx, !plan && !has_saved_key && !is_local) {
             Ok(described) => described,
             Err(message) => {
                 self.form.error = Some(message.into());
@@ -4802,6 +4832,10 @@ impl AppState {
     }
 
     pub fn remove_connection(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.store.connection(id).is_some_and(|c| c.chatgpt.is_some()) {
+            self.disconnect_chatgpt(id, true, cx);
+            return;
+        }
         match self.store.remove_connection(id) {
             Ok(()) => {
                 self.form.error = None;
@@ -4846,6 +4880,9 @@ impl AppState {
             Some(_) => self.store.resolve(&current),
             None => self.store.resolve_default(self.area()),
         };
+        if let Some(id) = connection.as_deref() && resolved.as_ref().is_none_or(|r| r.connection.id != id) {
+            self.refresh_chatgpt(id, cx);
+        }
         let current_effort = resolved.as_ref().map(|resolved| resolved.effort).or(current.effort);
         let choice = ModelChoice {
             connection: connection.or_else(|| resolved.as_ref().map(|resolved| resolved.connection.id.clone())).or(current.connection),

@@ -555,6 +555,7 @@ mod tests {
 
     fn recorder(temp: &Path) -> RunRecorder {
         let connection = Connection {
+            chatgpt: None,
             id: "conn-1".into(),
             name: "Testing".into(),
             format: wack_llm::WireFormat::OpenaiChat,
@@ -585,6 +586,7 @@ mod tests {
     fn a_chat_area_run_has_no_project_and_says_chat() {
         let temp = tempfile::tempdir().unwrap();
         let connection = Connection {
+            chatgpt: None,
             id: "conn-1".into(),
             name: "Testing".into(),
             format: wack_llm::WireFormat::OpenaiChat,

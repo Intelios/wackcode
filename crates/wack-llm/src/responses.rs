@@ -74,6 +74,35 @@ pub fn body(request: &Request, compat: &Compat) -> Value {
     Value::Object(body)
 }
 
+// ChatGPT plan usage is a distinct contract on the same public Responses endpoint.
+// Tool names in the registry and in saved sessions stay provider-neutral.
+pub fn plan_body(request: &Request, compat: &Compat) -> Value {
+    let mut value = body(request, compat);
+    let fields = value.as_object_mut().unwrap();
+    fields.insert("store".into(), json!(false));
+    fields.remove("max_output_tokens");
+    if let Some(tools) = fields.remove("tools") {
+        fields.insert(
+            "tools".into(),
+            json!([{
+                "type": "namespace", "name": "wackcode",
+                "description": "Local WackCode tools. Use tool_search to discover more tools when available.",
+                "tools": tools
+            }]),
+        );
+    }
+    let input = fields.get_mut("input").unwrap().as_array_mut().unwrap();
+    input.retain_mut(|item| match item["type"].as_str() {
+        Some("function_call") => {
+            item["namespace"] = json!("wackcode");
+            true
+        }
+        None | Some("message" | "function_call_output" | "reasoning") => true,
+        _ => false,
+    });
+    value
+}
+
 fn has_encrypted_reasoning(request: &Request) -> bool {
     request.messages.iter().any(|message| {
         message.content.iter().any(|block| {
@@ -145,14 +174,51 @@ fn push_message(message: &Message, compat: &Compat, ids: &mut crate::ids::CallId
 
 #[derive(Default)]
 pub struct Decoder {
+    plan: bool,
     items: Vec<Value>,
     /// The stream names a call by its item id; everything else uses its call id.
     call_ids: HashMap<String, String>,
     finished: Option<Value>,
 }
 
+fn foreign_call(item: &Value) -> bool {
+    item["type"] == "function_call" && item["namespace"] != "wackcode"
+}
+
 impl Decoder {
+    pub fn new(plan: bool) -> Self {
+        Self { plan, ..Self::default() }
+    }
+
     pub fn event(&mut self, data: &Value, deltas: DeltaSink<'_>) -> Result<(), LlmError> {
+        if self.plan {
+            match data["type"].as_str() {
+                Some("response.failed") => return Err(crate::http::plan_error(0, &data["response"]["error"])),
+                Some("error") => return Err(crate::http::plan_error(0, if data["error"].is_object() { &data["error"] } else { data })),
+                Some("response.completed") => {
+                    let response = &data["response"];
+                    if response["error"].is_object() {
+                        return Err(crate::http::plan_error(0, &response["error"]));
+                    }
+                    if !response.is_object() || response.get("status").is_some_and(|status| status != "completed") {
+                        return Err(LlmError::new(ErrorKind::Invalid, "ChatGPT returned an incomplete response."));
+                    }
+                    // A terminal output array is authoritative, including when a proxy
+                    // coalesced or omitted an individual output_item.done event.
+                    if let Some(items) = response["output"].as_array() {
+                        if items.iter().any(foreign_call) {
+                            return Err(LlmError::new(ErrorKind::Invalid, "ChatGPT requested a tool outside WackCode."));
+                        }
+                        self.items.clone_from(items);
+                    }
+                }
+                Some("response.incomplete") => return Err(LlmError::new(ErrorKind::Invalid, "ChatGPT returned an incomplete response.")),
+                Some("response.output_item.added" | "response.output_item.done") if foreign_call(&data["item"]) => {
+                    return Err(LlmError::new(ErrorKind::Invalid, "ChatGPT requested a tool outside WackCode."));
+                }
+                _ => {}
+            }
+        }
         match data["type"].as_str().unwrap_or_default() {
             "response.output_text.delta" => {
                 let piece = text(&data["delta"]);
@@ -180,6 +246,9 @@ impl Decoder {
                 }
             }
             "response.output_item.done" => self.items.push(data["item"].clone()),
+            "response.completed" if self.plan => {
+                self.finished = Some(json!({"status": "completed", "usage": data["response"]["usage"]}));
+            }
             "response.completed" | "response.incomplete" => self.finished = Some(data["response"].clone()),
             "response.failed" => {
                 let error = &data["response"]["error"];
@@ -279,6 +348,81 @@ mod tests {
 
     fn local() -> Compat {
         Compat::resolve(WireFormat::OpenaiResponses, "http://localhost:1234/v1", "qwen3")
+    }
+
+    #[test]
+    fn plan_uses_final_output_once_and_rejects_unregistered_namespaces() {
+        let mut decoder = Decoder::new(true);
+        let call = json!({"type":"function_call", "namespace":"wackcode", "name":"read", "call_id":"id", "arguments":"{}"});
+        decoder
+            .event(&json!({"type":"response.output_item.done","item":call}), &|_| {})
+            .unwrap();
+        let mut end = json!({"type":"response.completed","response":{"status":"completed","output":[
+            {"type":"message","content":[{"text":"Reading."}]},call
+        ]}});
+        decoder.event(&end, &|_| {}).unwrap();
+        let reply = decoder.finish().unwrap();
+        assert!(matches!(&reply.message.content[..], [Block::Text { .. }, Block::ToolUse { .. }]));
+        end["response"]["output"][1]["namespace"] = json!("other");
+        assert!(Decoder::new(true).event(&end, &|_| {}).is_err());
+    }
+
+    #[test]
+    fn subscription_keeps_local_search_calls_in_a_namespace_and_omits_caps() {
+        let request = Request {
+            model: "m".into(),
+            system: vec![crate::SystemPart { text: "guide".into() }],
+            messages: vec![
+                Message::user("go"),
+                Message {
+                    role: Role::Assistant,
+                    content: vec![
+                        Block::Opaque {
+                            format: WireFormat::OpenaiResponses,
+                            value: json!({"type":"reasoning","encrypted_content":"abc"}),
+                        },
+                        Block::ToolUse {
+                            id: "call_id".into(),
+                            name: "tool_search".into(),
+                            input: json!({"query":"read"}),
+                        },
+                    ],
+                },
+                Message {
+                    role: Role::User,
+                    content: vec![Block::ToolResult {
+                        tool_use_id: "call_id".into(),
+                        content: "ok".into(),
+                        is_error: false,
+                        images: vec![],
+                    }],
+                },
+            ],
+            tools: vec![crate::ToolDef {
+                name: "tool_search".into(),
+                description: "local".into(),
+                input_schema: json!({"type":"object"}),
+                deferred: false,
+            }],
+            max_output_tokens: Some(64),
+            output_limit: None,
+            effort: Some(Effort::High),
+            session_id: None,
+        };
+        let plan = plan_body(&request, &openai());
+        assert_eq!(plan["store"], false);
+        assert_eq!(plan["stream"], true);
+        assert_eq!(plan["instructions"], "guide");
+        assert!(plan.get("max_output_tokens").is_none());
+        assert_eq!(plan["tools"][0]["type"], "namespace");
+        assert_eq!(plan["tools"][0]["tools"][0]["type"], "function");
+        assert_eq!(plan["tools"][0]["tools"][0]["name"], "tool_search");
+        assert_eq!(plan["input"][1]["encrypted_content"], "abc");
+        assert_eq!(plan["input"][2]["namespace"], "wackcode");
+        assert_eq!(plan["input"][2]["call_id"], plan["input"][3]["call_id"]);
+        let key = body(&request, &openai());
+        assert_eq!(key["max_output_tokens"], 64);
+        assert_eq!(key["tools"][0]["type"], "function");
     }
 
     #[test]

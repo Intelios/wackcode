@@ -1,13 +1,14 @@
-//! API keys on disk: `secrets.json`, readable only by the user (mode 0600).
+//! API keys and ChatGPT registrations on disk: `secrets.json`, readable only by the user (mode 0600).
 //!
 //! This is the only place a key is ever stored (with its one-step backup `secrets.json.bak`, also
 //! mode 0600). Nothing else may write one to disk: not `state.json`, not a session file, not a
-//! log. See docs/security.md.
+//! log. Backups exclude renewable sessions: restoring a rotated refresh token invalidates
+//! the session. Every writer merges under a separate lock, including CLI token renewal.
 
 use std::{
     collections::BTreeMap,
     fs::{self, Permissions},
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -42,8 +43,29 @@ fn read_secrets_file(path: &Path) -> ReadOutcome {
     }
 }
 
+pub(crate) const ACCOUNT_PREFIX: &str = "chatgpt:";
+
+// The lock survives atomic replacement of secrets.json. No network I/O under this lock.
+fn lock(folder: &Path) -> Result<fs::File, String> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(folder.join("secrets.lock"))
+        .map_err(|_| "Could not open the credentials lock.")?;
+    file.lock().map_err(|_| "Could not lock the credentials file.")?;
+    Ok(file)
+}
+
 impl SecretStore {
     pub fn load(folder: &Path) -> Result<Self, String> {
+        let _guard = lock(folder)?;
+        Self::load_locked(folder)
+    }
+
+    fn load_locked(folder: &Path) -> Result<Self, String> {
         let path = folder.join("secrets.json");
         let backup = folder.join("secrets.json.bak");
         let keys = if path.exists() {
@@ -106,6 +128,7 @@ impl SecretStore {
 
     /// Moves damaged credential files aside (keeping mode 0600) and starts with an empty store.
     pub(crate) fn quarantine_and_reset(folder: &Path, stamp: u64) -> Result<Self, String> {
+        let _guard = lock(folder)?;
         let failed = |error: std::io::Error| format!("Could not reset the credentials file: {error}");
         let path = folder.join("secrets.json");
         let backup = folder.join("secrets.json.bak");
@@ -120,23 +143,67 @@ impl SecretStore {
     }
 
     pub fn get(&self, id: &str) -> Option<&str> {
+        if id.starts_with(ACCOUNT_PREFIX) { return None; }
         self.keys.get(id).map(String::as_str)
     }
 
     pub fn set(&mut self, id: &str, value: &str) -> Result<(), String> {
-        self.keys.insert(id.to_string(), value.to_string());
-        self.save()
+        self.change(id, Some(value))
     }
 
     pub fn remove(&mut self, id: &str) -> Result<(), String> {
-        if self.keys.remove(id).is_some() {
-            self.save()?;
+        self.change(id, None)
+    }
+
+    fn change(&mut self, id: &str, value: Option<&str>) -> Result<(), String> {
+        if id.starts_with(ACCOUNT_PREFIX) {
+            return Err("Use Settings › Providers to manage ChatGPT.".into());
         }
+        let folder = self.path.parent().unwrap();
+        let _guard = lock(folder)?;
+        let mut latest = Self::load_locked(folder)?;
+        match value {
+            Some(v) => {
+                latest.keys.insert(id.into(), v.into());
+            }
+            None => {
+                latest.keys.remove(id);
+            }
+        }
+        latest.save()?;
+        *self = latest;
         Ok(())
     }
 
-    /// Writes a private temporary file, fsyncs it, keeps the previous file as `secrets.json.bak`
-    /// (mode 0600), moves the new file into place, and fsyncs the directory.
+    pub(crate) fn account(&self, id: &str) -> Option<&str> {
+        self.keys.get(&format!("{ACCOUNT_PREFIX}{id}")).map(String::as_str)
+    }
+
+    /// Compare the session read before an async operation with the one on disk. Sign-out
+    /// or reauthorization during a refresh must win, even across app and CLI processes.
+    pub(crate) fn replace_account(&mut self, id: &str, expected: Option<&str>, value: Option<&str>) -> Result<(), String> {
+        let folder = self.path.parent().unwrap();
+        let _guard = lock(folder)?;
+        let mut latest = Self::load_locked(folder)?;
+        if latest.account(id) != expected {
+            return Err("The ChatGPT session changed. Try again.".into());
+        }
+        let key = format!("{ACCOUNT_PREFIX}{id}");
+        match value {
+            Some(v) => {
+                latest.keys.insert(key, v.into());
+            }
+            None => {
+                latest.keys.remove(&key);
+            }
+        }
+        latest.save()?;
+        *self = latest;
+        Ok(())
+    }
+
+    /// Save under the writer lock. Only API, MCP and search keys can be recovered
+    /// from the backup. A rotated refresh token must never be restored from it.
     fn save(&self) -> Result<(), String> {
         let started = std::time::Instant::now();
         let failed = |error: std::io::Error| format!("Could not save the credentials file: {error}");
@@ -144,7 +211,14 @@ impl SecretStore {
             crate::diagnostics::record_disk_call(crate::diagnostics::DiskCategory::SecretsSave, "secrets.json", 0, started.elapsed(), false);
             "Could not save the credentials file.".to_string()
         })?;
-        let result = write_durable(&self.path, &json, Some(0o600), true).map_err(failed);
+        // Keep the previous non-OAuth keys even when a token rotates.
+        if self.path.exists() {
+            let mut previous = Self::load_locked(self.path.parent().unwrap())?.keys;
+            previous.retain(|key, _| !key.starts_with(ACCOUNT_PREFIX));
+            let backup = serde_json::to_vec_pretty(&previous).map_err(|_| DAMAGED)?;
+            write_durable(&self.path.with_extension("json.bak"), &backup, Some(0o600), false).map_err(failed)?;
+        }
+        let result = write_durable(&self.path, &json, Some(0o600), false).map_err(failed);
         // Records count, byte size and duration only — never key names or values.
         crate::diagnostics::record_disk_call(
             crate::diagnostics::DiskCategory::SecretsSave,

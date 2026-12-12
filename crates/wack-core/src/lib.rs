@@ -51,6 +51,7 @@ pub use run::{ChatParts, Job, RunEvent, RunSetup, chat_agent, discard_plan, run,
 pub use title::AutoTitleConfig;
 pub use runner::{CommandEvent, CommandInfo, CommandSession, CommandStatus, Runner};
 pub use usage::{RunRecorder, UsageStatus, UsageWriter};
+pub use store::chatgpt;
 pub use store::{
     BrowserConfig, Chat, ChatKind, CommandKind, Connection, DEFAULT_EFFORTS, MODEL_MISSING_MESSAGE, Model, ModelChoice, NewConnection, Project, Reasoning,
     RecoverySummary, Resolved, Store, StoreDamage, SuggestionOrigin, Ui, WindowState, title_from,

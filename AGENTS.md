@@ -34,7 +34,7 @@ WackCode is a native macOS coding agent built in Rust and drawn with GPUI, with 
 ## Hard boundaries
 
 - **Platform & toolchain:** macOS 26+ on Apple Silicon, Cargo only (`rust-toolchain.toml` is pinned on purpose). Unix/macOS-only APIs are deliberate; don't "fix" them for other platforms.
-- **Security is not a trade-off:** never add a network origin, let a credential leave `secrets.json` except into the request that needs it, read or write the installed app's `~/Library/Application Support/com.wackcode.desktop/`, or ship the automation socket outside debug builds. Stop and say so if a change seems to need any of these ([docs/security.md](docs/security.md)).
+- **Security is not a trade-off:** never add a network origin, let a credential leave `secrets.json` except into the request that needs it, read or write the installed app's `~/Library/Application Support/com.wackcode.desktop/`, or ship the automation socket outside debug builds. Stop and say so if a change seems to need any of these. [Security boundaries](docs/security.md) lists the approved origins, including opt-in ChatGPT.
 - **GPUI boundary & pin:** nothing in `wack-core` or below may depend on GPUI. All GPUI crates in `Cargo.toml` must share one `rev`; bumping GPUI or CEF is always its own task ([docs/gpui.md](docs/gpui.md)).
 - **Tokens only in UI:** read every colour from `Theme` (`crates/wack-ui/src/theme.rs`, enforced by test) and every text style from `Type` (`typography.rs`), never raw colours or font sizes.
 - **Data isolation:** app state lives under `v3/` in the data folder; never read or write legacy root files outside the shared usage ledger ([docs/wackcode-usage-v1.md](docs/wackcode-usage-v1.md)).

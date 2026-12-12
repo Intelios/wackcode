@@ -15,12 +15,22 @@ use crate::{
     google, mistral, responses, sse::SseParser,
 };
 
-/// A provider reached over HTTP. It holds the key in memory for as long as it lives and puts it
-/// nowhere but the request's authorization header (omitted altogether when empty, for local servers).
+pub const CHATGPT_API: &str = "https://api.openai.com/v1";
+pub const CHATGPT_LIMIT: &str = "ChatGPT usage limit reached. Manage usage in ChatGPT settings.";
+
+/// The engine owns renewable credentials. A rejected token lets concurrent callers share one renewal.
+#[async_trait]
+pub trait ChatGptSession: Send + Sync {
+    async fn access(&self, rejected: Option<&str>) -> Result<String, LlmError>;
+}
+
+/// Per-request authentication comes from a renewable ChatGPT session, a fixed API key,
+/// or no credential for keyless local servers. The shared HTTP clients hold no credentials.
 pub struct HttpProvider {
     format: WireFormat,
     base_url: String,
     api_key: String,
+    plan: Option<std::sync::Arc<dyn ChatGptSession>>,
 }
 
 impl HttpProvider {
@@ -29,7 +39,13 @@ impl HttpProvider {
             format,
             base_url: base_url.trim().trim_end_matches('/').to_string(),
             api_key: api_key.trim().to_string(),
+            plan: None,
         })
+    }
+
+    /// The destination and protocol are fixed even if the connection file was edited.
+    pub fn chatgpt(session: std::sync::Arc<dyn ChatGptSession>) -> Self {
+        Self { format: WireFormat::OpenaiResponses, base_url: CHATGPT_API.into(), api_key: String::new(), plan: Some(session) }
     }
 
     /// The network client for a request starting now. A provider is built for every run, so the
@@ -37,9 +53,10 @@ impl HttpProvider {
     /// that opened it), which keeps connections to a provider open between messages rather than
     /// paying for a new TLS handshake each time. It holds no key: that goes on each request.
     fn client(&self) -> Result<reqwest::Client, LlmError> {
-        static CLIENTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<tokio::runtime::Id, reqwest::Client>>> =
+        type Clients = std::sync::Mutex<std::collections::HashMap<(tokio::runtime::Id, bool), reqwest::Client>>;
+        static CLIENTS: std::sync::LazyLock<Clients> =
             std::sync::LazyLock::new(Default::default);
-        let runtime = tokio::runtime::Handle::try_current().ok().map(|handle| handle.id());
+        let runtime = tokio::runtime::Handle::try_current().ok().map(|handle| (handle.id(), self.plan.is_some()));
         if let Some(runtime) = runtime
             && let Some(client) = CLIENTS.lock().unwrap_or_else(|error| error.into_inner()).get(&runtime)
         {
@@ -49,7 +66,7 @@ impl HttpProvider {
             .connect_timeout(Duration::from_secs(30))
             // A reply can take many minutes, but silence for this long means the connection died.
             .read_timeout(Duration::from_secs(300))
-            .redirect(same_origin_redirects())
+            .redirect(if self.plan.is_some() { reqwest::redirect::Policy::none() } else { same_origin_redirects() })
             // The web tools turn on reqwest's decompression for the whole build; provider streams
             // stay uncompressed, as they always were.
             .no_gzip()
@@ -160,6 +177,9 @@ impl HttpProvider {
     /// without a key (a server on this Mac) no credential header is sent at all. The error is
     /// the user's sentence, with any echoed key removed.
     pub async fn list_models(&self) -> Result<Vec<String>, String> {
+        if self.plan.is_some() {
+            return Err("Refresh ChatGPT models in Settings › Providers.".into());
+        }
         let host = reqwest::Url::parse(&self.base_url)
             .ok()
             .and_then(|url| url.host_str().map(str::to_string))
@@ -322,7 +342,9 @@ enum Decoder {
 impl Provider for HttpProvider {
     async fn stream(&self, request: &Request, deltas: DeltaSink<'_>) -> Result<Response, LlmError> {
         let compat = Compat::resolve(self.format, &self.base_url, &request.model);
+        let plan = self.plan.is_some();
         let body = match self.format {
+            WireFormat::OpenaiResponses if plan => responses::plan_body(request, &compat),
             WireFormat::AnthropicMessages => anthropic::body(request, &compat),
             WireFormat::OpenaiChat => chat::body(request, &compat),
             WireFormat::OpenaiResponses => responses::body(request, &compat),
@@ -347,9 +369,29 @@ impl Provider for HttpProvider {
                 call = call.header("x-opencode-session", session_id);
             }
         }
-        let reply = call.send().await.map_err(|error| self.fail(network(error)))?;
+        let reply = if let Some(session) = &self.plan {
+            let token = session.access(None).await?;
+            let retry = call.try_clone().ok_or_else(|| LlmError::new(ErrorKind::Invalid, "Could not build the ChatGPT request."))?;
+            let first = call.bearer_auth(&token).send().await.map_err(network)?;
+            if first.status() == reqwest::StatusCode::UNAUTHORIZED {
+                let renewed = session.access(Some(&token)).await?;
+                retry.bearer_auth(renewed).send().await.map_err(network)?
+            } else {
+                first
+            }
+        } else {
+            call.send().await.map_err(|error| self.fail(network(error)))?
+        };
 
         let status = reply.status();
+        if plan && !status.is_success() {
+            let retry_after = parse_retry_after(reply.headers(), SystemTime::now());
+            let body = read_capped(reply, 65536, "OpenAI").await.unwrap_or_default();
+            let error = serde_json::from_slice::<Value>(&body).unwrap_or_default();
+            let mut problem = plan_error(status.as_u16(), &error["error"]);
+            problem.retry_after = retry_after;
+            return Err(problem);
+        }
         if status.is_redirection() {
             return Err(self.fail(moved(&reply)));
         }
@@ -368,13 +410,13 @@ impl Provider for HttpProvider {
         let mut decoder = match self.format {
             WireFormat::AnthropicMessages => Decoder::Anthropic(anthropic::Decoder::default()),
             WireFormat::OpenaiChat => Decoder::Chat(chat::Decoder::default()),
-            WireFormat::OpenaiResponses => Decoder::Responses(responses::Decoder::default()),
+            WireFormat::OpenaiResponses => Decoder::Responses(responses::Decoder::new(plan)),
             WireFormat::GoogleGenerativeAi => Decoder::Google(google::Decoder::default()),
             WireFormat::MistralConversations => Decoder::Mistral(mistral::Decoder::default()),
         };
         let mut parser = SseParser::default();
         let mut bytes = reply.bytes_stream();
-        while let Some(chunk) = bytes.next().await {
+        'events: while let Some(chunk) = bytes.next().await {
             let chunk = chunk.map_err(|error| self.fail(network(error)))?;
             for event in parser.push(&chunk) {
                 if event.data == "[DONE]" {
@@ -391,6 +433,9 @@ impl Provider for HttpProvider {
                     Decoder::Mistral(decoder) => decoder.event(&data, deltas),
                 }
                 .map_err(|error| self.fail(error))?;
+                if plan && data["type"] == "response.completed" {
+                    break 'events;
+                }
             }
         }
         match decoder {
@@ -407,6 +452,39 @@ impl Provider for HttpProvider {
     fn native_tool_search(&self) -> bool {
         self.format == WireFormat::AnthropicMessages && self.host_is("api.anthropic.com")
     }
+}
+
+/// Apply plan semantics before generic 429 retry or API-key advice. Do not echo server text.
+pub fn plan_error(status: u16, error: &Value) -> LlmError {
+    use ErrorKind::*;
+    let code = error["code"].as_str().or_else(|| error["type"].as_str()).unwrap_or_default();
+    let (kind, message) = match code {
+        "subscription_sharing_usage_limit_exceeded" => (Invalid, CHATGPT_LIMIT),
+        "subscription_sharing_user_not_eligible" => (Invalid, "This account or workspace is not eligible for ChatGPT plan usage."),
+        "subscription_sharing_unsupported_capability" => {
+            (Invalid, "This model or request uses a capability unavailable on your ChatGPT plan.")
+        }
+        "subscription_sharing_route_not_supported" => (Invalid, "This request is unavailable through ChatGPT plan usage."),
+        "subscription_sharing_usage_unavailable" | "subscription_sharing_user_unavailable" | "server_error" | "overloaded_error" => {
+            (Unavailable, "ChatGPT is temporarily unavailable. Try again later.")
+        }
+        "subscription_sharing_invalid_user" | "chatpass_v2_scope_not_authorized" | "chatpass_v2_invalid_authorization_context" => {
+            (Auth, "Check the ChatGPT account and plan permission in Settings › Providers.")
+        }
+        "context_length_exceeded" => (ContextOverflow, "This conversation exceeds the model’s context window."),
+        "rate_limit_exceeded" => (RateLimited, "ChatGPT is rate limiting requests."),
+        _ => match status {
+            401 => (Auth, "Sign in to ChatGPT again in Settings › Providers."),
+            403 => (Auth, "ChatGPT denied access. Check your account, workspace and plan permissions."),
+            429 => (RateLimited, "ChatGPT is rate limiting requests."),
+            408 | 500..=599 => (Unavailable, "ChatGPT is temporarily unavailable. Try again later."),
+            _ => (
+                Invalid,
+                "ChatGPT could not complete this request. Check the selected model and its capabilities.",
+            ),
+        },
+    };
+    LlmError::new(kind, message)
 }
 
 /// Parses `retry-after-ms` (OpenAI, Azure, Anthropic) or `retry-after` (integer/float seconds or
@@ -670,6 +748,59 @@ mod tests {
     const CHAT_REPLY: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
     const GOOGLE_REPLY: &str = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Hi from Gemini\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":5}}\n\n";
     const MISTRAL_REPLY: &str = "data: {\"choices\":[{\"delta\":{\"content\":[{\"type\":\"text\",\"text\":\"Bonjour\"}]},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+
+    struct Session;
+    #[async_trait]
+    impl ChatGptSession for Session {
+        async fn access(&self, rejected: Option<&str>) -> Result<String, LlmError> {
+            if rejected == Some("first-token") {
+                Ok("renewed-token".into())
+            } else {
+                Ok("first-token".into())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn plan_reauthenticates_once_and_streams_local_tools() {
+        let (address, seen) = serve(vec![json_reply("401 Unauthorized","{}"), sse(concat!(
+            "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"id\":\"fc\",\"call_id\":\"c1\",\"namespace\":\"wackcode\",\"name\":\"read\"}}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"namespace\":\"wackcode\",\"name\":\"read\",\"arguments\":\"{}\"}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":14,\"output_tokens\":3}}}\n\n"
+        ))]).await;
+        let mut provider = HttpProvider::chatgpt(Arc::new(Session));
+        assert_eq!(provider.base_url(), CHATGPT_API);
+        provider.base_url = address;
+        let response = provider.stream(&request(), &|_| {}).await.unwrap();
+        assert_eq!(response.stop, StopReason::ToolUse);
+        assert_eq!(response.usage.unwrap().output, 3);
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].contains("Bearer first-token"));
+        assert!(calls[1].contains("Bearer renewed-token"));
+    }
+
+    #[tokio::test]
+    async fn plan_limits_and_incomplete_streams_never_succeed_or_auto_retry() {
+        for reply in [
+            json_reply(
+                "429 Too Many Requests",
+                r#"{"error":{"code":"subscription_sharing_usage_limit_exceeded","message":"first-token"}}"#,
+            ),
+            sse(
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"subscription_sharing_usage_limit_exceeded\"}}}\n\n",
+            ),
+            sse("data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\"}}\n\n"),
+        ] {
+            let (address, seen) = serve(vec![reply]).await;
+            let mut provider = HttpProvider::chatgpt(Arc::new(Session));
+            provider.base_url = address;
+            let problem = provider.stream(&request(), &|_| {}).await.unwrap_err();
+            assert!(!problem.retryable());
+            assert!(problem.message == CHATGPT_LIMIT || problem.message.contains("incomplete"));
+            assert_eq!(seen.lock().unwrap().len(), 1);
+        }
+    }
 
     #[tokio::test]
     async fn retries_a_rate_limit_then_streams_the_reply() {

@@ -4,6 +4,8 @@
 
 `cargo test --workspace` runs everything. Pure logic is tested in inline `#[cfg(test)]` modules next to the code, with `tempfile` for anything that touches disk.
 
+ChatGPT tests use temporary data, signed synthetic identity fixtures and loopback servers. Run `cargo test -p wack-core chatgpt` for sign-in, account isolation, renewal and sign-out, then `cargo test -p wack-llm` for streaming and the request contract. No real sign-in is needed. Gallery scenes include `chatgpt-waiting`, `chatgpt-confirm`, `chatgpt-permission`, `chatgpt-connected`, `chatgpt-signed-out`, `chatgpt-menu` and `chatgpt-limit`. The real-LLM restriction below applies to ChatGPT too.
+
 ## The gallery: looking at UI without the app
 
 Every view state worth looking at is a **scene** in `crates/wack-ui/src/scenes.rs`: a view, in a known state, at a known size. The `gallery` binary renders scenes to PNG files.

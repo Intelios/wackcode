@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>A native macOS coding agent built in Rust and GPUI.</strong><br>
-  Your own models and keys. One native process. No account, no backend, no telemetry.
+  Your own models, API keys or ChatGPT plan. No WackCode account, backend or telemetry.
 </p>
 
 <p align="center">macOS 26+ · Apple Silicon · AGPL-3.0</p>
@@ -132,7 +132,7 @@ WackCode isn't only for repositories:
 ## Privacy and security
 
 - **Zero telemetry.** There is no WackCode account, cloud relay, analytics SDK, crash reporter, or auto-updater. Launching the app makes zero network requests.
-- **Keys stay where they belong.** API keys, search keys, and MCP secrets live in `secrets.json` (`0600`) inside your local Application Support folder. They are stripped from shell and MCP environments, scrubbed from error messages, never placed on command lines, and never followed across cross-origin redirects.
+- **Keys stay where they belong.** ChatGPT registrations and tokens, API keys, search keys, and MCP secrets live in `secrets.json` (`0600`) inside your local Application Support folder. They are stripped from shell and MCP environments, scrubbed from error messages, never placed on command lines, and never followed across cross-origin redirects.
 - **Untrusted repos don't auto-execute.** Opening a repository reads its `AGENTS.md` / `CLAUDE.md` instructions, and never loads skills, sub-agents, or MCP servers from inside the project folder.
 - **Local usage ledger.** WackCode writes token counts, timing, model IDs, and outcomes (never prompts, replies, titles, or keys) to a local ledger that [TokenTrail](docs/wackcode-usage-v1.md) can chart. Switch it off anytime in **Settings › Integrations**.
 
@@ -162,6 +162,17 @@ cargo xtask bundle         # assembles, ad-hoc signs, and installs WackCode
 The signed app remains in `target/release/WackCode.app` and is copied to `/Applications/WackCode.app`, replacing any existing install.
 
 Open WackCode, press <kbd>⌘,</kbd> to add a provider in **Settings › Providers**, press <kbd>⌘O</kbd> to add a project folder, and send a message. Try `/init` on a repo to draft its `AGENTS.md`.
+
+### Use your ChatGPT plan
+
+Choose **Continue with ChatGPT** on the welcome screen or in **Settings › Providers**. Sign in through your usual browser, allow plan usage and return to WackCode. Review the account and choose **Enable ChatGPT plan**. The picker lists the models OpenAI makes available to that account. Eligibility and limits can vary by account and workspace. See [OpenAI’s guide to plan usage](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference).
+
+When you use that connection, WackCode sends conversation context, attachments and tool results directly to OpenAI. The plan or credits can also cover sub-agents, compaction, automatic titles, step summaries and chats resumed by background tasks. Each feature uses its selected connection. The CLI can use a connection you enabled in the desktop app, for example `wack run --connection ChatGPT "Explain the project structure"`.
+
+- **Manage usage** opens [ChatGPT usage settings](https://chatgpt.com/settings/usage). A plan limit stops the request. WackCode never retries it against a paid API key.
+- **Refresh models** checks the account’s latest model list. You can rename the connection or adjust context, vision and reasoning under **Settings › Providers**.
+- **Sign out** clears local tokens and asks OpenAI to revoke access. WackCode keeps the registration, account details, preferences and chats so you can reconnect the same account. **Remove connection** also drops the local registration and its model settings. Your chats stay on your Mac.
+- To use another account, add another ChatGPT connection. API keys and local providers still work independently.
 
 ### Useful commands for contributors
 

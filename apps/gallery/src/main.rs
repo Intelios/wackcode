@@ -7,7 +7,7 @@
 //! ```text
 //! cargo snap --list
 //! cargo snap new-chat --theme dark --out /tmp/new-chat.png
-//! cargo snap chat --look nebula          # any of the ten themes (WackCode by default)
+//! cargo snap chat --look nebula          # any of the fifteen themes (WackCode by default)
 //! cargo snap settings-appearance --look all --theme light   # the scene in every theme
 //! cargo snap chat --tags                  # also print each tagged element's bounds
 //! cargo snap --all --out-dir target/gallery
@@ -26,7 +26,7 @@ use wack_ui::{
 const USAGE: &str = "usage: gallery --list
        gallery <scene> [--theme light|dark] [--look <theme>|all] [--out <file.png>] [--tags]
        gallery --all [--look <theme>] [--out-dir <dir>] [--tags]
-themes: wackcode midnight lagoon verdant grape nebula rose solar ember mono";
+themes: wackcode verdant moss lagoon midnight aurora grape nebula rose crimson solar ember amber sand mono";
 
 fn main() -> ExitCode {
     match run(std::env::args().skip(1).collect()) {

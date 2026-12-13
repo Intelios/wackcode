@@ -95,34 +95,43 @@ impl Texture {
     }
 }
 
-/// One of WackCode's themes: WackCode 2's set, by name. What each
-/// looks like is the UI's business.
+/// One of WackCode's fixed themes, by name. What each looks like is the UI's business.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ThemeName {
     #[default]
     WackCode,
-    Midnight,
-    Lagoon,
     Verdant,
+    Moss,
+    Lagoon,
+    Midnight,
+    Aurora,
     Grape,
     Nebula,
     Rose,
+    Crimson,
     Solar,
     Ember,
+    Amber,
+    Sand,
     Mono,
 }
 
 impl ThemeName {
-    pub const ALL: [ThemeName; 10] = [
+    pub const ALL: [ThemeName; 15] = [
         ThemeName::WackCode,
-        ThemeName::Midnight,
-        ThemeName::Lagoon,
         ThemeName::Verdant,
+        ThemeName::Moss,
+        ThemeName::Lagoon,
+        ThemeName::Midnight,
+        ThemeName::Aurora,
         ThemeName::Grape,
         ThemeName::Nebula,
         ThemeName::Rose,
+        ThemeName::Crimson,
         ThemeName::Solar,
         ThemeName::Ember,
+        ThemeName::Amber,
+        ThemeName::Sand,
         ThemeName::Mono,
     ];
 
@@ -130,14 +139,19 @@ impl ThemeName {
     pub fn id(self) -> &'static str {
         match self {
             ThemeName::WackCode => "wackcode",
-            ThemeName::Midnight => "midnight",
-            ThemeName::Lagoon => "lagoon",
             ThemeName::Verdant => "verdant",
+            ThemeName::Moss => "moss",
+            ThemeName::Lagoon => "lagoon",
+            ThemeName::Midnight => "midnight",
+            ThemeName::Aurora => "aurora",
             ThemeName::Grape => "grape",
             ThemeName::Nebula => "nebula",
             ThemeName::Rose => "rose",
+            ThemeName::Crimson => "crimson",
             ThemeName::Solar => "solar",
             ThemeName::Ember => "ember",
+            ThemeName::Amber => "amber",
+            ThemeName::Sand => "sand",
             ThemeName::Mono => "mono",
         }
     }
@@ -146,14 +160,19 @@ impl ThemeName {
     pub fn name(self) -> &'static str {
         match self {
             ThemeName::WackCode => "WackCode",
-            ThemeName::Midnight => "Midnight",
-            ThemeName::Lagoon => "Lagoon",
             ThemeName::Verdant => "Verdant",
+            ThemeName::Moss => "Moss",
+            ThemeName::Lagoon => "Lagoon",
+            ThemeName::Midnight => "Midnight",
+            ThemeName::Aurora => "Aurora",
             ThemeName::Grape => "Grape",
             ThemeName::Nebula => "Nebula",
             ThemeName::Rose => "Rosé",
+            ThemeName::Crimson => "Crimson",
             ThemeName::Solar => "Solar",
             ThemeName::Ember => "Ember",
+            ThemeName::Amber => "Amber",
+            ThemeName::Sand => "Sand",
             ThemeName::Mono => "Mono",
         }
     }

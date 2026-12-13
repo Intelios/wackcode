@@ -8,7 +8,7 @@
 //!
 //! - **Appearance** picks a lightness ramp. Lightness is fixed per token and appearance, so text
 //!   contrast never depends on the theme.
-//! - **Theme**: one of WackCode 2's ten ([`palette`]), each a background and an accent, four with
+//! - **Theme**: one of WackCode's fifteen ([`palette`]), each a background and an accent, five with
 //!   a sweep. The user chooses one; nobody picks colours.
 //!   - The background gives the neutrals their hue, and its chroma sets how strongly they are
 //!     tinted against the ramp: Mono gives true greys, Nebula a clearly violet app. In dark the
@@ -58,13 +58,13 @@ impl From<WindowAppearance> for Appearance {
     }
 }
 
-/// A theme's own colours, as WackCode 2 defined them (its `THEME_PRESETS`).
+/// A theme's own colours (the original ten from WackCode 2's `THEME_PRESETS`, plus five additions).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Palette {
     /// The dark window, exactly; its hue and chroma tint every neutral in both appearances.
     pub background: &'static str,
     pub accent: &'static str,
-    /// Three stops the accent's fills sweep through, for the four themes that have one. Every
+    /// Three stops the accent's fills sweep through, for the five themes that have one. Every
     /// stop reads under `on_accent`.
     pub sweep: Option<[&'static str; 3]>,
 }
@@ -74,14 +74,19 @@ pub fn palette(theme: ThemeName) -> Palette {
     let (background, accent, sweep) = match theme {
         // The lime of the app icon on a green-black.
         ThemeName::WackCode => ("#111310", "#c2ee4a", None),
-        ThemeName::Midnight => ("#0f1218", "#6cc4ff", None),
-        ThemeName::Lagoon => ("#0d1517", "#5fd4c8", Some(["#54e0a8", "#4fd4e0", "#6aa8f2"])),
         ThemeName::Verdant => ("#0a1410", "#6fd99e", Some(["#a8e268", "#4fd9a8", "#3ec9d4"])),
+        ThemeName::Moss => ("#101511", "#82ba84", None),
+        ThemeName::Lagoon => ("#0d1517", "#5fd4c8", Some(["#54e0a8", "#4fd4e0", "#6aa8f2"])),
+        ThemeName::Midnight => ("#0f1218", "#6cc4ff", None),
+        ThemeName::Aurora => ("#0e1120", "#76c8ec", Some(["#5ce6b4", "#68bcf2", "#b08cf8"])),
         ThemeName::Grape => ("#14111b", "#b69cff", None),
         ThemeName::Nebula => ("#1a0e20", "#c085f0", Some(["#9f8cf7", "#d47ae8", "#f77fb2"])),
         ThemeName::Rose => ("#181114", "#ff8fb8", None),
+        ThemeName::Crimson => ("#1d0d0e", "#d2303c", None),
         ThemeName::Solar => ("#1c1606", "#ff9f70", Some(["#ffc15e", "#ff8a66", "#f26d9b"])),
         ThemeName::Ember => ("#17120f", "#ff9a5c", None),
+        ThemeName::Amber => ("#17130a", "#ecc048", None),
+        ThemeName::Sand => ("#151311", "#d4baa2", None),
         ThemeName::Mono => ("#111111", "#e6e6e6", None),
     };
     Palette { background, accent, sweep }
@@ -926,7 +931,20 @@ mod tests {
             }
         }
         let sweeping = ThemeName::ALL.into_iter().filter(|theme| palette(*theme).sweep.is_some()).count();
-        assert_eq!(sweeping, 4, "Lagoon, Verdant, Nebula and Solar sweep");
+        assert_eq!(sweeping, 5, "Lagoon, Verdant, Aurora, Nebula and Solar sweep");
+    }
+
+    /// Crimson uses bright ink on its deep red fill; Sand keeps warm chroma rather than mirroring
+    /// like Mono's grey accent.
+    #[test]
+    fn crimson_uses_light_on_accent_and_sand_stays_warm() {
+        for appearance in [Appearance::Light, Appearance::Dark] {
+            let crimson = Theme::derive(ThemeInput { appearance, theme: ThemeName::Crimson, ground: None });
+            assert!(srgb(crimson.on_accent).to_lch().l > 0.9, "{appearance:?}");
+            let sand = Theme::derive(ThemeInput { appearance, theme: ThemeName::Sand, ground: None });
+            assert!(srgb(sand.accent).to_lch().c >= GREY_ACCENT, "{appearance:?}");
+            assert_eq!(hex(sand.accent), palette(ThemeName::Sand).accent, "{appearance:?}");
+        }
     }
 
     /// A fill in the accent stands off the window in every theme (Mono's mirrors in light), and

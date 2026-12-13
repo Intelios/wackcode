@@ -43,7 +43,7 @@ WackCode is a native macOS coding agent built in Rust and drawn with GPUI, with 
 ## Design & conventions
 
 - **Native macOS character:** window frame around frosted-glass sidebar and stage panes over optional image backdrops; pills and circles; serif (`Type::Display` / `Title`) reserved for display hierarchy; centred chat, new-chat, and welcome columns; custom draggable title strip, `⌘⇧⌥⌃` glyphs, and `Settings › Section` naming.
-- **Themes & motion:** ten fixed themes in light and dark (no custom colour pickers). Check UI changes across light, dark, vivid/sweeping themes, Mono, and a backdrop. Accent recolours interaction only; danger, warning, diff, success, and Ultra's prism stay fixed. Every animation must honour Reduce Motion with a still end state. Anything needing screen space beside the chat is a pane, keeping the transcript above its minimum width.
+- **Themes & motion:** fifteen fixed themes in light and dark (no custom colour pickers). Check UI changes across light, dark, vivid/sweeping themes, Mono, and a backdrop. Accent recolours interaction only; danger, warning, diff, success, and Ultra's prism stay fixed. Every animation must honour Reduce Motion with a still end state. Anything needing screen space beside the chat is a pane, keeping the transcript above its minimum width.
 - **Rust & state:** fallible functions return `Result<T, String>` with user-facing sentences; no `anyhow` or `thiserror` in workspace crates. Git runs via the `git` CLI (no `git2`). Keep state in models rather than views so closing or switching panes loses nothing.
 - **Tests:** unit tests live in inline `#[cfg(test)]` modules using `tempfile` for disk I/O. UI changes require adding or updating gallery scenes and inspecting the rendered PNGs.
 

@@ -43,8 +43,9 @@ use std::{
 };
 
 use gpui::{
-    AnchoredPositionMode, AnimationExt, App, Background, Bounds, BoxShadow, ElementId, Entity, Focusable, Hsla, MouseButton, Pixels,
-    SharedString, Window, anchored, deferred, div, point, prelude::*, px,
+    AnchoredPositionMode, AnimationExt, AnyElement, App, Background, Bounds, BoxShadow, ContentMask, Corners, Element, ElementId, Entity,
+    Focusable, GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, MouseButton, Pixels, SharedString, Window, anchored, deferred,
+    div, linear_color_stop, linear_gradient, point, prelude::*, px, quad,
 };
 use wack_core::{AgentMode, Reasoning, context::Kind};
 
@@ -146,6 +147,49 @@ pub struct ComposerData {
     pub comments: Option<(usize, String)>,
     /// When a message last left a composer: for a moment after, it lifts and a glint crosses it.
     pub sent_at: Option<Instant>,
+    /// How the composer card's ground is drawn: solid in a chat, frosted glass on New Chat, or
+    /// wiping from glass to solid behind the first-send light flash.
+    pub surface: CardSurface,
+    /// First-send launch settling: smoothly compacts field height and brings in the top status
+    /// tab once the left edge has solidified.
+    pub launch: Option<ComposerLaunch>,
+}
+
+/// How the composer card's ground is drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum CardSurface {
+    /// Opaque solid `theme.surface` with `theme.border`: an active chat's composer.
+    #[default]
+    Solid,
+    /// Frosted glass on the new-chat screens: translucent fill, top sheen, specular rim, soft
+    /// elevation shadow, and live backdrop blur when `blur` is true (over a backdrop picture).
+    Glass { blur: bool },
+    /// Solidifying from glass to solid as the first-send light flash sweeps left to right:
+    /// `across` runs `0..=1` (matching `send_glint`), `light` is the flash's intensity (`0..=1`),
+    /// and `blur` is true when a backdrop picture lies behind the stage.
+    Solidifying { across: f32, light: f32, blur: bool },
+}
+
+impl CardSurface {
+    /// How glassy the card is overall (`1` on glass, easing to `0` across the solidify wipe, `0`
+    /// on solid): used to soften inner control fills and Ultra's outer glow while the card is
+    /// translucent.
+    fn glassiness(self) -> f32 {
+        match self {
+            CardSurface::Solid => 0.,
+            CardSurface::Glass { .. } => 1.,
+            CardSurface::Solidifying { across, .. } => (1. - across).clamp(0., 1.),
+        }
+    }
+}
+
+/// First-send launch interpolation for the composer's proportions and status tab.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ComposerLaunch {
+    /// `0..=1`: smoothly compacts field height from roomy (`64 pt`) to chat (`22 pt`).
+    pub settled: f32,
+    /// `0..=1`: emerges the top status tab once the left edge has solidified.
+    pub tab_in: f32,
 }
 
 /// A background command as its list, rising from the tab, shows it.
@@ -355,7 +399,13 @@ impl RenderOnce for Composer {
         };
 
         let ultra_plan = data.mode == AgentMode::UltraPlan;
-        let field_height = if data.roomy { 64. } else { 22. };
+        let glassiness = data.surface.glassiness();
+        let pill_hover = Hsla { a: theme.hover.a * (1. - 0.35 * glassiness), ..theme.hover };
+        let field_height = match data.launch {
+            Some(launch) => COMPACT_FIELD_HEIGHT + (ROOMY_FIELD_HEIGHT - COMPACT_FIELD_HEIGHT) * (1. - launch.settled.clamp(0., 1.)),
+            None if data.roomy => ROOMY_FIELD_HEIGHT,
+            None => COMPACT_FIELD_HEIGHT,
+        };
         let asking = data.question.is_some() || data.access.is_some();
 
         // What you ask with first (the model, its effort), then how (Build or Plan) beside Send.
@@ -373,7 +423,7 @@ impl RenderOnce for Composer {
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .hover(|button| button.bg(theme.hover))
+                    .hover(move |button| button.bg(pill_hover))
                     .tooltip(tip("Attach pictures or text files — or paste or drop them anywhere on the chat"))
                     .on_click(dispatch(AttachPictures))
                     .child(Icon::Paperclip.view(px(15.), theme.text_dim))
@@ -382,6 +432,7 @@ impl RenderOnce for Composer {
             // In a narrow composer the model's name gives way first; the send button never does.
             .child({
                 let missing = data.model_missing.clone();
+                let hover_ink = if missing.is_some() { theme.warning } else { theme.text };
                 let label = model_label(data.model.clone(), &theme);
                 picker(
                     "model",
@@ -389,7 +440,7 @@ impl RenderOnce for Composer {
                         .min_w(px(MODEL_MIN))
                         .gap(px(6.))
                         .text_color(if missing.is_some() { theme.warning } else { theme.text_soft })
-                        .hover(|pill| pill.bg(theme.hover).text_color(if missing.is_some() { theme.warning } else { theme.text }))
+                        .hover(move |pill| pill.bg(pill_hover).text_color(hover_ink))
                         .when_some(missing.clone(), |pill, why| {
                             pill.tooltip(tip(why)).child(Icon::Alert.view(px(12.), theme.warning))
                         })
@@ -410,7 +461,7 @@ impl RenderOnce for Composer {
                 .flex_none()
                 .gap(px(6.))
                 .when(ultra, |pill| pill.bg(Hsla { a: 0.12, ..theme.ultra }).border_1().border_color(Hsla { a: 0.24, ..theme.ultra }))
-                .when(!ultra, |pill| pill.hover(|pill| pill.bg(theme.hover)))
+                .when(!ultra, |pill| pill.hover(move |pill| pill.bg(pill_hover)))
                 .child(if ultra {
                     UltraMark::new("effort-ultra-mark", px(12.)).animated(!data.working).into_any_element()
                 } else {
@@ -429,12 +480,12 @@ impl RenderOnce for Composer {
         // The lead's model and effort, then the crew's half: what each side runs on reads as one.
         if let Some(crew) = data.crew.clone() {
             let popover = menu_for(Menu::Crew).map(|menu| CrewPicker { menu, model: crew.model.clone() }.into_any_element());
-            controls = controls.child(crew_half(crew, popover, data.key.clone(), viewport, cx.reduce_motion(), &theme));
+            controls = controls.child(crew_half(crew, popover, data.key.clone(), viewport, cx.reduce_motion(), pill_hover, &theme));
         }
         controls = controls
             .child(div().flex_1())
             .when(!data.chat_area, |controls| {
-                controls.child(div().flex_none().mr(px(4.)).child(ModeToggle { mode: data.mode, locked: data.working, key: data.key.clone() }))
+                controls.child(div().flex_none().mr(px(4.)).child(ModeToggle { mode: data.mode, locked: data.working, key: data.key.clone(), glassiness }))
             })
             // While the agent works, what is written waits for it: Queue says so.
             .when(data.working && has_text, |controls| {
@@ -460,6 +511,8 @@ impl RenderOnce for Composer {
             .child(send_ring(&data, has_text, viewport, window, cx, &theme));
 
         let running_tasks = data.tasks.iter().filter(|task| task.status.running()).count();
+        let solid = data.surface == CardSurface::Solid;
+        let clear_border = Hsla { a: 0., ..theme.border };
         let card = div()
             .w_full()
             .flex()
@@ -470,8 +523,9 @@ impl RenderOnce for Composer {
             .pt(px(CARD_TOP))
             .pb(px(8.))
             .rounded(px(CARD_RADIUS))
-            .bg(theme.surface)
-            .when(!ultra_plan, |card| card.border_1().border_color(theme.border))
+            .when(solid, |card| card.bg(theme.surface))
+            // Keep the 1pt border box on glass/solidifying too so switching to solid never shifts layout by 1px.
+            .when(!ultra_plan, |card| card.border_1().border_color(if solid { theme.border } else { clear_border }))
             .when_some(data.comments.clone(), |card, (count, canvas)| card.child(comments_chip(count, canvas, data.model_missing.is_none(), &theme)))
             .when(!data.attachments.is_empty() || !data.files.is_empty(), |card| card.child(tray(&data.attachments, &data.files, &theme)))
             .when_some(data.model_missing.clone(), |card, missing| {
@@ -542,13 +596,26 @@ impl RenderOnce for Composer {
             )
             .child(controls)
             .tag("composer");
-        let card = div().rounded(px(CARD_RADIUS)).child(card);
-        let card = if ultra_plan { prism_edge(CARD_RADIUS, card, &theme).into_any_element() } else { card.into_any_element() };
-        // A message leaving: the card lifts and settles while a glint crosses it.
-        let moment = data.sent_at.and_then(|at| crate::motion::send_moment(at.elapsed(), cx.reduce_motion()));
-        if moment.is_some() {
-            window.request_animation_frame();
-        }
+        let card: AnyElement = if solid {
+            div().rounded(px(CARD_RADIUS)).child(card).into_any_element()
+        } else {
+            CardGround { surface: data.surface, border: !ultra_plan, theme: theme.clone(), child: card.into_any_element() }.into_any_element()
+        };
+        let card = if ultra_plan { prism_edge(CARD_RADIUS, glassiness, card, &theme).into_any_element() } else { card };
+        // A message leaving: during first-send solidification the shell's Launch clock owns the
+        // glint so the light band stays locked pixel-for-pixel to the glass-to-solid wipe (with no
+        // upward lift fighting the downward glide); follow-up sends in a chat use `sent_at`.
+        let solidifying = matches!(data.surface, CardSurface::Solidifying { .. });
+        let moment = match data.surface {
+            CardSurface::Solidifying { across, light, .. } => Some(crate::motion::SendMoment { lift: 0., across, light }),
+            _ => {
+                let moment = data.sent_at.and_then(|at| crate::motion::send_moment(at.elapsed(), cx.reduce_motion()));
+                if moment.is_some() {
+                    window.request_animation_frame();
+                }
+                moment
+            }
+        };
         // The tab sits on the card's top edge, drawn over the edge so the two read as one piece.
         // In a chat its room is kept even while it is empty, so it coming and going never moves
         // the transcript.
@@ -564,6 +631,7 @@ impl RenderOnce for Composer {
             }
         };
         let tab = tab(&data, running_tasks, asking, viewport, room, &measure, &theme);
+        let tab_in = data.launch.map_or(1., |launch| launch.tab_in.clamp(0., 1.));
         let card = div()
             .relative()
             .when(tab.is_some() || !data.roomy, |card| card.mt(px(TAB_HEIGHT - 1.)))
@@ -585,8 +653,15 @@ impl RenderOnce for Composer {
                 .absolute()
                 .size_full(),
             )
-            .children(moment.map(|moment| send_glint(moment, &theme)))
-            .children(tab.map(|tab| div().absolute().left(px(TAB_INSET)).top(px(1. - TAB_HEIGHT)).child(tab)))
+            .children(moment.map(|moment| send_glint(moment, solidifying, ultra_plan, &theme)))
+            .children(tab.filter(|_| tab_in > 0.001).map(|tab| {
+                div()
+                    .absolute()
+                    .left(px(TAB_INSET))
+                    .top(px(1. - TAB_HEIGHT + 4. * (1. - tab_in)))
+                    .opacity(tab_in)
+                    .child(tab)
+            }))
             // The `/` menu rises from the card's top edge, over whatever is above it.
             .when_some(data.slash.clone(), |card, slash| {
                 card.child(
@@ -1036,7 +1111,10 @@ fn send_ring(data: &ComposerData, has_text: bool, viewport: gpui::Size<Pixels>, 
             .items_center()
             .justify_center()
             .when(has_text, |button| button.bg(theme.accent_fill()).hover(|button| button.bg(theme.accent_fill_hover())))
-            .when(!has_text, |button| button.bg(theme.hover))
+            .when(!has_text, |button| {
+                let idle = Hsla { a: theme.hover.a * (1. - 0.32 * data.surface.glassiness()), ..theme.hover };
+                button.bg(idle)
+            })
             .cursor_pointer().on_click(dispatch(Send))
             .child(Icon::ArrowUp.view(px(15.), if has_text { theme.on_accent } else { theme.text_faint }))
             .tag("send")
@@ -1344,24 +1422,268 @@ fn context_card(meter: &Meter, working: bool, model_missing: bool, open: &[Kind]
 
 /// The composer card's corners, the space above its field, and between the field and the bar.
 const CARD_RADIUS: f32 = 18.;
+/// Field minimum height on New Chat vs in an active chat.
+const ROOMY_FIELD_HEIGHT: f32 = 64.;
+const COMPACT_FIELD_HEIGHT: f32 = 22.;
+/// How softly the glassy new-chat composer blurs a backdrop picture behind it, in points.
+const COMPOSER_GLASS_BLUR: f32 = 18.;
+/// How far down the glassy composer its top sheen reaches, as a share of its height.
+const COMPOSER_SHEEN_DEPTH: f32 = 0.38;
 /// The glint's share of the card it crosses as a message leaves.
 const SEND_GLINT_BAND: f32 = 0.36;
+/// The narrow specular core centered inside the glint while glass is sealing to solid.
+const SEND_GLINT_CORE: f32 = 0.18;
+/// How far the glassy composer's floating shadow drops and softens.
+const COMPOSER_SHADOW_DROP: f32 = 8.;
+const COMPOSER_SHADOW_BLUR: f32 = 24.;
+
+/// Gradient stop positions `(solid_end, glass_start)` for the left-to-right glass-to-solid wipe
+/// at `across` (`0..=1`), matching the exact left and right edges of `send_glint`'s light band.
+/// At `0`, both stops are `<= 0` (100% glass); at `1`, both are `>= 1` (100% solid).
+fn wipe_stops(across: f32) -> (f32, f32) {
+    let across = across.clamp(0., 1.);
+    let p0 = -SEND_GLINT_BAND + (1. + SEND_GLINT_BAND) * across;
+    (p0, p0 + SEND_GLINT_BAND)
+}
+
+/// The left edge of the un-solidified glass region for `bounds` at stop `p0`, floored to a whole
+/// device pixel so the glass clip always tucks safely under opaque `theme.surface`. Returns `None`
+/// once the whole card is solid (`p0 >= 1`).
+fn glass_clip_left(bounds: Bounds<Pixels>, p0: f32, scale: f32) -> Option<Pixels> {
+    if p0 >= 1. {
+        return None;
+    }
+    if p0 <= 0. {
+        return Some(bounds.left());
+    }
+    let raw = f32::from(bounds.left()) + f32::from(bounds.size.width) * p0;
+    let snapped = (raw * scale).floor() / scale;
+    Some(px(snapped.max(f32::from(bounds.left()))))
+}
+
+/// Linear RGBA blend from `from` to `to` at `t` (`0..=1`).
+fn blend_colour(from: Hsla, to: Hsla, t: f32) -> Hsla {
+    let t = t.clamp(0., 1.);
+    let (a, b) = (gpui::Rgba::from(from), gpui::Rgba::from(to));
+    gpui::Rgba {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: from.a + (to.a - from.a) * t,
+    }
+    .into()
+}
+
+/// Paints the composer card's frosted-glass ground (on New Chat) or its left-to-right glass-to-solid
+/// wipe (during a first-send launch), following `glass.rs`'s scene-layer invariants so shadows,
+/// blurs, fills, and rims stay in strict back-to-front order before the card's content paints.
+struct CardGround {
+    surface: CardSurface,
+    border: bool,
+    theme: Theme,
+    child: AnyElement,
+}
+
+impl Element for CardGround {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let corners = Corners::all(px(CARD_RADIUS));
+        let clear = Hsla { a: 0., ..self.theme.surface };
+        let scale = window.scale_factor();
+        let sheen = linear_gradient(
+            180.,
+            linear_color_stop(self.theme.glass_sheen, 0.),
+            linear_color_stop(Hsla { a: 0., ..self.theme.glass_sheen }, COMPOSER_SHEEN_DEPTH),
+        );
+        let sheen_band = crate::glass::top_band(bounds, f32::from(bounds.size.height) * COMPOSER_SHEEN_DEPTH, scale);
+        let highlight_band = crate::glass::top_band(bounds, CARD_RADIUS + 2., scale);
+        let highlight_shadow = [BoxShadow {
+            color: self.theme.glass_highlight,
+            offset: point(px(0.), px(1.)),
+            blur_radius: px(0.),
+            spread_radius: px(0.),
+            inset: true,
+        }];
+
+        match self.surface {
+            CardSurface::Solid => {
+                window.paint_layer(bounds, |window| {
+                    window.paint_quad(quad(bounds, corners, self.theme.surface, px(0.), clear, Default::default()));
+                });
+                if self.border {
+                    window.paint_layer(bounds, |window| {
+                        window.paint_quad(quad(bounds, corners, clear, px(1.), self.theme.border, Default::default()));
+                    });
+                }
+            }
+            CardSurface::Glass { blur } => {
+                let shadows = [BoxShadow {
+                    color: self.theme.composer_glass_shadow,
+                    offset: point(px(0.), px(COMPOSER_SHADOW_DROP)),
+                    blur_radius: px(COMPOSER_SHADOW_BLUR),
+                    spread_radius: px(-6.),
+                    inset: false,
+                }];
+                window.paint_drop_shadows(bounds, corners, &shadows);
+                window.paint_layer(bounds, |window| {
+                    if blur {
+                        window.paint_backdrop_blur(bounds, corners, px(COMPOSER_GLASS_BLUR));
+                    }
+                    window.paint_quad(quad(bounds, corners, self.theme.composer_glass, px(0.), clear, Default::default()));
+                    window.with_content_mask(Some(ContentMask { bounds: sheen_band }), |window| {
+                        window.paint_quad(quad(bounds, corners, sheen, px(0.), clear, Default::default()));
+                    });
+                });
+                window.paint_layer(bounds, |window| {
+                    window.with_content_mask(Some(ContentMask { bounds: highlight_band }), |window| {
+                        window.paint_inset_shadows(bounds, corners, &highlight_shadow);
+                    });
+                    if self.border {
+                        window.paint_quad(quad(bounds, corners, clear, px(1.), self.theme.composer_glass_edge, Default::default()));
+                    }
+                });
+            }
+            CardSurface::Solidifying { across, blur, .. } => {
+                let across = across.clamp(0., 1.);
+                let (p0, p1) = wipe_stops(across);
+                // Softly release the floating shadow as the card glides into its dock and seals.
+                let shadow_fade = (1. - across) * (1. - across);
+                if shadow_fade > 0.005 {
+                    let shadow = Hsla { a: self.theme.composer_glass_shadow.a * shadow_fade, ..self.theme.composer_glass_shadow };
+                    let shadows = [BoxShadow {
+                        color: shadow,
+                        offset: point(px(0.), px(COMPOSER_SHADOW_DROP * (1. - across))),
+                        blur_radius: px(COMPOSER_SHADOW_BLUR),
+                        spread_radius: px(-6.),
+                        inset: false,
+                    }];
+                    window.paint_drop_shadows(bounds, corners, &shadows);
+                }
+                // Glass underlay clipped to the un-solidified right side [p0..right]: its left clip
+                // edge sits under 100% opaque `theme.surface`, so the blur footprint shrinks every
+                // frame with zero visible seam.
+                if let Some(clip_left) = glass_clip_left(bounds, p0, scale) {
+                    let glass_region = Bounds::from_corners(point(clip_left, bounds.top()), bounds.bottom_right());
+                    window.paint_layer(bounds, |window| {
+                        window.with_content_mask(Some(ContentMask { bounds: glass_region }), |window| {
+                            if blur {
+                                window.paint_backdrop_blur(bounds, corners, px(COMPOSER_GLASS_BLUR));
+                            }
+                            window.paint_quad(quad(bounds, corners, self.theme.composer_glass, px(0.), clear, Default::default()));
+                            window.with_content_mask(Some(ContentMask { bounds: sheen_band }), |window| {
+                                window.paint_quad(quad(bounds, corners, sheen, px(0.), clear, Default::default()));
+                            });
+                        });
+                    });
+                    // Paint the glass specular top highlight before the solid wipe so the wipe
+                    // smoothly seals over the highlight in lockstep with the blur and sheen.
+                    window.paint_layer(bounds, |window| {
+                        window.with_content_mask(Some(ContentMask { bounds: glass_region }), |window| {
+                            window.with_content_mask(Some(ContentMask { bounds: highlight_band }), |window| {
+                                window.paint_inset_shadows(bounds, corners, &highlight_shadow);
+                            });
+                        });
+                    });
+                }
+                // Solid wipe layer: opaque `theme.surface` behind the light band (`<= p0`), fading
+                // smoothly to transparent across `[p0..p1]` directly beneath `send_glint`.
+                if p1 > 0. {
+                    let solid_wipe = linear_gradient(
+                        90.,
+                        linear_color_stop(self.theme.surface, p0),
+                        linear_color_stop(clear, p1),
+                    );
+                    window.paint_layer(bounds, |window| {
+                        window.paint_quad(quad(bounds, corners, solid_wipe, px(0.), clear, Default::default()));
+                    });
+                }
+                if self.border {
+                    let edge = blend_colour(self.theme.composer_glass_edge, self.theme.border, across);
+                    window.paint_layer(bounds, |window| {
+                        window.paint_quad(quad(bounds, corners, clear, px(1.), edge, Default::default()));
+                    });
+                }
+            }
+        }
+        self.child.paint(window, cx);
+    }
+}
+
+impl IntoElement for CardGround {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
 
 /// The send moment over the card: its rim lit in the accent, and a band of light crossing it.
-fn send_glint(moment: crate::motion::SendMoment, theme: &Theme) -> impl IntoElement {
-    let light = Hsla { a: 0.2 * moment.light, ..theme.accent };
+/// While `solidifying`, a narrow refractive core rides the center of the band right over the
+/// glass-to-solid feather so the flash reads as sealing the glass into solid.
+fn send_glint(moment: crate::motion::SendMoment, solidifying: bool, ultra_plan: bool, theme: &Theme) -> impl IntoElement {
+    let glow_alpha = if solidifying { 0.24 } else { 0.2 } * moment.light;
+    let light = Hsla { a: glow_alpha, ..theme.accent };
     let clear = Hsla { a: 0., ..light };
     let half = |from: Hsla, to: Hsla| {
-        div().flex_1().h_full().bg(gpui::linear_gradient(90., gpui::linear_color_stop(from, 0.), gpui::linear_color_stop(to, 1.)))
+        div().flex_1().h_full().bg(linear_gradient(90., linear_color_stop(from, 0.), linear_color_stop(to, 1.)))
     };
+    let (p0, _) = wipe_stops(moment.across);
+    let core_left = p0 + (SEND_GLINT_BAND - SEND_GLINT_CORE) * 0.5;
+    let core = Hsla { a: theme.composer_glint_core.a * moment.light, ..theme.composer_glint_core };
+    let core_clear = Hsla { a: 0., ..core };
     div()
         .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
+        .when(ultra_plan, |glint| glint.inset(px(1.5)))
+        .when(!ultra_plan, |glint| {
+            glint
+                .top_0()
+                .left_0()
+                .size_full()
+                .border_1()
+                .border_color(Hsla { a: theme.accent_line.a.max(0.6) * moment.light, ..theme.accent_line })
+        })
         .rounded(px(CARD_RADIUS))
-        .border_1()
-        .border_color(Hsla { a: theme.accent_line.a.max(0.6) * moment.light, ..theme.accent_line })
         .overflow_hidden()
         .child(
             div()
@@ -1369,11 +1691,24 @@ fn send_glint(moment: crate::motion::SendMoment, theme: &Theme) -> impl IntoElem
                 .top_0()
                 .h_full()
                 .w(gpui::relative(SEND_GLINT_BAND))
-                .left(gpui::relative(-SEND_GLINT_BAND + (1. + SEND_GLINT_BAND) * moment.across))
+                .left(gpui::relative(p0))
                 .flex()
                 .child(half(clear, light))
                 .child(half(light, clear)),
         )
+        .when(solidifying, |glint| {
+            glint.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .h_full()
+                    .w(gpui::relative(SEND_GLINT_CORE))
+                    .left(gpui::relative(core_left))
+                    .flex()
+                    .child(half(core_clear, core))
+                    .child(half(core, core_clear)),
+            )
+        })
 }
 const CARD_TOP: f32 = 14.;
 const CARD_GAP: f32 = 10.;
@@ -2494,13 +2829,14 @@ fn switch(on: bool, enabled: bool, theme: &Theme) -> impl IntoElement {
 /// The crew's half of a Team's model pill: the duckling, the crew's model and its effort. It
 /// slides in beside the lead's half when Team goes on. In a narrow composer it gives way before
 /// the lead's, so the model in charge stays the one most readable.
-fn crew_half(crew: CrewPill, popover: Option<gpui::AnyElement>, key: SharedString, viewport: gpui::Size<Pixels>, still: bool, theme: &Theme) -> impl IntoElement {
+fn crew_half(crew: CrewPill, popover: Option<gpui::AnyElement>, key: SharedString, viewport: gpui::Size<Pixels>, still: bool, pill_hover: Hsla, theme: &Theme) -> impl IntoElement {
     let ink = if crew.problem.is_some() { theme.warning } else { theme.text_soft };
+    let hover_ink = if crew.problem.is_some() { theme.warning } else { theme.text };
     let button = pill("crew")
         .min_w(px(MODEL_MIN))
         .gap(px(6.))
         .text_color(ink)
-        .hover(|pill| pill.bg(theme.hover).text_color(if crew.problem.is_some() { theme.warning } else { theme.text }))
+        .hover(move |pill| pill.bg(pill_hover).text_color(hover_ink))
         .tooltip(tip(match &crew.problem {
             Some(problem) => problem.to_string(),
             None => format!("Team crew: {}. Explore and General run on it; Review runs on the lead's model.", crew.model),
@@ -2709,11 +3045,14 @@ struct ModeToggle {
     mode: AgentMode,
     locked: bool,
     key: SharedString,
+    glassiness: f32,
 }
 
 impl RenderOnce for ModeToggle {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
+        let glassiness = self.glassiness.clamp(0., 1.);
+        let pill_hover = Hsla { a: theme.hover.a * (1. - 0.35 * glassiness), ..theme.hover };
         let mode = self.mode;
         let shown = window.use_keyed_state(SharedString::from(format!("mode-toggle-{}", self.key)), cx, |_, _| Shown { mode, from: mode, switches: 0 });
         let (from, switches) = shown.update(cx, |shown, _| {
@@ -2737,8 +3076,9 @@ impl RenderOnce for ModeToggle {
         };
 
         // The pill: plain for Build, the accent's wash for Plan, the prism's for Ultra Plan.
+        let build_pill = Hsla { a: theme.surface.a * (1. - 0.22 * glassiness), ..theme.surface };
         let (pill_ground, pill_line) = match mode {
-            AgentMode::Build => (theme.surface, None),
+            AgentMode::Build => (build_pill, None),
             AgentMode::Plan => (theme.accent_wash, None),
             AgentMode::UltraPlan => (Hsla { a: 0.14, ..theme.ultra }, Some(Hsla { a: 0.34, ..theme.ultra })),
         };
@@ -2822,7 +3162,7 @@ impl RenderOnce for ModeToggle {
             .when(nudge == Some(AgentMode::Build), |option| option.child(wash(Hsla { a: 0.18, ..theme.text })))
             .child(build_icon)
             .child(div().typography(Type::Small).text_color(ink(mode == AgentMode::Build)).child("Build"))
-            .when(!self.locked && mode != AgentMode::Build, |option| option.hover(|option| option.bg(theme.hover)))
+            .when(!self.locked && mode != AgentMode::Build, |option| option.hover(move |option| option.bg(pill_hover)))
             .tag("mode-build");
         let plan = option("mode-plan", if ultra { ULTRA_PLAN_WIDTH } else { PLAN_WIDTH }, plan_button_target(mode))
             .when(nudge == Some(AgentMode::Plan), |option| option.child(wash(Hsla { a: 0.26, ..theme.accent })))
@@ -2836,9 +3176,11 @@ impl RenderOnce for ModeToggle {
                     .child("Plan")
                     .into_any_element()
             })
-            .when(!self.locked && !planning, |option| option.hover(|option| option.bg(theme.hover)))
+            .when(!self.locked && !planning, |option| option.hover(move |option| option.bg(pill_hover)))
             .tag("mode-plan");
 
+        let track_bg = Hsla { a: theme.sidebar.a * (1. - 0.45 * glassiness), ..theme.sidebar };
+        let track_border = blend_colour(theme.border, theme.composer_glass_edge, glassiness);
         div()
             .id("mode-toggle")
             .flex_none()
@@ -2848,9 +3190,9 @@ impl RenderOnce for ModeToggle {
             .flex()
             .items_center()
             .rounded_full()
-            .bg(theme.sidebar)
+            .bg(track_bg)
             .border_1()
-            .border_color(theme.border)
+            .border_color(track_border)
             .tooltip(tip(tooltip))
             .child(pill)
             .child(build)
@@ -2979,5 +3321,23 @@ mod tests {
         assert_eq!(brain_swell(0.), 1.);
         assert!((brain_swell(1.) - 1.).abs() < 1e-6);
         assert!(brain_swell(0.35) > 1.1);
+    }
+
+    #[test]
+    fn the_solidify_wipe_matches_the_glint_band_from_full_glass_to_full_solid() {
+        let (p0, p1) = wipe_stops(0.);
+        assert!((p0 + SEND_GLINT_BAND).abs() < 1e-5 && p1.abs() < 1e-5, "at start: all glass ({p0}..{p1})");
+        let (p0, p1) = wipe_stops(0.5);
+        assert!(((p0 + p1) * 0.5 - 0.5).abs() < 1e-5, "at midpoint: feather centered on card ({p0}..{p1})");
+        assert!((p1 - p0 - SEND_GLINT_BAND).abs() < 1e-5);
+        let (p0, p1) = wipe_stops(1.);
+        assert!((p0 - 1.).abs() < 1e-5 && p1 > 1., "at end: all solid ({p0}..{p1})");
+
+        let bounds = Bounds::new(point(px(100.), px(200.)), gpui::size(px(680.), px(120.)));
+        assert_eq!(glass_clip_left(bounds, -0.36, 2.), Some(px(100.)));
+        let mid = glass_clip_left(bounds, 0.32, 2.).unwrap();
+        assert_eq!(f32::from(mid) * 2., (f32::from(mid) * 2.).round(), "snapped to device pixel");
+        assert!(f32::from(mid) <= 100. + 680. * 0.32, "floored under solid edge");
+        assert_eq!(glass_clip_left(bounds, 1., 2.), None, "no glass left once solid");
     }
 }

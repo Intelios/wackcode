@@ -75,7 +75,7 @@ use crate::{
     edge_fade::faded,
     glass::{GLASS_BLUR, Lit, Under, glass},
     chat::ChatSession,
-    composer::{Choice, Composer, ComposerData, CrewPill, Input, MenuData, MenuGroup, MenuItem, Meter, TeamRow, Waiting},
+    composer::{CardSurface, Choice, Composer, ComposerData, ComposerLaunch, CrewPill, Input, MenuData, MenuGroup, MenuItem, Meter, TeamRow, Waiting},
     motion,
     panes::{
         Axis, ChatPanes, Dock, Layout, PaneId, PaneKind, PaneModel, Rect,
@@ -256,9 +256,11 @@ pub struct Shell {
     side_width: f32,
     /// The last frame showed a new-chat screen, so a chat opening now may be its first send.
     was_hero: bool,
-    /// A chat's first send playing out: when it began, and how far above its dock the composer's
-    /// foot stood on the screen it came from.
-    launch: Option<(std::time::Instant, f32)>,
+    /// A chat's first send playing out: which chat launched, when it began, and how far above its
+    /// dock the composer's foot stood on the screen it came from.
+    launch: Option<LaunchRun>,
+    /// Gallery scene override: freezes a chat's first-send launch at progress `0..=1`.
+    scene_launch: Option<f32>,
     /// Window-wide click-and-drag text selection across the transcript and panes.
     text_selection: crate::select::Selection,
     /// Static scene transcript list state, so gallery renders share the same top-aligned,
@@ -266,8 +268,17 @@ pub struct Shell {
     scene_list: Option<(usize, ListState, Rc<crate::rail::Memory>)>,
 }
 
-/// How long a first send takes to land in its chat ([`Launch`]).
-const LAUNCH: std::time::Duration = std::time::Duration::from_millis(680);
+/// A live first-send launch from a new-chat screen into a chat.
+#[derive(Clone, Debug)]
+struct LaunchRun {
+    chat: SharedString,
+    at: std::time::Instant,
+    rise: f32,
+}
+
+/// How long a first send takes to land and seal from glass to solid ([`Launch`]): matched to
+/// [`motion::SEND`] so the glide-down and light-flash wipe finish as one gesture.
+const LAUNCH: std::time::Duration = motion::SEND;
 /// How far above the stage's foot the chat's composer sits (the dock's `pb`).
 const DOCK_FOOT: f32 = 18.;
 
@@ -374,6 +385,7 @@ impl Shell {
             side_width: 0.,
             was_hero: false,
             launch: None,
+            scene_launch: None,
             text_selection,
             scene_list: None,
         }
@@ -433,6 +445,7 @@ impl Shell {
             side_width: 0.,
             was_hero: false,
             launch: None,
+            scene_launch: None,
             text_selection: crate::select::Selection::new(),
             scene_list: None,
         }
@@ -492,6 +505,13 @@ impl Shell {
     /// A scene caught partway between the sidebar's normal list (`0`) and Archived view (`1`).
     pub fn with_archived_shown(mut self, shown: f32) -> Self {
         self.scene_archived_shown = Some(shown.clamp(0., 1.));
+        self
+    }
+
+    /// A scene caught partway (`0..=1`) through a chat's first-send launch from New Chat, with the
+    /// light flash wiping the composer from frosted glass to solid surface.
+    pub fn with_launch(mut self, progress: f32) -> Self {
+        self.scene_launch = Some(progress.clamp(0., 1.));
         self
     }
 
@@ -1368,7 +1388,15 @@ impl Render for Shell {
         let still = cx.reduce_motion();
         let clear = self.clear.get_or_insert(motion::Ease::at(target));
         clear.toward(target, still);
-        let (clearness, clearing) = (clear.value(), clear.moving());
+        let (mut clearness, clearing) = (clear.value(), clear.moving());
+        if let Some(t) = self.scene_launch
+            && over_picture
+            && matches!(screen, Screen::Chat { .. })
+        {
+            // Match the live backdrop frosting cadence (450 ms) at progress `t` of LAUNCH (720 ms).
+            let fade_t = (t * LAUNCH.as_secs_f32() / 0.45).clamp(0., 1.);
+            clearness = 1. - motion::spring(fade_t);
+        }
         if clearing {
             window.request_animation_frame();
         }
@@ -1495,8 +1523,14 @@ impl Render for Shell {
 
         // A chat opening straight after its new-chat screen sent: its first send lands. Anything
         // else that opens a chat (a tab, the sidebar) just shows it.
-        let opens_chat = matches!(screen, Screen::Chat { .. });
-        if opens_chat && self.was_hero && !cx.reduce_motion() {
+        let chat_key = match &screen {
+            Screen::Chat { composer, .. } => Some(composer.key.clone()),
+            _ => None,
+        };
+        if let Some(chat) = &chat_key
+            && self.was_hero
+            && !cx.reduce_motion()
+        {
             let sent = match &self.source {
                 // Setting the chat up can take a moment, so the send counts for a while.
                 Source::Live(app) => app.read(cx).sent_at.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(2)),
@@ -1504,18 +1538,28 @@ impl Render for Shell {
             };
             let feet = (HERO_COMPOSER_FOOT.with(|foot| foot.get()), BODY_FOOT.with(|foot| foot.get()));
             if let (true, (Some(composer), Some(body))) = (sent, feet) {
-                self.launch = Some((std::time::Instant::now(), (body - composer - DOCK_FOOT).max(0.)));
+                self.launch = Some(LaunchRun { chat: chat.clone(), at: std::time::Instant::now(), rise: (body - composer - DOCK_FOOT).max(0.) });
             }
         }
         self.was_hero = matches!(screen, Screen::NewChat { .. } | Screen::ChatHero { .. });
-        let launch = self.launch.filter(|_| opens_chat).and_then(|(at, rise)| {
-            let t = at.elapsed().as_secs_f32() / LAUNCH.as_secs_f32();
-            (t < 1.).then_some(Launch { t, rise })
-        });
-        match launch {
-            Some(_) => window.request_animation_frame(),
-            None => self.launch = None,
-        }
+        let launch = match (self.scene_launch, &chat_key) {
+            (Some(t), Some(_)) => Some(Launch { t, rise: 150. }),
+            (None, Some(chat)) => {
+                let active = self.launch.as_ref().filter(|run| &run.chat == chat).and_then(|run| {
+                    let t = run.at.elapsed().as_secs_f32() / LAUNCH.as_secs_f32();
+                    (t < 1.).then_some(Launch { t, rise: run.rise })
+                });
+                match active {
+                    Some(_) => window.request_animation_frame(),
+                    None => self.launch = None,
+                }
+                active
+            }
+            _ => {
+                self.launch = None;
+                None
+            }
+        };
 
         // A screen arrives as it is opened; a chat does not, so switching tabs never moves text.
         let arrive = |id: String, body: gpui::AnyElement| {
@@ -1535,21 +1579,32 @@ impl Render for Shell {
                 let ground = (clearness > 0.).then_some(Hsla { a: theme.cover(), ..theme.window });
                 (div(), arrive("arrive-welcome".into(), welcome(notice, unconfigured, ground, &theme).into_any_element()))
             }
-            Screen::NewChat { project, composer, notice } => {
+            Screen::NewChat { project, mut composer, notice } => {
                 let id = format!("arrive-new-chat-{}", project.path);
                 let ground = (clearness > 0.).then_some(Hsla { a: theme.cover(), ..theme.window });
+                composer.surface = CardSurface::Glass { blur: over_picture };
+                composer.sent_at = None;
                 let body = new_chat(project, composer, &strip, viewport, notice, ground, &theme).into_any_element();
                 (tab_strip(&strip, &tray, &theme), arrive(id, body))
             }
-            Screen::ChatHero { greeting, ideas, composer, notice } => {
+            Screen::ChatHero { greeting, ideas, mut composer, notice } => {
                 let ground = (clearness > 0.).then_some(Hsla { a: theme.cover(), ..theme.window });
                 let still = cx.reduce_motion();
+                composer.surface = CardSurface::Glass { blur: over_picture };
+                composer.sent_at = None;
                 let body = chat_hero(greeting, ideas, composer, notice, over_picture, ground, still, &theme).into_any_element();
                 (tab_strip(&strip, &tray, &theme), arrive("arrive-chat-hero".into(), body))
             }
-            Screen::Chat { title, project, body, composer } => (
+            Screen::Chat { title, project, body, mut composer } => (
                 tab_strip(&strip, &tray, &theme),
                 {
+                    if let Some(launch) = launch {
+                        let composer_in = launch.part(0., 0.78);
+                        let tab_in = launch.part(0.32, 0.48);
+                        let moment = motion::send_moment_at(launch.t);
+                        composer.surface = CardSurface::Solidifying { across: moment.across, light: moment.light, blur: over_picture };
+                        composer.launch = Some(ComposerLaunch { settled: composer_in, tab_in });
+                    }
                     let header = chat_header(title, &project, &strip, &words.unwrap_or_default(), compact_commands, viewport, &theme).into_any_element();
                     let list_padding = TOP_FADE + DOCK_FADE;
                     // A Chat chat scrolled up from its end offers the way back.
@@ -3192,7 +3247,9 @@ fn live_view(app: &AppState, window: &Window, cx: &App) -> (SidebarData, Screen,
                     pictures_refused: app.pictures_refused_for(resolved.as_ref(), app.draft_attachments.len()).map(Into::into),
                     files_refused: crate::attachments::files_problem(&app.draft_files).map(Into::into),
                     comments: None,
-                    sent_at: app.sent_at,
+                    sent_at: None,
+                    surface: CardSurface::Solid,
+                    launch: None,
                 },
                 notice: app.notice.clone(),
             }
@@ -3240,7 +3297,9 @@ fn live_view(app: &AppState, window: &Window, cx: &App) -> (SidebarData, Screen,
                         pictures_refused: app.pictures_refused_for(resolved.as_ref(), app.draft_attachments.len()).map(Into::into),
                         files_refused: crate::attachments::files_problem(&app.draft_files).map(Into::into),
                         comments: None,
-                        sent_at: app.sent_at,
+                        sent_at: None,
+                        surface: CardSurface::Solid,
+                        launch: None,
                     },
                     notice: app.notice.clone(),
                 }
@@ -3322,6 +3381,8 @@ fn live_view(app: &AppState, window: &Window, cx: &App) -> (SidebarData, Screen,
                         state.comment_drafts.first().map(|(canvas, _)| (count, canvas.clone()))
                     },
                     sent_at: app.sent_at,
+                    surface: CardSurface::Solid,
+                    launch: None,
                 },
             }
         }
@@ -4776,18 +4837,19 @@ fn chat(
         }
     };
     // A first send landing: the header drops in, the conversation rises in a beat later, and the
-    // composer glides from where it stood down to its dock.
+    // composer glides from where it stood down to its dock while sealing from glass to solid.
     let (header_in, words_in, composer_in) = match launch {
-        Some(launch) => (launch.part(0.12, 0.6), launch.part(0.22, 0.7), launch.part(0., 0.8)),
+        Some(launch) => (launch.part(0.12, 0.6), launch.part(0.20, 0.65), launch.part(0., 0.78)),
         None => (1., 1., 1.),
     };
     let rise = launch.map_or(0., |launch| launch.rise);
+    let dock_max_w = px(NEW_CHAT_WIDTH) + (TRANSCRIPT_MAX_WIDTH + px(32.) - px(NEW_CHAT_WIDTH)) * composer_in;
     div()
         .relative()
         .size_full()
         .flex()
         .flex_col()
-        .children(veil.map(reading_veil))
+        .children(veil.map(|veil| reading_veil(Hsla { a: veil.a * words_in, ..veil })))
         .child(div().flex_none().relative().top(px(-10. * (1. - header_in))).opacity(header_in).child(header))
         // Text fades out as it scrolls under the chat's header and the composer, rather than
         // being cut off; the fade is the text's own, so a backdrop shows through untouched.
@@ -4820,7 +4882,7 @@ fn chat(
                 .child(
                     div()
                         .w_full()
-                        .max_w(TRANSCRIPT_MAX_WIDTH + px(32.))
+                        .max_w(dock_max_w)
                         // The column (question, waiting messages, composer) never takes the whole
                         // chat: what it holds scrolls inside itself instead.
                         .max_h(px((height - kept - f32::from(DOCK_FADE) - 18.).max(140.)))

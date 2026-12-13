@@ -402,14 +402,20 @@ pub struct SendMoment {
     pub light: f32,
 }
 
+/// The send moment `t` (0–1) of the way through its sweep.
+pub fn send_moment_at(t: f32) -> SendMoment {
+    let t = t.clamp(0., 1.);
+    let swell = (t * PI).sin();
+    SendMoment { lift: SEND_LIFT * swell, across: smooth(t), light: swell }
+}
+
 /// The send moment `elapsed` after a send; `None` once it is over, and always with Reduce Motion.
 pub fn send_moment(elapsed: Duration, still: bool) -> Option<SendMoment> {
     let t = elapsed.as_secs_f32() / SEND.as_secs_f32();
     if still || t >= 1. {
         return None;
     }
-    let swell = (t * PI).sin();
-    Some(SendMoment { lift: SEND_LIFT * swell, across: smooth(t), light: swell })
+    Some(send_moment_at(t))
 }
 
 /// Raises a working duck to the paddle's current step.
@@ -455,6 +461,8 @@ mod tests {
         assert!((peak.lift - SEND_LIFT).abs() < 1e-4 && (peak.light - 1.).abs() < 1e-4);
         assert_eq!(send_moment(SEND, false), None, "over, it is back in its place");
         assert_eq!(send_moment(SEND / 2, true), None, "Reduce Motion: no moment at all");
+        let end = send_moment_at(1.);
+        assert!((end.across - 1.).abs() < 1e-5 && end.light.abs() < 1e-5 && end.lift.abs() < 1e-5);
     }
 
     #[test]

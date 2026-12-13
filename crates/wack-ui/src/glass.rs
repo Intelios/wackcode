@@ -235,7 +235,7 @@ fn laid_over(top: Hsla, under: Hsla) -> Hsla {
 }
 
 /// The top `depth` points of `bounds`, its foot moved down to a whole device pixel.
-fn top_band(bounds: Bounds<Pixels>, depth: f32, scale: f32) -> Bounds<Pixels> {
+pub(crate) fn top_band(bounds: Bounds<Pixels>, depth: f32, scale: f32) -> Bounds<Pixels> {
     let top = f32::from(bounds.top());
     let foot = (((top + depth) * scale).ceil() / scale).min(f32::from(bounds.bottom()));
     Bounds::from_corners(bounds.origin, point(bounds.right(), px(foot)))

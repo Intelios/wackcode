@@ -7,7 +7,7 @@ use serde_json::json;
 use wack_core::{Event, Outcome, Usage};
 
 use crate::{
-    composer::{ComposerData, Input, Meter, Waiting},
+    composer::{CardSurface, ComposerData, Input, Meter, Waiting},
     conversation::Conversation,
     shell::ProjectInfo,
     sidebar::{ChatRow, ChatState, ProjectRow, SidebarData},
@@ -197,6 +197,8 @@ pub fn composer_empty(roomy: bool) -> ComposerData {
         files_refused: None,
         sent_at: None,
         comments: None,
+        surface: CardSurface::Solid,
+        launch: None,
     }
 }
 

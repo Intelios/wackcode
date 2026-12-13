@@ -2452,6 +2452,86 @@ pub fn all() -> Vec<Scene> {
             },
         },
         Scene {
+            name: "new-chat-solidifying",
+            description: "A chat partway through its first-send launch without a backdrop: the light flash sweeps left to right, sealing the composer from glass to solid.",
+            size: WINDOW,
+            build: |_, cx| {
+                cx.new(|_| {
+                    Shell::showing_tabs(
+                        fixtures::sidebar(Selected::Working),
+                        Screen::Chat {
+                            title: fixtures::WORKING_TITLE.into(),
+                            project: fixtures::project(),
+                            body: Body::Items(fixtures::working_turn()),
+                            composer: ComposerData {
+                                activity: Some("Working for 0s".into()),
+                                waiting: Vec::new(),
+                                ..fixtures::composer_working()
+                            },
+                        },
+                        fixtures::strip(Some(fixtures::WORKING_TITLE)),
+                    )
+                    .with_launch(0.5)
+                })
+                .into()
+            },
+        },
+        Scene {
+            name: "new-chat-solidifying-backdrop",
+            description: "A chat partway through its first-send launch over a backdrop: solid surface behind the light flash, frosted glass ahead of it.",
+            size: WINDOW,
+            build: |_, cx| {
+                let picture = over(fixtures::backdrop(wack_core::Texture::None), cx);
+                cx.new(|_| {
+                    Shell::showing_tabs(
+                        fixtures::sidebar(Selected::Working),
+                        Screen::Chat {
+                            title: fixtures::WORKING_TITLE.into(),
+                            project: fixtures::project(),
+                            body: Body::Items(fixtures::working_turn()),
+                            composer: ComposerData {
+                                activity: Some("Working for 0s".into()),
+                                waiting: Vec::new(),
+                                ..fixtures::composer_working()
+                            },
+                        },
+                        fixtures::strip(Some(fixtures::WORKING_TITLE)),
+                    )
+                    .with_backdrop(picture)
+                    .with_launch(0.5)
+                })
+                .into()
+            },
+        },
+        Scene {
+            name: "new-chat-solidifying-ultra-plan",
+            description: "An Ultra Plan chat partway through its first-send launch over a backdrop: transparent-interior prism ring around the half-solid, half-glass wipe.",
+            size: WINDOW,
+            build: |_, cx| {
+                let picture = over(fixtures::backdrop(wack_core::Texture::None), cx);
+                cx.new(|_| {
+                    Shell::showing_tabs(
+                        fixtures::sidebar(Selected::Working),
+                        Screen::Chat {
+                            title: fixtures::WORKING_TITLE.into(),
+                            project: fixtures::project(),
+                            body: Body::Items(fixtures::working_turn()),
+                            composer: ComposerData {
+                                mode: wack_core::AgentMode::UltraPlan,
+                                activity: Some("Working for 0s".into()),
+                                waiting: Vec::new(),
+                                ..fixtures::composer_working()
+                            },
+                        },
+                        fixtures::strip(Some(fixtures::WORKING_TITLE)),
+                    )
+                    .with_backdrop(picture)
+                    .with_launch(0.5)
+                })
+                .into()
+            },
+        },
+        Scene {
             name: "chat-backdrop",
             description: "A finished turn over a backdrop, at a laptop's full-screen size.",
             size: size(px(1512.), px(945.)),

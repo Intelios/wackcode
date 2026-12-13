@@ -237,6 +237,15 @@ pub struct Theme {
     /// A soft band of the window's colour behind the transcript's column over a picture, so the
     /// reading line sits on calmer glass than the stage around it.
     pub reading_veil: Hsla,
+    /// The new-chat composer's translucent glass fill: `surface` at a glass alpha, thin enough
+    /// to show the backdrop (or window) through while keeping every ink step readable.
+    pub composer_glass: Hsla,
+    /// The one-point rim round the glassy new-chat composer.
+    pub composer_glass_edge: Hsla,
+    /// The soft floating shadow beneath the glassy new-chat composer.
+    pub composer_glass_shadow: Hsla,
+    /// The bright refractive core inside the light flash that seals glass to solid on first send.
+    pub composer_glint_core: Hsla,
 }
 
 impl Global for Theme {}
@@ -249,6 +258,10 @@ const GLASS_TONE_DARK: f64 = 0.24;
 /// How much of the window's colour the reading veil lays over the stage's glass.
 const READING_VEIL_DARK: f32 = 0.36;
 const READING_VEIL_LIGHT: f32 = 0.4;
+/// How opaque the glassy new-chat composer is with no backdrop picture behind it: translucent
+/// enough to feel airy over the window and visibly firm up as the send flash sweeps across it.
+const COMPOSER_GLASS_PLAIN_DARK: f32 = 0.54;
+const COMPOSER_GLASS_PLAIN_LIGHT: f32 = 0.62;
 const GLASS_TONE_LIGHT: f64 = 0.14;
 /// How much more of the theme's hue the surfaces carry than ink does, so a theme colours the
 /// whole app while text stays neutral enough to read.
@@ -435,6 +448,21 @@ impl Theme {
         } else {
             (white(0.42), white(0.85), shade(0.1, 0.3), shade(0.2, 0.3))
         };
+        let surface_srgb = surface(&ramp.surface).to_srgb();
+        let composer_glass_alpha = match input.ground {
+            Some(ground) => {
+                let base = cover_of(veil, glass);
+                composer_cover(ground, ramp, surface_srgb, lift, base, dark, &neutral) as f32
+            }
+            None => if dark { COMPOSER_GLASS_PLAIN_DARK } else { COMPOSER_GLASS_PLAIN_LIGHT },
+        };
+        let composer_glass = Hsla { a: composer_glass_alpha, ..to_hsla(surface_srgb) };
+        let (composer_glass_edge, composer_glass_shadow, composer_glint_core) = match (dark, input.ground.is_some()) {
+            (true, true) => (white(0.14), shade(0.42, 0.), white(0.14)),
+            (true, false) => (white(0.10), shade(0.26, 0.), white(0.12)),
+            (false, true) => (shade(0.14, 0.3), shade(0.16, 0.3), white(0.45)),
+            (false, false) => (shade(0.12, 0.3), shade(0.09, 0.3), white(0.36)),
+        };
 
         // ANSI: six hues at a fixed lightness, and four tinted greys for black and white.
         let ansi_hue = |hue: f64, bright: bool| {
@@ -514,6 +542,10 @@ impl Theme {
             glass_edge,
             glass_shadow,
             reading_veil: Hsla { a: if dark { READING_VEIL_DARK } else { READING_VEIL_LIGHT }, ..to_hsla(window) },
+            composer_glass,
+            composer_glass_edge,
+            composer_glass_shadow,
+            composer_glint_core,
             input,
         }
     }
@@ -741,6 +773,38 @@ fn over_picture(ground: Ground, ramp: &Ramp, window: Srgb, dark: bool, neutral: 
     (least(0., MAX_LIFT, &|lift| reads(lift, cover)), cover)
 }
 
+/// The least opacity at least `base` at which every already-lifted ink step still clears its
+/// floor when drawn on `surface` over the clear picture's worst shade. In light mode `surface` is
+/// brighter than `window` so `base` always suffices; in dark mode a very bright picture may add a
+/// couple of points of opacity so placeholder ink stays legible on the glassy composer.
+#[allow(clippy::too_many_arguments)]
+fn composer_cover(
+    ground: Ground,
+    ramp: &Ramp,
+    surface: Srgb,
+    lift: f64,
+    base: f64,
+    dark: bool,
+    neutral: &dyn Fn(&Step) -> Lch,
+) -> f64 {
+    let steps = [&ramp.text, &ramp.text_body, &ramp.text_soft, &ramp.text_dim, &ramp.text_faint];
+    let floors = picture_floors(steps.map(|step| neutral(step).to_srgb()), surface);
+    let lifted_inks = steps.map(|step| neutral(&lifted(step, lift, dark)).to_srgb());
+    let reads = |alpha: f64| {
+        let behind = worst_ground(ground, surface, alpha, dark);
+        lifted_inks.iter().zip(floors).all(|(ink, floor)| contrast(*ink, behind) >= floor)
+    };
+    if reads(base) {
+        return base;
+    }
+    let (mut low, mut high) = (base, 1.);
+    for _ in 0..24 {
+        let middle = (low + high) / 2.;
+        if reads(middle) { high = middle } else { low = middle }
+    }
+    high
+}
+
 /// The user's choices the theme is derived from (Settings › Appearance), kept so a change of the
 /// system's appearance can be followed without asking the store.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -890,6 +954,13 @@ mod tests {
                     for (index, (ink, floor)) in inks.iter().zip(floors).enumerate() {
                         let ratio = contrast(srgb(*ink), behind);
                         assert!(ratio >= floor - 0.05, "ink {index} is {ratio:.2} in {label}");
+                    }
+                    // The glassy composer holds the same readability floors over the clear picture.
+                    let composer_behind = worst_ground(ground, srgb(theme.surface), theme.composer_glass.a as f64, dark);
+                    let composer_floors = picture_floors(plain.map(srgb), srgb(base.surface));
+                    for (index, (ink, floor)) in inks.iter().zip(composer_floors).enumerate() {
+                        let ratio = contrast(srgb(*ink), composer_behind);
+                        assert!(ratio >= floor - 0.05, "composer glass ink {index} is {ratio:.2} in {label}");
                     }
                     let lightness: Vec<f64> = inks.iter().map(|ink| srgb(*ink).to_lch().l).collect();
                     assert!(

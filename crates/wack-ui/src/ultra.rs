@@ -16,8 +16,8 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, BoxShadow, Bounds, ContentMask, ElementId, HighlightStyle, Hsla, Pixels, SharedString, StyledText, TextAlign,
-    TextRun, Window, canvas, div, fill, font, linear_color_stop, linear_gradient, point, prelude::*, px, size,
+    App, BoxShadow, Bounds, ContentMask, Corners, ElementId, HighlightStyle, Hsla, Pixels, SharedString, StyledText, TextAlign,
+    TextRun, Window, canvas, div, font, point, prelude::*, px, quad,
 };
 
 use crate::{
@@ -29,37 +29,63 @@ use crate::{
 
 /// How thick the prism's edge is, in points.
 const EDGE: f32 = 1.5;
+/// How many horizontal slices paint the prism's rounded border ring: fine enough that adjacent
+/// slices read as a continuous gradient without filling the interior behind a glassy card.
+const PRISM_SLICES: usize = 48;
+
+/// Splits `bounds` horizontally into `count` non-overlapping bands on whole device pixels, paired
+/// with each band's position (`0..1`) along the prism.
+fn prism_slices(bounds: Bounds<Pixels>, count: usize, scale: f32) -> Vec<(Bounds<Pixels>, f32)> {
+    let count = count.max(1);
+    let left = f32::from(bounds.left());
+    let width = f32::from(bounds.size.width).max(0.);
+    let snap = |value: f32| px((value * scale).round() / scale);
+    let mut out = Vec::with_capacity(count);
+    for index in 0..count {
+        let x0 = if index == 0 { bounds.left() } else { snap(left + width * index as f32 / count as f32) };
+        let x1 = if index + 1 == count { bounds.right() } else { snap(left + width * (index + 1) as f32 / count as f32) };
+        if x1 > x0 {
+            let slice = Bounds::from_corners(point(x0, bounds.top()), point(x1, bounds.bottom()));
+            let along = (index as f32 + 0.5) / count as f32;
+            out.push((slice, along));
+        }
+    }
+    out
+}
 
 /// `child` (a card rounded by `radius`) inside a hairline of the prism, cyan to peach from left to
-/// right, glowing faintly: Ultra Plan's composer. GPUI's gradients have two stops, so the edge is
-/// painted in slices, one between each pair of the prism's stops, each clipped to its share of
-/// the width. It never moves, so Reduce Motion has nothing to stop.
-pub fn prism_edge(radius: f32, child: impl IntoElement, theme: &Theme) -> gpui::Div {
-    let stops = theme.ultra_spectrum;
+/// right, glowing faintly: Ultra Plan's composer. The prism is painted after `child` as a
+/// border-only ring in clipped slices so a translucent glassy card shows the backdrop cleanly
+/// through its middle rather than painting a solid gradient behind it. `glassiness` (`0..=1`)
+/// softens the outer glow while the card is glass. It never moves, so Reduce Motion has nothing
+/// to stop.
+pub fn prism_edge(radius: f32, glassiness: f32, child: impl IntoElement, theme: &Theme) -> gpui::Div {
     let outer = radius + EDGE;
+    let glow_alpha = 0.22 - 0.10 * glassiness.clamp(0., 1.);
+    let theme = theme.clone();
     div()
         .relative()
         .p(px(EDGE))
         .rounded(px(outer))
         .shadow(vec![BoxShadow {
-            color: Hsla { a: 0.22, ..theme.ultra },
+            color: Hsla { a: glow_alpha, ..theme.ultra },
             offset: point(px(0.), px(0.)),
             blur_radius: px(28.),
             spread_radius: px(0.),
             inset: false,
         }])
+        .child(child)
         .child(
             canvas(
                 |_, _, _| {},
                 move |bounds: Bounds<Pixels>, _, window: &mut Window, _| {
-                    let spans = stops.len() - 1;
-                    let width = bounds.size.width / spans as f32;
-                    for span in 0..spans {
-                        let slice = Bounds::new(point(bounds.origin.x + width * span as f32, bounds.origin.y), size(width, bounds.size.height));
-                        let (from, to) = (span as f32 / spans as f32, (span + 1) as f32 / spans as f32);
-                        let gradient = linear_gradient(90., linear_color_stop(stops[span], from), linear_color_stop(stops[span + 1], to));
+                    let corners = Corners::all(px(outer));
+                    let clear = Hsla { a: 0., ..theme.ultra };
+                    let scale = window.scale_factor();
+                    for (slice, along) in prism_slices(bounds, PRISM_SLICES, scale) {
+                        let colour = theme.ultra_at(along);
                         window.with_content_mask(Some(ContentMask { bounds: slice }), |window| {
-                            window.paint_quad(fill(bounds, gradient).corner_radii(px(outer)));
+                            window.paint_quad(quad(bounds, corners, clear, px(EDGE), colour, Default::default()));
                         });
                     }
                 },
@@ -69,7 +95,6 @@ pub fn prism_edge(radius: f32, child: impl IntoElement, theme: &Theme) -> gpui::
             .top_0()
             .size_full(),
         )
-        .child(child)
 }
 
 // ── The mark ──────────────────────────────────────────
@@ -772,5 +797,23 @@ mod tests {
         let cells = field_frame(ENTRANCE_MS, 20, &noise, 1, false);
         let rank = |glyph: char| GLYPHS.iter().position(|candidate| *candidate == glyph).unwrap_or(0);
         assert!(rank(cells[19].glyph) > rank(cells[0].glyph));
+    }
+
+    #[test]
+    fn prism_slices_tile_the_width_on_device_pixels() {
+        let bounds = Bounds::new(point(px(12.5), px(40.)), gpui::size(px(683.), px(130.)));
+        let slices = prism_slices(bounds, PRISM_SLICES, 2.);
+        assert_eq!(slices.len(), PRISM_SLICES);
+        assert_eq!(slices.first().unwrap().0.left(), bounds.left());
+        assert_eq!(slices.last().unwrap().0.right(), bounds.right());
+        for pair in slices.windows(2) {
+            assert_eq!(pair[0].0.right(), pair[1].0.left(), "contiguous with no gap or overlap");
+            assert!(pair[0].1 < pair[1].1);
+        }
+        for (slice, _) in &slices[1..slices.len() - 1] {
+            for edge in [slice.left(), slice.right()] {
+                assert_eq!(f32::from(edge) * 2., (f32::from(edge) * 2.).round(), "aligned to 2x pixel grid");
+            }
+        }
     }
 }

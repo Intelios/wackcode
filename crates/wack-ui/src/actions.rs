@@ -65,6 +65,8 @@ actions!(
         ToggleBrowserPane,
         /// Show the Canvas pane: the chat's canvases.
         ToggleCanvasPane,
+        /// Show the Plan pane: the chat's proposed, approved, or revised plans (⌘⇧P).
+        TogglePlanPane,
         /// The Canvas pane's Comment tool, on or off.
         CanvasComment,
         /// The Canvas pane: show the whole board.
@@ -1356,6 +1358,20 @@ pub struct ShowCanvas {
     pub artboards: Vec<String>,
 }
 
+/// Opens the Plan pane in the right dock and selects a specific plan revision.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = wackcode, no_json)]
+pub struct ShowPlan {
+    pub id: crate::conversation::PlanDocId,
+}
+
+/// Writes a specific plan revision (from the Plan pane header) to `PLAN.md` in the project folder.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = wackcode, no_json)]
+pub struct SavePlanDoc {
+    pub id: crate::conversation::PlanDocId,
+}
+
 const CONTEXT: &str = "Shell";
 /// The key context of a form whose fields Tab moves between.
 pub const FORM_CONTEXT: &str = "Form";
@@ -1382,6 +1398,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-shift-a", ToggleAgentsPane, Some(CONTEXT)),
         KeyBinding::new("cmd-shift-b", ToggleBrowserPane, Some(CONTEXT)),
         KeyBinding::new("cmd-shift-k", ToggleCanvasPane, Some(CONTEXT)),
+        KeyBinding::new("cmd-shift-p", TogglePlanPane, Some(CONTEXT)),
         KeyBinding::new("shift-1", CanvasFit, Some(CANVAS_CONTEXT)),
         KeyBinding::new("shift-!", CanvasFit, Some(CANVAS_CONTEXT)),
         KeyBinding::new("shift-2", CanvasZoomSelection, Some(CANVAS_CONTEXT)),

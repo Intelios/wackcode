@@ -841,7 +841,7 @@ pub fn item(item: &Item, previous: Option<&Item>, theme: &Theme, handlers: &Hand
                 reply_inked(key, blocks, images, 0., theme, handlers).into_any_element()
             }
         },
-        Item::Plan(card) => crate::plan_card::plan_card(card, theme, handlers).into_any_element(),
+        Item::Plan(card) => crate::plan_card::plan_card(card, theme).into_any_element(),
         Item::Changes(card) => crate::changes_card::view(card, theme, handlers).into_any_element(),
         Item::Suggestions(tray) => crate::suggestion::tray(tray, theme, handlers).into_any_element(),
         Item::Canvas(card) => crate::canvas_card::view(card, theme).into_any_element(),
@@ -2200,13 +2200,22 @@ fn block_view(
                 row.into_any_element()
             }
         }
-        Block::Heading(_, spans) => {
-            // Every level of a reply's heading stands above its words; the work log's stay quiet.
-            let kind = if prose.kind == Type::Reply { Type::ReplyHeading } else { Type::StepStrong };
+        Block::Heading(level, spans) => {
+            // Document headings step clearly from H1 to H3+; work-log headings stay quiet.
+            let (kind, top_pad, colour) = if prose.kind == Type::Reply {
+                match *level {
+                    1 => (Type::ReplyTitle, 6., prose.strong),
+                    2 => (Type::ReplyHeading, 12., prose.strong),
+                    3 => (Type::ReplySubheading, 6., prose.strong),
+                    _ => (Type::StepStrong, 4., theme.text_soft),
+                }
+            } else {
+                (Type::StepStrong, 2., prose.strong)
+            };
             div()
-                .pt(px(if prose.kind == Type::Reply { 6. } else { 2. }))
+                .pt(px(top_pad))
                 .typography(kind)
-                .text_color(prose.strong)
+                .text_color(colour)
                 .child(rich(spans, fresh, kind, prose, Join::Paragraph, theme, handlers))
                 .into_any_element()
         }
@@ -2251,30 +2260,7 @@ fn block_view(
             quote.into_any_element()
         }
         Block::Rule => div().h(px(1.)).my(px(6.)).bg(theme.border).into_any_element(),
-        Block::Table { header, rows } => {
-            let row = |cells: &Vec<Vec<Span>>, strong: bool| {
-                let mut line = div().flex().border_b_1().border_color(theme.border);
-                for (index, cell) in cells.iter().enumerate() {
-                    let join = if index + 1 < cells.len() { Join::Cell } else { Join::Line };
-                    line = line.child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .px(px(8.))
-                            .py(px(5.))
-                            .typography(if strong { Type::StepStrong } else { Type::Step })
-                            .text_color(if strong { theme.text } else { theme.text_body })
-                            .child(rich(cell, 0., if strong { Type::StepStrong } else { Type::Step }, Prose::reply(theme), join, theme, handlers)),
-                    );
-                }
-                line
-            };
-            let mut table = div().flex().flex_col().child(row(header, true));
-            for cells in rows {
-                table = table.child(row(cells, false));
-            }
-            table.into_any_element()
-        }
+        Block::Table { alignments, header, rows } => table_block(key, alignments, header, rows, theme, handlers).into_any_element(),
     }
 }
 
@@ -2347,6 +2333,172 @@ fn rich(spans: &[Span], fresh: f32, kind: Type, prose: Prose, join: Join, theme:
         selectable = selectable.with_links(links, handlers.open_link.clone());
     }
     selectable.into_any_element()
+}
+
+/// Computed column layout for a Markdown table: proportional shares summing to 1.0 and the total
+/// minimum width below which the table scrolls horizontally rather than crushing columns.
+#[derive(Clone, Debug, PartialEq)]
+struct TableLayout {
+    shares: Vec<f32>,
+    min_width: f32,
+}
+
+/// Estimated single-line pixel width of a table cell's spans at `Type::Step` (14pt): monospace
+/// inline code is wider per glyph and carries pill padding.
+fn cell_visual_width(spans: &[Span]) -> f32 {
+    let mut width = 0.0_f32;
+    for span in spans {
+        let len = span.text.chars().count() as f32;
+        if span.code && !span.text.trim().is_empty() {
+            width += len * 9.2 + 20.0;
+        } else if span.bold {
+            width += len * 8.0;
+        } else {
+            width += len * 7.4;
+        }
+    }
+    width
+}
+
+/// Estimated pixel width of the longest unbreakable word/code identifier in a cell, capped so
+/// very long URLs still wrap.
+fn cell_token_width(spans: &[Span]) -> f32 {
+    let mut longest = 0.0_f32;
+    for span in spans {
+        let grounded = span.code && !span.text.trim().is_empty();
+        let char_w = if grounded { 9.2 } else { 7.4 };
+        let pad = if grounded { 20.0 } else { 0.0 };
+        for token in span.text.split_whitespace() {
+            let w = token.chars().count() as f32 * char_w + pad;
+            longest = longest.max(w);
+        }
+    }
+    longest.min(240.0)
+}
+
+fn table_layout(header: &[Vec<Span>], rows: &[Vec<Vec<Span>>]) -> TableLayout {
+    let count = header.len().max(rows.iter().map(Vec::len).max().unwrap_or(0));
+    if count == 0 {
+        return TableLayout { shares: Vec::new(), min_width: 0. };
+    }
+    const CELL_PAD: f32 = 26.;
+    let mut weights = vec![0.0_f32; count];
+    let mut floors = vec![0.0_f32; count];
+    for col in 0..count {
+        // Medium-weight column headers get extra room so single-word headers never break mid-word.
+        let head_w = header.get(col).map_or(0.0, |cell| cell_visual_width(cell) * 1.18) + CELL_PAD;
+        let head_token_w = header.get(col).map_or(0.0, |cell| cell_token_width(cell) * 1.18) + CELL_PAD;
+        let mut cell_ws: Vec<f32> = rows
+            .iter()
+            .filter_map(|row| row.get(col))
+            .map(|cell| cell_visual_width(cell) + CELL_PAD)
+            .collect();
+        cell_ws.sort_by(f32::total_cmp);
+        let max_token_w = rows
+            .iter()
+            .filter_map(|row| row.get(col))
+            .map(|cell| cell_token_width(cell) + CELL_PAD)
+            .fold(head_token_w, f32::max);
+        let typical = if cell_ws.is_empty() {
+            head_w
+        } else {
+            let idx = (cell_ws.len() - 1) * 85 / 100;
+            cell_ws[idx].max(head_w)
+        };
+        let prose_cap = typical.clamp(62., 280.);
+        weights[col] = prose_cap.max(max_token_w);
+        floors[col] = head_w.max(max_token_w.min(200.)).clamp(62., 210.);
+    }
+    let total_weight: f32 = weights.iter().sum::<f32>().max(1.);
+    let shares: Vec<f32> = weights.iter().map(|w| w / total_weight).collect();
+    let needed = shares
+        .iter()
+        .zip(&floors)
+        .map(|(share, floor)| if *share > 0.001 { floor / share } else { *floor })
+        .fold(0.0_f32, f32::max);
+    let min_width = needed.min(floors.iter().sum::<f32>() * 1.15).round();
+    TableLayout { shares, min_width }
+}
+
+/// Framed Markdown table shared by replies and the Plan side pane: tinted header row, proportional
+/// column widths, column alignment, subtle hairlines, and horizontal scroll for wide tables.
+fn table_block(
+    key: &str,
+    alignments: &[markdown::Align],
+    header: &[Vec<Span>],
+    rows: &[Vec<Vec<Span>>],
+    theme: &Theme,
+    handlers: &Handlers,
+) -> impl IntoElement {
+    let layout = table_layout(header, rows);
+    let count = layout.shares.len();
+    let col_edge = Hsla { a: 0.45, ..theme.border };
+    let head_ground = Hsla { a: 0.72, ..theme.hover };
+    let alt_ground = Hsla { a: 0.28, ..theme.hover };
+    let empty: Vec<Span> = Vec::new();
+
+    let render_row = |cells: &[Vec<Span>], strong: bool, tinted: Option<Hsla>, bottom_border: Option<Hsla>| {
+        let mut line = div()
+            .w_full()
+            .flex()
+            .items_stretch()
+            .when_some(tinted, |line, ground| line.bg(ground))
+            .when_some(bottom_border, |line, edge| line.border_b_1().border_color(edge));
+        let kind = if strong { Type::StepStrong } else { Type::Step };
+        let ink = if strong { theme.text } else { theme.text_body };
+        for index in 0..count {
+            let cell = cells.get(index).unwrap_or(&empty);
+            let join = if index + 1 < count { Join::Cell } else { Join::Line };
+            let align = alignments.get(index).copied().unwrap_or_default();
+            let last = index + 1 == count;
+            let content = rich(cell, 0., kind, Prose::reply(theme), join, theme, handlers);
+            let mut box_cell = div()
+                .min_w_0()
+                .px(px(12.))
+                .py(px(7.))
+                .flex()
+                .items_start()
+                .typography(kind)
+                .text_color(ink)
+                .when(!last, |el| el.w(relative(layout.shares[index])).flex_none().border_r_1().border_color(col_edge))
+                .when(last, |el| el.flex_1());
+            box_cell = match align {
+                markdown::Align::Left => box_cell,
+                markdown::Align::Center => box_cell.justify_center().text_center(),
+                markdown::Align::Right => box_cell.justify_end().text_right(),
+            };
+            line = line.child(box_cell.child(div().min_w_0().max_w_full().child(content)));
+        }
+        line
+    };
+
+    let mut inner = div().w_full().min_w(px(layout.min_width)).flex().flex_col();
+    if !header.is_empty() {
+        let head_border = if rows.is_empty() { None } else { Some(theme.border_strong) };
+        inner = inner.child(render_row(header, true, Some(head_ground), head_border));
+    }
+    for (row_index, cells) in rows.iter().enumerate() {
+        let last_row = row_index + 1 == rows.len();
+        let tint = (row_index % 2 == 1).then_some(alt_ground);
+        let edge = (!last_row).then_some(theme.border);
+        inner = inner.child(render_row(cells, false, tint, edge));
+    }
+
+    div()
+        .w_full()
+        .rounded(px(10.))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.surface)
+        .overflow_hidden()
+        .child(
+            div()
+                .id(SharedString::from(format!("{key}-table")))
+                .w_full()
+                .overflow_x_scroll()
+                .child(inner),
+        )
+        .tag("markdown-table")
 }
 
 /// A task list's box: ticked in the accent, open as a hairline square.
@@ -2521,5 +2673,23 @@ mod tests {
         assert_eq!(single_line(&plain), plain);
         let multiline: SharedString = "(async () => {\n  const seq = [];\r\n  window.addEventListener(\"…".into();
         assert_eq!(single_line(&multiline).as_ref(), "(async () => { const seq = []; window.addEventListener(\"…");
+    }
+
+    #[test]
+    fn table_columns_weight_short_and_long_columns_proportionally() {
+        let cell = |text: &str| vec![Span { text: text.into(), ..Span::default() }];
+        let code_cell = |text: &str| vec![Span { text: text.into(), code: true, ..Span::default() }];
+        let header = vec![cell("#"), cell("File"), cell("Description")];
+        let rows = vec![
+            vec![cell("1"), code_cell("panes/plan.rs"), cell("Dedicated side pane for reading formatted plans with revision switching.")],
+            vec![cell("2"), code_cell("plan_card.rs"), cell("Compact transcript card with summary preview and decision actions.")],
+        ];
+        let layout = table_layout(&header, &rows);
+        assert_eq!(layout.shares.len(), 3);
+        let sum: f32 = layout.shares.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-4, "shares sum to 1: {sum}");
+        assert!(layout.shares[0] < layout.shares[1], "narrow # column takes less than File");
+        assert!(layout.shares[1] < layout.shares[2], "File column takes less than Description");
+        assert!(layout.min_width >= 200. && layout.min_width <= 520., "reasonable 3-col min width: {}", layout.min_width);
     }
 }

@@ -1428,17 +1428,67 @@ pub fn question(ultra: bool) -> crate::question::QuestionData {
     }
 }
 
-const PLAN: &str = "## Keep drafts across a crash
+const PLAN_V1: &str = "# Keep drafts across a crash
 
-1. **Save as you pause.** `ChatSession` writes the composer's text to `drafts/<chat>.txt` half a second after the last key.
-2. **Restore on open.** `ChatSession::load` reads the file back into the composer, then removes it.
-3. **Clear on send.** Sending, or emptying the field, deletes the file.
-4. **Test it.** A `tempfile` test for each step, and a gallery scene with a restored draft.
+Persist unsent composer drafts to disk after a short typing pause so an unexpected quit or crash never loses a half-written prompt.
 
-Assumptions: new chats keep their draft too; nothing is written for an empty field.";
+## Storage & Lifecycle
 
-/// A planning turn that ended with a proposal awaiting review.
-pub fn plan_turn(ultra: bool, confirming_discard: bool) -> Vec<Item> {
+| Event | Location | Trigger |
+|:---|:---|---:|
+| Typing pause | `v3/drafts/<chat>.txt` | 500 ms |
+| Chat opened | `ChatSession::load` | Immediate |
+| Message sent | Delete draft file | 0 ms |
+
+## Implementation Steps
+
+1. **Save as you pause.** Debounce composer edits inside `ChatSession` and write the text to `v3/drafts/<chat>.txt`.
+2. **Restore on open.** Read any existing draft into the composer on load, then clear the file on send.
+3. **Test it.** Add `tempfile` unit tests covering save, restore, and clear.";
+
+const PLAN: &str = r#"# Keep drafts across a crash
+
+Persist unsent composer text atomically under `v3/drafts/` so an unexpected quit or crash never loses work in progress, without slowing down keystrokes.
+
+## Storage & Lifecycle
+
+| Phase | Target | Debounce | Guarantee |
+|:---|:---|---:|:---|
+| Typing pause | `v3/drafts/<chat>.txt` | 500 ms | Atomic rename |
+| Reopen chat | `ChatSession::load` | 0 ms | Restores cursor |
+| Send or clear | Unlink draft file | 0 ms | Idempotent |
+| Rewind chat | Keep existing draft | — | Unchanged |
+
+## Implementation Steps
+
+1. **Atomic writer.** Write to `<chat>.txt.tmp` with mode `0600` and rename into place so a crash mid-write never corrupts an older draft.
+2. **Debounce in `ChatSession`.** Schedule a background write 500 ms after the last edit, cancelling pending timers when new keys arrive or on send.
+3. **Restore on load.** Read any saved draft before focusing the composer; remove the file once the message is sent or emptied.
+
+### Atomic write helper
+
+```rust
+pub fn write_draft(path: &Path, text: &str) -> Result<(), String> {
+    let tmp = path.with_extension("txt.tmp");
+    std::fs::write(&tmp, text).map_err(|e| format!("Could not save draft: {e}"))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("Could not commit draft: {e}"))
+}
+```
+
+## Verification
+
+- [x] Confirm `v3/` isolation and `0600` file permissions
+- [ ] Unit tests with `tempfile` for write, restore, empty-clear, and crash-safe overwrite
+- [ ] Gallery scene verifying restored draft state across light and dark themes
+
+## Assumptions
+
+- New chats share the same mechanism under `v3/drafts/new-<id>.txt`.
+- Empty or whitespace-only composers remove any stale draft file instead of writing an empty one."#;
+
+/// A planning turn that ended with a proposal awaiting review, returning both transcript items
+/// and the chat's plan documents for the Plan side pane.
+pub fn plan_turn_with_docs(ultra: bool, confirming_discard: bool) -> (Vec<Item>, Vec<crate::conversation::PlanDoc>) {
     let mut conversation = Conversation::default();
     let now = START + 60_000;
     let mode = if ultra { "ultraplan" } else { "plan" };
@@ -1449,7 +1499,45 @@ pub fn plan_turn(ultra: bool, confirming_discard: bool) -> Vec<Item> {
     conversation.apply(&Event::State { key: "plan".into(), value: json!({ "mode": mode, "plan": PLAN }) }, now - 1_000);
     conversation.finish(&Ok(Outcome::Done), now);
     conversation.plan_view.confirming_discard = confirming_discard;
-    items(&conversation, &[], now)
+    let docs = conversation.plans();
+    (items(&conversation, &[], now), docs)
+}
+
+/// A planning turn that ended with a proposal awaiting review.
+pub fn plan_turn(ultra: bool, confirming_discard: bool) -> Vec<Item> {
+    plan_turn_with_docs(ultra, confirming_discard).0
+}
+
+/// A multi-revision planning conversation: v1 revised, v2 approved, and Build work started with a
+/// formatted summary table in the transcript.
+pub fn plan_revisions_turn() -> (Vec<Item>, Vec<crate::conversation::PlanDoc>) {
+    let mut conversation = Conversation::default();
+    let now = START + 180_000;
+    conversation.send("Plan how drafts should survive a crash.", now - 140_000);
+    call(&mut conversation, "read-p1", "read", json!({ "path": "crates/wack-ui/src/chat.rs" }), Some(&"x\n".repeat(220)), now - 135_000);
+    call(&mut conversation, "plan-p1", "plan_mode_complete", json!({ "plan": PLAN_V1 }), Some("Plan submitted for review."), now - 120_000);
+    conversation.apply(&Event::State { key: "plan".into(), value: json!({ "mode": "plan", "plan": PLAN_V1 }) }, now - 119_000);
+    conversation.finish(&Ok(Outcome::Done), now - 118_000);
+
+    conversation.send("Make writes atomic with temp-file rename and add verification checklist.", now - 90_000);
+    conversation.apply(&Event::State { key: "plan".into(), value: json!({ "mode": "plan", "draft": PLAN_V1 }) }, now - 89_000);
+    call(&mut conversation, "plan-p2", "plan_mode_complete", json!({ "plan": PLAN }), Some("Plan submitted for review."), now - 60_000);
+    conversation.apply(&Event::State { key: "plan".into(), value: json!({ "mode": "plan", "plan": PLAN }) }, now - 59_000);
+    conversation.finish(&Ok(Outcome::Done), now - 58_000);
+
+    conversation.send("Implement the plan.", now - 30_000);
+    conversation.apply(&Event::State { key: "plan".into(), value: json!({ "mode": "build", "approved": PLAN }) }, now - 29_000);
+    call(&mut conversation, "edit-d1", "edit", json!({ "path": "crates/wack-core/src/drafts.rs" }), Some("Updated drafts.rs (+24 -2)"), now - 15_000);
+    conversation.apply(
+        &Event::Text(
+            "Added atomic draft persistence and wired `ChatSession`.\n\n| Module | Change | Status |\n|:---|:---|---:|\n| `wack-core/drafts.rs` | Atomic `0600` temp-file rename | Done |\n| `wack-ui/chat.rs` | 500 ms debounce + restore on load | Done |"
+                .into(),
+        ),
+        now - 5_000,
+    );
+    conversation.finish(&Ok(Outcome::Done), now);
+    let docs = conversation.plans();
+    (items(&conversation, &[], now), docs)
 }
 
 /// A todo list part-way through a run: one task done before it, one during it, one under way.

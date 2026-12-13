@@ -212,10 +212,26 @@ pub fn entry_items(
                 }
                 if let Some(proposal) = &turn.proposal {
                     let current = conversation.awaiting == Some(index);
+                    let total_versions = conversation
+                        .entries
+                        .iter()
+                        .filter(|entry| matches!(entry, Entry::Turn(turn) if turn.proposal.is_some()))
+                        .count();
+                    let version = conversation.entries[..=index]
+                        .iter()
+                        .filter(|entry| matches!(entry, Entry::Turn(turn) if turn.proposal.is_some()))
+                        .count();
+                    let summary = crate::plan_card::summarize(&proposal.text);
                     items.push(Item::Plan(crate::plan_card::PlanCard {
                         key: format!("plan-{index}").into(),
-                        blocks: Rc::new(markdown::parse(&proposal.text)),
+                        id: crate::conversation::PlanDocId::Turn(index),
+                        version,
+                        total_versions,
+                        title: summary.title,
+                        excerpt: summary.excerpt,
+                        sections: summary.sections,
                         ultra: proposal.ultra,
+                        status: proposal.status,
                         current,
                         confirming_discard: current && conversation.plan_view.confirming_discard,
                         notice: current.then(|| conversation.plan_view.notice.clone().map(Into::into)).flatten(),
@@ -3988,7 +4004,11 @@ mod tests {
         conversation.send("Plan it.", 1_000);
         call(&mut conversation, "r1", "read", json!({ "path": "/repo/a.rs" }), Some("x"));
         if let Some(Entry::Turn(turn)) = conversation.entries.last_mut() {
-            turn.proposal = Some(crate::conversation::Proposal { text: "1. Do it".into(), ultra: false });
+            turn.proposal = Some(crate::conversation::Proposal {
+                text: "1. Do it".into(),
+                ultra: false,
+                status: crate::conversation::ProposalStatus::AwaitingReview,
+            });
         }
         conversation.finish(&Ok(wack_core::Outcome::Done), 9_000);
         assert_eq!(shape(&shown(&conversation, &[])), ["prompt", "folded", "plan"]);

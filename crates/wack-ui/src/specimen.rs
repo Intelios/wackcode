@@ -22,7 +22,7 @@ impl Render for Specimen {
                 .flex()
                 .gap(px(56.))
                 .px(px(64.))
-                .pt(px(56.))
+                .pt(px(36.))
                 .bg(theme.window)
                 .text_color(theme.text)
                 .child(type_column(&theme))
@@ -36,7 +36,7 @@ fn type_column(theme: &Theme) -> impl IntoElement {
         div()
             .flex()
             .flex_col()
-            .gap(px(4.))
+            .gap(px(2.))
             .child(div().typography(Type::Small).text_color(theme.text_faint).child(caption))
             .child(div().typography(kind).text_color(colour).child(text))
     };
@@ -45,7 +45,7 @@ fn type_column(theme: &Theme) -> impl IntoElement {
         .flex_none()
         .flex()
         .flex_col()
-        .gap(px(20.))
+        .gap(px(8.))
         .child(
             div()
                 .flex()
@@ -70,7 +70,9 @@ fn type_column(theme: &Theme) -> impl IntoElement {
             "The SSE decoder drops the last event when a stream ends without a blank line.",
             theme.text,
         ))
+        .child(sample(Type::ReplyTitle, "ReplyTitle · SF Pro Rounded 22 semibold", "Plan side panel architecture", theme.text))
         .child(sample(Type::ReplyHeading, "ReplyHeading · SF Pro Rounded 18 semibold", "What changed", theme.text))
+        .child(sample(Type::ReplySubheading, "ReplySubheading · SF Pro Rounded 16 semibold", "Edge cases", theme.text))
         .child(sample(
             Type::Reply,
             "Reply · SF Pro Rounded 16 / 26",

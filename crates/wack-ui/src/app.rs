@@ -3248,23 +3248,44 @@ impl AppState {
 
     /// Writes the plan awaiting review to PLAN.md in the chat's project.
     pub fn save_plan(&mut self, cx: &mut Context<Self>) {
-        let Selection::Chat(id) = self.selection.clone() else {
+        self.save_plan_doc(None, cx);
+    }
+
+    /// Writes a specific plan revision (or the plan awaiting review when `id` is `None`) to
+    /// `PLAN.md` in the chat's project.
+    pub fn save_plan_doc(&mut self, id: Option<crate::conversation::PlanDocId>, cx: &mut Context<Self>) {
+        let Selection::Chat(chat_id) = self.selection.clone() else {
             return;
         };
-        let (Some(session), Some(chat)) = (self.sessions.get(&id).cloned(), self.store.chat(&id)) else {
+        let (Some(session), Some(chat)) = (self.sessions.get(&chat_id).cloned(), self.store.chat(&chat_id)) else {
             return;
         };
         let Some(project) = chat.project.as_deref().and_then(|id| self.store.project(id)).map(|project| project.path.clone()) else {
             return;
         };
-        let Some(plan) = session.read(cx).awaiting_plan() else {
+        let plan = match id {
+            Some(doc_id) => session.read(cx).plan_doc(doc_id).map(|doc| doc.markdown),
+            None => session.read(cx).awaiting_plan(),
+        };
+        let Some(plan) = plan else {
             return;
         };
         let notice = match wack_core::save_plan(&project, &plan) {
             Ok(path) => format!("Plan saved to {}", shown_path(&path)),
             Err(message) => message,
         };
-        session.update(cx, |session, cx| session.plan_notice(notice, cx));
+        let on_awaiting = id.is_none()
+            || session
+                .read(cx)
+                .plan_doc(id.unwrap())
+                .is_some_and(|doc| doc.status == crate::conversation::ProposalStatus::AwaitingReview);
+        session.update(cx, |session, cx| {
+            if on_awaiting {
+                session.plan_notice(notice, cx);
+            } else {
+                session.set_plan_pane_notice(notice, cx);
+            }
+        });
     }
 
     /// Discards the plan awaiting review; the chat returns to Build.
@@ -4297,6 +4318,15 @@ impl AppState {
                             session.update(cx, |session, cx| {
                                 session.change_layout(cx, |layout| {
                                     layout.open(crate::panes::PaneKind::Canvas);
+                                })
+                            });
+                        }
+                    }
+                    ChatEvent::PlanProposed => {
+                        if let Some(session) = app.sessions.get(&id).cloned() {
+                            session.update(cx, |session, cx| {
+                                session.change_layout(cx, |layout| {
+                                    layout.open(crate::panes::PaneKind::Plan);
                                 })
                             });
                         }

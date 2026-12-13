@@ -185,6 +185,7 @@ pub fn kind_icon(kind: PaneKind) -> Icon {
         PaneKind::Agents => Icon::Duck,
         PaneKind::Browser => Icon::Globe,
         PaneKind::Canvas => Icon::Board,
+        PaneKind::Plan => Icon::Brain,
     }
 }
 
@@ -366,6 +367,7 @@ fn stack_view(place: &StackPlace, stack: &Stack, frame: &Frame, theme: &Theme, c
                 PaneKind::Agents => "pane-tab-agents",
                 PaneKind::Browser => "pane-tab-browser",
                 PaneKind::Canvas => "pane-tab-canvas",
+                PaneKind::Plan => "pane-tab-plan",
             })
     });
     let round = |id: &'static str, icon: Icon, tip: &'static str| {
@@ -423,6 +425,7 @@ fn stack_view(place: &StackPlace, stack: &Stack, frame: &Frame, theme: &Theme, c
         Some(PaneModel::Agents(model)) => model.clone().into_any_element(),
         Some(PaneModel::Browser(model)) => model.clone().into_any_element(),
         Some(PaneModel::Canvas(model)) => model.clone().into_any_element(),
+        Some(PaneModel::Plan(model)) => model.clone().into_any_element(),
         None => div().into_any_element(),
     };
     // The pane in front arrives from the side its dock opens on.
@@ -458,6 +461,7 @@ fn pane_menu(frame: &Frame, theme: &Theme) -> impl IntoElement {
         let keys = match kind {
             PaneKind::Changes => Some("⌘⇧G"),
             PaneKind::Terminal => Some("⌃`"),
+            PaneKind::Plan => Some("⌘⇧P"),
             _ => None,
         };
         div()

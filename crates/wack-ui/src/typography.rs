@@ -14,7 +14,7 @@
 //! names below, and the plain names ("New York", "SF Mono") are not installed and silently fall
 //! back.
 //!
-//! The transcript has its own styles (`Prompt`, `Reply`, `ReplyHeading`, `WorkLine`, `Step`,
+//! The transcript has its own styles (`Prompt`, `Reply`, `ReplyTitle`, `ReplyHeading`, `ReplySubheading`, `WorkLine`, `Step`,
 //! `StepStrong`, `StepMono`, `Meta`, `Code`), a step larger than the app's chrome (the owner's pick,
 //! 2026-11-30), so reading a chat can grow without the sidebar, settings and menus growing with it.
 //! A group of steps' own line (`WorkLine`) is the reply's size, as Claude Desktop draws its
@@ -53,8 +53,12 @@ pub enum Type {
     Body,
     /// The agent's words in the transcript: replies, thoughts, notes, a plan's body.
     Reply,
-    /// Headings inside a reply.
+    /// Top-level document heading (`#`) inside a reply or plan.
+    ReplyTitle,
+    /// Major section heading (`##`) inside a reply or plan.
     ReplyHeading,
+    /// Subsection heading (`###`) inside a reply or plan.
+    ReplySubheading,
     /// A group of steps' line in the transcript: what it did ("Read 3 files and ran the tests"),
     /// what it is doing now, a thought's "Thought for 12s", an earlier turn's "Worked for 1m".
     /// The reply's size, in the face of what you operate.
@@ -111,7 +115,9 @@ impl Type {
             Type::Body => style(UI_FONT, 15., 24., FontWeight::NORMAL),
             // The transcript: each a step above the chrome's matching style below.
             Type::Reply => style(REPLY_FONT, 16., 26., FontWeight::NORMAL),
+            Type::ReplyTitle => style(REPLY_FONT, 22., 30., FontWeight::SEMIBOLD),
             Type::ReplyHeading => style(REPLY_FONT, 18., 26., FontWeight::SEMIBOLD),
+            Type::ReplySubheading => style(REPLY_FONT, 16., 24., FontWeight::SEMIBOLD),
             Type::WorkLine => style(UI_FONT, 16., 24., FontWeight::NORMAL),
             Type::Step => style(UI_FONT, 14., 20., FontWeight::NORMAL),
             Type::StepStrong => style(UI_FONT, 14., 20., FontWeight::MEDIUM),

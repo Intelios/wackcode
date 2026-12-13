@@ -310,11 +310,91 @@ pub enum TurnEnd {
     Failed(String),
 }
 
+/// Where a proposed plan stands in the chat's planning lifecycle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProposalStatus {
+    /// Submitted and waiting on the user's decision.
+    AwaitingReview,
+    /// Approved by the user and active (or carried out) in Build mode.
+    Approved,
+    /// Currently being revised in Plan or Ultra Plan mode before a replacement lands.
+    Revising,
+    /// Superseded by a newer plan revision in this chat.
+    Revised,
+    /// Abandoned by the user (Discard, or returning to Build without approving a draft).
+    Discarded,
+}
+
+impl ProposalStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AwaitingReview => "Awaiting review",
+            Self::Approved => "Approved",
+            Self::Revising => "Revising",
+            Self::Revised => "Revised",
+            Self::Discarded => "Discarded",
+        }
+    }
+}
+
+/// Identifies a plan document in a chat, linking transcript cards and the Plan side pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PlanDocId {
+    /// A proposal attached to conversation entry `index`.
+    Turn(usize),
+    /// A plan surviving in session state after its proposing turn was compacted away.
+    Saved,
+}
+
+/// One plan revision shown in the Plan side pane.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanDoc {
+    pub id: PlanDocId,
+    /// 1-based revision number in chronological order within the chat.
+    pub version: usize,
+    pub title: String,
+    pub markdown: String,
+    pub ultra: bool,
+    pub status: ProposalStatus,
+}
+
+/// Extracts a concise display title from a Markdown plan: the first `#` heading near the top
+/// (stripped of inline formatting), else the first non-empty non-rule line, else a fallback.
+pub fn plan_title(markdown: &str) -> String {
+    let heading = markdown.lines().map(str::trim).take(8).find_map(|line| {
+        let stripped = line.strip_prefix('#')?.trim_start_matches('#').trim();
+        (!stripped.is_empty()).then_some(stripped)
+    });
+    let raw = heading.or_else(|| {
+        markdown
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty() && !line.chars().all(|c| matches!(c, '-' | '=' | '*' | '_')))
+    });
+    let Some(raw) = raw else {
+        return "Implementation plan".to_string();
+    };
+    // Strip inline Markdown emphasis/code markers by parsing that single line.
+    let plain = match crate::markdown::parse(raw).into_iter().next() {
+        Some(crate::markdown::Block::Paragraph(spans) | crate::markdown::Block::Heading(_, spans)) => {
+            crate::markdown::plain_text(&spans)
+        }
+        _ => raw.to_string(),
+    };
+    let trimmed = plain.trim();
+    if trimmed.is_empty() {
+        return "Implementation plan".to_string();
+    }
+    let short: String = trimmed.chars().take(120).collect();
+    if short.len() < trimmed.len() { format!("{short}…") } else { short }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Proposal {
     pub text: String,
     /// Proposed in Ultra Plan: drawn in the prism.
     pub ultra: bool,
+    pub status: ProposalStatus,
 }
 
 /// The plan card's passing state: a Discard waiting to be confirmed, a word after Copy or Save.
@@ -668,19 +748,57 @@ impl Conversation {
                 };
                 match &state.plan {
                     Some(text) if self.plan.plan.as_ref() != Some(text) || self.awaiting.is_none() => {
+                        for entry in &mut self.entries {
+                            if let Entry::Turn(turn) = entry
+                                && let Some(proposal) = &mut turn.proposal
+                                && matches!(proposal.status, ProposalStatus::AwaitingReview | ProposalStatus::Revising)
+                            {
+                                proposal.status = ProposalStatus::Revised;
+                            }
+                        }
                         let ultra = state.mode == AgentMode::UltraPlan;
                         let index = self.entries.iter().rposition(|entry| matches!(entry, Entry::Turn(_)));
                         if let Some(index) = index
                             && let Entry::Turn(turn) = &mut self.entries[index]
                         {
-                            turn.proposal = Some(Proposal { text: text.clone(), ultra });
+                            turn.proposal = Some(Proposal {
+                                text: text.clone(),
+                                ultra,
+                                status: ProposalStatus::AwaitingReview,
+                            });
                         }
                         self.awaiting = index;
                         self.plan_view = PlanView::default();
                     }
                     Some(_) => {}
                     None => {
-                        self.awaiting = None;
+                        if let Some(index) = self.awaiting.take() {
+                            let new_turn_followed = self.entries.len() > index + 1;
+                            if let Some(Entry::Turn(turn)) = self.entries.get_mut(index)
+                                && let Some(proposal) = &mut turn.proposal
+                            {
+                                proposal.status = if state.mode == AgentMode::Build
+                                    && new_turn_followed
+                                    && state.approved.as_deref() == Some(proposal.text.as_str())
+                                {
+                                    ProposalStatus::Approved
+                                } else if state.mode.planning() {
+                                    ProposalStatus::Revising
+                                } else {
+                                    ProposalStatus::Discarded
+                                };
+                            }
+                        } else if state.mode == AgentMode::Build && state.draft.is_none() {
+                            // Returning to Build while revising abandons the draft.
+                            for entry in &mut self.entries {
+                                if let Entry::Turn(turn) = entry
+                                    && let Some(proposal) = &mut turn.proposal
+                                    && proposal.status == ProposalStatus::Revising
+                                {
+                                    proposal.status = ProposalStatus::Discarded;
+                                }
+                            }
+                        }
                         self.plan_view = PlanView::default();
                     }
                 }
@@ -699,13 +817,78 @@ impl Conversation {
         }
     }
 
-    /// The user discarded the plan: back to Build, the proposal kept but inert.
+    /// The user discarded the plan: back to Build, the proposal kept as discarded.
     pub fn discard_plan(&mut self) {
+        if let Some(index) = self.awaiting.take()
+            && let Some(Entry::Turn(turn)) = self.entries.get_mut(index)
+            && let Some(proposal) = &mut turn.proposal
+        {
+            proposal.status = ProposalStatus::Discarded;
+        }
+        for entry in &mut self.entries {
+            if let Entry::Turn(turn) = entry
+                && let Some(proposal) = &mut turn.proposal
+                && proposal.status == ProposalStatus::Revising
+            {
+                proposal.status = ProposalStatus::Discarded;
+            }
+        }
         self.plan.mode = AgentMode::Build;
         self.plan.plan = None;
         self.plan.draft = None;
-        self.awaiting = None;
         self.plan_view = PlanView::default();
+    }
+
+    /// Every plan document in this chat in chronological order, plus any active session-state plan
+    /// whose proposing turn was compacted away.
+    pub fn plans(&self) -> Vec<PlanDoc> {
+        let mut docs: Vec<PlanDoc> = Vec::new();
+        for (index, entry) in self.entries.iter().enumerate() {
+            if let Entry::Turn(turn) = entry
+                && let Some(proposal) = &turn.proposal
+            {
+                let version = docs.len() + 1;
+                docs.push(PlanDoc {
+                    id: PlanDocId::Turn(index),
+                    version,
+                    title: plan_title(&proposal.text),
+                    markdown: proposal.text.clone(),
+                    ultra: proposal.ultra,
+                    status: proposal.status,
+                });
+            }
+        }
+        // After compaction, the proposing turn may be gone while session state still holds the plan.
+        let fallback = if let Some(text) = &self.plan.plan {
+            let covered = self.awaiting.is_some()
+                && docs.iter().any(|doc| doc.status == ProposalStatus::AwaitingReview && doc.markdown == *text);
+            (!covered).then_some((text, ProposalStatus::AwaitingReview, self.plan.mode == AgentMode::UltraPlan))
+        } else if let Some(text) = &self.plan.draft {
+            let covered = docs.iter().any(|doc| doc.markdown == *text);
+            (!covered).then_some((text, ProposalStatus::Revising, self.plan.mode == AgentMode::UltraPlan))
+        } else if let Some(text) = &self.plan.approved {
+            let covered = docs.iter().any(|doc| doc.status == ProposalStatus::Approved && doc.markdown == *text);
+            (!covered).then_some((text, ProposalStatus::Approved, false))
+        } else {
+            None
+        };
+        if let Some((text, status, ultra)) = fallback {
+            let version = docs.len() + 1;
+            docs.push(PlanDoc {
+                id: PlanDocId::Saved,
+                version,
+                title: plan_title(text),
+                markdown: text.clone(),
+                ultra,
+                status,
+            });
+        }
+        docs
+    }
+
+    /// Looks up a single plan document by id.
+    pub fn plan_doc(&self, id: PlanDocId) -> Option<PlanDoc> {
+        self.plans().into_iter().find(|doc| doc.id == id)
     }
 
     /// The turn still being written to, if the last entry is one.
@@ -1202,6 +1385,69 @@ mod tests {
         assert_eq!(conversation.plan.plan, None);
         assert_eq!(conversation.plan.draft, None);
         assert_eq!(conversation.plan.approved.as_deref(), Some("Earlier plan"));
+        let plans = conversation.plans();
+        assert_eq!(plans.len(), 2, "discarded turn proposal + earlier approved plan preserved");
+        assert_eq!(plans[0].status, ProposalStatus::Discarded);
+        assert_eq!(plans[1].id, PlanDocId::Saved);
+        assert_eq!(plans[1].status, ProposalStatus::Approved);
+        assert_eq!(plans[1].markdown, "Earlier plan");
+    }
+
+    #[test]
+    fn plan_revisions_track_status_from_awaiting_to_revising_revised_and_approved() {
+        let mut conversation = Conversation::default();
+        // v1 proposed
+        conversation.send("Plan the side pane", 1);
+        conversation.apply(&plan_state("plan", Some("# Plan Side Pane\n\n## Steps\n1. Draft one")), 2);
+        conversation.finish(&Ok(Outcome::Done), 3);
+        let plans = conversation.plans();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].title, "Plan Side Pane");
+        assert_eq!(plans[0].status, ProposalStatus::AwaitingReview);
+
+        // User sends feedback in Plan mode -> v1 becomes Revising
+        conversation.send("Add a revision switcher", 4);
+        conversation.apply(&Event::State {
+            key: PLAN_STATE.into(),
+            value: json!({ "mode": "plan", "draft": "# Plan Side Pane\n\n## Steps\n1. Draft one" }),
+        }, 5);
+        assert_eq!(conversation.plans()[0].status, ProposalStatus::Revising);
+
+        // v2 proposed -> v1 becomes Revised, v2 is AwaitingReview
+        conversation.apply(&plan_state("plan", Some("# Plan Side Pane v2\n\n## Steps\n1. Add switcher")), 6);
+        conversation.finish(&Ok(Outcome::Done), 7);
+        let plans = conversation.plans();
+        assert_eq!(plans.len(), 2);
+        assert_eq!((plans[0].version, plans[0].status), (1, ProposalStatus::Revised));
+        assert_eq!((plans[1].version, plans[1].status), (2, ProposalStatus::AwaitingReview));
+
+        // User approves in Build mode -> v2 becomes Approved
+        conversation.send("Implement the plan.", 8);
+        conversation.apply(&Event::State {
+            key: PLAN_STATE.into(),
+            value: json!({ "mode": "build", "approved": "# Plan Side Pane v2\n\n## Steps\n1. Add switcher" }),
+        }, 9);
+        let plans = conversation.plans();
+        assert_eq!(plans.len(), 2);
+        assert_eq!(plans[0].status, ProposalStatus::Revised);
+        assert_eq!(plans[1].status, ProposalStatus::Approved);
+    }
+
+    #[test]
+    fn compacted_session_exposes_saved_approved_plan() {
+        let history = vec![
+            HistoryEntry::State {
+                key: PLAN_STATE.into(),
+                value: json!({ "mode": "build", "approved": "# Compacted Plan\n\nKeep going." }),
+            },
+            HistoryEntry::Message { message: Message::user("Continue"), usage: None, at: Some(10), command: None, thought_ms: None },
+        ];
+        let conversation = Conversation::from_history(&history);
+        let plans = conversation.plans();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].id, PlanDocId::Saved);
+        assert_eq!(plans[0].title, "Compacted Plan");
+        assert_eq!(plans[0].status, ProposalStatus::Approved);
     }
 
     fn assistant(blocks: Vec<Block>) -> Message {

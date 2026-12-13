@@ -1630,13 +1630,13 @@ pub fn all() -> Vec<Scene> {
         },
         Scene {
             name: "plan-card",
-            description: "A plan awaiting review in Plan mode.",
+            description: "A plan awaiting review in Plan mode beside the Plan side pane.",
             size: WINDOW,
             build: |_, cx| plan_scene(false, false, None, cx),
         },
         Scene {
             name: "plan-card-ultra",
-            description: "A plan from Ultra Plan awaiting review, over a backdrop.",
+            description: "A plan from Ultra Plan awaiting review beside the Plan side pane, over a backdrop.",
             size: WINDOW,
             build: |_, cx| {
                 let picture = over(fixtures::backdrop(wack_core::Texture::None), cx);
@@ -1645,9 +1645,21 @@ pub fn all() -> Vec<Scene> {
         },
         Scene {
             name: "plan-card-discard",
-            description: "Discard pressed: the plan card asks in its footer.",
+            description: "Discard pressed: the compact plan card asks in its footer beside the Plan side pane.",
             size: WINDOW,
             build: |_, cx| plan_scene(false, true, None, cx),
+        },
+        Scene {
+            name: "plan-revisions",
+            description: "Multi-revision plan history (v1 revised, v2 approved) beside the Plan side pane with revision switcher and formatted tables.",
+            size: WINDOW,
+            build: |_, cx| plan_revisions_scene(cx),
+        },
+        Scene {
+            name: "plan-pane-empty",
+            description: "Plan side pane opened before any plan has been created.",
+            size: WINDOW,
+            build: |_, cx| plan_empty_scene(cx),
         },
         Scene {
             name: "todo-list",
@@ -2467,7 +2479,7 @@ pub fn all() -> Vec<Scene> {
         Scene {
             name: "specimen",
             description: "Every text style and colour token in the current theme.",
-            size: size(px(1180.), px(960.)),
+            size: size(px(1180.), px(1180.)),
             build: |_, cx| cx.new(|_| Specimen).into(),
         },
         Scene {
@@ -3097,10 +3109,18 @@ pub fn all() -> Vec<Scene> {
     ]
 }
 
-/// A chat whose last run proposed a plan.
+/// A chat whose last run proposed a plan, with the Plan side pane open beside the transcript.
 fn plan_scene(ultra: bool, confirming: bool, backdrop: Option<crate::backdrop::Picture>, cx: &mut App) -> AnyView {
     let mode = if ultra { wack_core::AgentMode::UltraPlan } else { wack_core::AgentMode::Plan };
-    cx.new(|_| {
+    cx.new(|cx| {
+        let (items, docs) = fixtures::plan_turn_with_docs(ultra, confirming);
+        let selected = docs.last().map(|doc| doc.id);
+        let mut layout = Layout::default();
+        let id = layout.open(PaneKind::Plan);
+        layout.right_width = Some(580.);
+        let mut panes = ChatPanes::new(layout, "/Users/you/Documents/GitHub/wackcode".into());
+        panes.set_plans(docs.clone(), true, cx);
+        panes.insert(id, PaneModel::Plan(cx.new(|cx| crate::panes::PlanPane::fixture(docs, selected, cx))), cx);
         let composer = ComposerData {
             chat_area: false,
             archived: None,
@@ -3112,15 +3132,78 @@ fn plan_scene(ultra: bool, confirming: bool, backdrop: Option<crate::backdrop::P
             Screen::Chat {
                 title: fixtures::FINISHED_TITLE.into(),
                 project: fixtures::project(),
-                body: Body::Items(fixtures::plan_turn(ultra, confirming)),
+                body: Body::Items(items),
                 composer,
             },
             fixtures::strip(Some(fixtures::FINISHED_TITLE)),
-        );
+        )
+        .with_panes(panes, false);
         match backdrop {
             Some(picture) => shell.with_backdrop(picture),
             None => shell,
         }
+    })
+    .into()
+}
+
+/// A multi-revision plan chat: v1 revised, v2 approved, and Build work started, with the Plan
+/// side pane showing the revision switcher and full formatted plan.
+fn plan_revisions_scene(cx: &mut App) -> AnyView {
+    cx.new(|cx| {
+        let (items, docs) = fixtures::plan_revisions_turn();
+        let selected = docs.last().map(|doc| doc.id);
+        let mut layout = Layout::default();
+        let id = layout.open(PaneKind::Plan);
+        layout.right_width = Some(580.);
+        let mut panes = ChatPanes::new(layout, "/Users/you/Documents/GitHub/wackcode".into());
+        panes.set_plans(docs.clone(), true, cx);
+        panes.insert(id, PaneModel::Plan(cx.new(|cx| crate::panes::PlanPane::fixture(docs, selected, cx))), cx);
+        let composer = ComposerData {
+            chat_area: false,
+            archived: None,
+            mode: wack_core::AgentMode::Build,
+            ..fixtures::composer_after_turn(Input::Drawn {
+                text: None,
+                placeholder: crate::app::placeholder(wack_core::AgentMode::Build, false).into(),
+            })
+        };
+        Shell::showing_tabs(
+            fixtures::sidebar(Selected::Finished),
+            Screen::Chat {
+                title: fixtures::FINISHED_TITLE.into(),
+                project: fixtures::project(),
+                body: Body::Items(items),
+                composer,
+            },
+            fixtures::strip(Some(fixtures::FINISHED_TITLE)),
+        )
+        .with_panes(panes, false)
+    })
+    .into()
+}
+
+/// A chat with the Plan side pane opened manually before any plan exists.
+fn plan_empty_scene(cx: &mut App) -> AnyView {
+    cx.new(|cx| {
+        let mut layout = Layout::default();
+        let id = layout.open(PaneKind::Plan);
+        layout.right_width = Some(520.);
+        let mut panes = ChatPanes::new(layout, "/Users/you/Documents/GitHub/wackcode".into());
+        panes.insert(id, PaneModel::Plan(cx.new(|cx| crate::panes::PlanPane::fixture(Vec::new(), None, cx))), cx);
+        Shell::showing_tabs(
+            fixtures::sidebar(Selected::Finished),
+            Screen::Chat {
+                title: fixtures::FINISHED_TITLE.into(),
+                project: fixtures::project(),
+                body: Body::Items(fixtures::finished_turn()),
+                composer: fixtures::composer_after_turn(Input::Drawn {
+                    text: None,
+                    placeholder: crate::app::placeholder(wack_core::AgentMode::Build, false).into(),
+                }),
+            },
+            fixtures::strip(Some(fixtures::FINISHED_TITLE)),
+        )
+        .with_panes(panes, false)
     })
     .into()
 }

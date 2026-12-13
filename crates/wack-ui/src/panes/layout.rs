@@ -37,6 +37,8 @@ pub enum PaneKind {
     Browser,
     /// The chat's canvases: boards of the agent's mockups.
     Canvas,
+    /// The chat's implementation plan, for wide-format reading and revision switching.
+    Plan,
 }
 
 impl PaneKind {
@@ -50,12 +52,13 @@ impl PaneKind {
             PaneKind::Agents => "Agents",
             PaneKind::Browser => "Browser",
             PaneKind::Canvas => "Canvas",
+            PaneKind::Plan => "Plan",
         }
     }
 
     /// One per chat: opening it again shows the one there is.
     pub fn single(self) -> bool {
-        matches!(self, PaneKind::Changes | PaneKind::Build | PaneKind::Run | PaneKind::Tasks | PaneKind::Agents | PaneKind::Browser | PaneKind::Canvas)
+        matches!(self, PaneKind::Changes | PaneKind::Build | PaneKind::Run | PaneKind::Tasks | PaneKind::Agents | PaneKind::Browser | PaneKind::Canvas | PaneKind::Plan)
     }
 
     /// Where a new pane of this kind opens: beside the transcript, as a tab of the right dock.
@@ -695,10 +698,10 @@ pub(crate) mod tests {
                 layout.add(PaneKind::Terminal);
             }
             1 => {
-                layout.open([PaneKind::Changes, PaneKind::Build, PaneKind::Run, PaneKind::Browser, PaneKind::Canvas][random.below(5)]);
+                layout.open([PaneKind::Changes, PaneKind::Build, PaneKind::Run, PaneKind::Browser, PaneKind::Canvas, PaneKind::Plan][random.below(6)]);
             }
             2 => {
-                layout.toggle([PaneKind::Changes, PaneKind::Terminal, PaneKind::Build, PaneKind::Run, PaneKind::Browser, PaneKind::Canvas][random.below(6)]);
+                layout.toggle([PaneKind::Changes, PaneKind::Terminal, PaneKind::Build, PaneKind::Run, PaneKind::Browser, PaneKind::Canvas, PaneKind::Plan][random.below(7)]);
             }
             3 => {
                 if let Some(id) = any(random) {

@@ -8,7 +8,16 @@
 //! A reply is parsed again while it streams; an unfinished construct (an open code fence) simply
 //! parses as what it is so far.
 
-use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+
+/// A Markdown table column's horizontal alignment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Align {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Block {
@@ -19,7 +28,7 @@ pub enum Block {
     Code { language: String, text: String },
     Quote(Vec<Block>),
     Rule,
-    Table { header: Vec<Vec<Span>>, rows: Vec<Vec<Vec<Span>>> },
+    Table { alignments: Vec<Align>, header: Vec<Vec<Span>>, rows: Vec<Vec<Vec<Span>>> },
     /// Pictures of the conversation the reply shows where they were written, one or several
     /// adjacent ones. Only ever inside a reply's flow, never in a heading or a table cell.
     Pictures(Vec<PictureRef>),
@@ -62,7 +71,7 @@ enum Open {
     Item(Item, Vec<Span>),
     Quote(Vec<Block>),
     Code(String, String),
-    Table(Vec<Vec<Span>>, Vec<Vec<Vec<Span>>>, bool),
+    Table(Vec<Align>, Vec<Vec<Span>>, Vec<Vec<Vec<Span>>>, bool),
     Row(Vec<Vec<Span>>),
     Cell(Vec<Span>),
 }
@@ -106,9 +115,19 @@ pub fn parse(text: &str) -> Vec<Block> {
                     }
                     Tag::List(start) => stack.push(Open::List(start, Vec::new())),
                     Tag::Item => stack.push(Open::Item(Item::default(), Vec::new())),
-                    Tag::Table(_) => stack.push(Open::Table(Vec::new(), Vec::new(), false)),
+                    Tag::Table(alignments) => {
+                        let alignments = alignments
+                            .into_iter()
+                            .map(|align| match align {
+                                Alignment::Center => Align::Center,
+                                Alignment::Right => Align::Right,
+                                Alignment::None | Alignment::Left => Align::Left,
+                            })
+                            .collect();
+                        stack.push(Open::Table(alignments, Vec::new(), Vec::new(), false));
+                    }
                     Tag::TableHead => {
-                        if let Some(Open::Table(_, _, in_head)) = stack.last_mut() {
+                        if let Some(Open::Table(_, _, _, in_head)) = stack.last_mut() {
                             *in_head = true;
                         }
                         stack.push(Open::Row(Vec::new()));
@@ -141,7 +160,7 @@ pub fn parse(text: &str) -> Vec<Block> {
                 }
                 TagEnd::TableHead => {
                     if let Some(Open::Row(cells)) = stack.pop()
-                        && let Some(Open::Table(header, _, in_head)) = stack.last_mut()
+                        && let Some(Open::Table(_, header, _, in_head)) = stack.last_mut()
                     {
                         *header = cells;
                         *in_head = false;
@@ -149,7 +168,7 @@ pub fn parse(text: &str) -> Vec<Block> {
                 }
                 TagEnd::TableRow => {
                     if let Some(Open::Row(cells)) = stack.pop()
-                        && let Some(Open::Table(_, rows, _)) = stack.last_mut()
+                        && let Some(Open::Table(_, _, rows, _)) = stack.last_mut()
                     {
                         rows.push(cells);
                     }
@@ -187,7 +206,7 @@ pub fn parse(text: &str) -> Vec<Block> {
                                 Some(Open::Quote(blocks)) => Block::Quote(blocks),
                                 Some(Open::Code(language, text)) => Block::Code { language, text: text.trim_end_matches('\n').to_string() },
                                 Some(Open::List(start, items)) => Block::List { start, items },
-                                Some(Open::Table(header, rows, _)) => Block::Table { header, rows },
+                                Some(Open::Table(alignments, header, rows, _)) => Block::Table { alignments, header, rows },
                                 _ => continue,
                             };
                             place(&mut stack, &mut done, block);
@@ -246,7 +265,7 @@ pub fn parse(text: &str) -> Vec<Block> {
                         item.blocks.extend(paras(spans));
                         Block::List { start: None, items: vec![item] }
                     }
-                    Open::Table(header, rows, _) => Block::Table { header, rows },
+                    Open::Table(alignments, header, rows, _) => Block::Table { alignments, header, rows },
                     Open::Row(_) | Open::Cell(_) => continue,
                 };
                 place(&mut stack, &mut done, block);
@@ -254,6 +273,19 @@ pub fn parse(text: &str) -> Vec<Block> {
         }
     }
     done
+}
+
+/// Joins a slice of inline spans into plain text without formatting markers.
+pub fn plain_text(spans: &[Span]) -> String {
+    let mut out = String::new();
+    for span in spans {
+        if let Some(picture) = &span.picture {
+            out.push_str(&picture.alt);
+        } else {
+            out.push_str(&span.text);
+        }
+    }
+    out
 }
 
 fn heading_level(level: HeadingLevel) -> u8 {
@@ -420,8 +452,12 @@ mod tests {
 
     #[test]
     fn tables_quotes_rules_and_tasks() {
-        let blocks = parse("| a | b |\n|---|---|\n| 1 | 2 |\n\n> quoted\n\n---\n\n- [x] done\n- [ ] todo\n");
-        assert!(matches!(&blocks[0], Block::Table { header, rows } if header.len() == 2 && rows.len() == 1));
+        let blocks = parse("| a | b | c |\n|:---|:---:|---:|\n| 1 | 2 | 3 |\n\n> quoted\n\n---\n\n- [x] done\n- [ ] todo\n");
+        assert!(matches!(
+            &blocks[0],
+            Block::Table { alignments, header, rows }
+                if alignments == &[Align::Left, Align::Center, Align::Right] && header.len() == 3 && rows.len() == 1
+        ));
         assert!(matches!(&blocks[1], Block::Quote(inner) if inner.len() == 1));
         assert_eq!(blocks[2], Block::Rule);
         let Block::List { items, .. } = &blocks[3] else { panic!() };

@@ -17,6 +17,7 @@ pub mod changes;
 pub mod dock;
 pub mod grid;
 pub mod layout;
+pub mod plan;
 pub mod run;
 pub mod solve;
 pub mod tasks;
@@ -32,6 +33,7 @@ pub use browser::BrowserPane;
 pub use canvas::CanvasPane;
 pub use changes::ChangesPane;
 pub use layout::{Axis, Dock, Edge, Layout, Node, Pane, PaneId, PaneKind, Stack, Target};
+pub use plan::PlanPane;
 pub use run::RunPane;
 pub use solve::{Rect, Solution, solve};
 pub use tasks::TasksPane;
@@ -47,6 +49,7 @@ pub enum PaneModel {
     Agents(Entity<AgentsPane>),
     Browser(Entity<BrowserPane>),
     Canvas(Entity<CanvasPane>),
+    Plan(Entity<PlanPane>),
 }
 
 impl PaneModel {
@@ -59,6 +62,7 @@ impl PaneModel {
             PaneModel::Agents(pane) => pane.read(cx).focus.clone(),
             PaneModel::Browser(pane) => pane.read(cx).focus.clone(),
             PaneModel::Canvas(pane) => pane.read(cx).focus.clone(),
+            PaneModel::Plan(pane) => pane.read(cx).focus.clone(),
         }
     }
 }
@@ -79,6 +83,10 @@ pub struct ChatPanes {
     browser: Option<wack_browser::ChatTabs>,
     /// The chat's canvases, for its Canvas pane.
     canvases: Option<wack_canvas::Canvases>,
+    /// The chat's plans and selected revision, kept here so closing/reopening the Plan pane never
+    /// loses them.
+    plans: Vec<crate::conversation::PlanDoc>,
+    selected_plan: Option<crate::conversation::PlanDocId>,
     models: HashMap<PaneId, (PaneModel, Subscription)>,
 }
 
@@ -95,6 +103,8 @@ impl ChatPanes {
             team: None,
             browser: None,
             canvases: None,
+            plans: Vec::new(),
+            selected_plan: None,
             models: HashMap::new(),
         }
     }
@@ -137,6 +147,52 @@ impl ChatPanes {
     /// The chat's canvases, if this tree was given them.
     pub fn canvases(&self) -> Option<&wack_canvas::Canvases> {
         self.canvases.as_ref()
+    }
+
+    /// Updates the chat's plan snapshots, pushing them to any live Plan pane.
+    pub fn set_plans(&mut self, plans: Vec<crate::conversation::PlanDoc>, select_latest: bool, cx: &mut App) {
+        if select_latest {
+            self.selected_plan = plans.last().map(|doc| doc.id);
+        } else if let Some(id) = self.selected_plan
+            && !plans.iter().any(|doc| doc.id == id)
+        {
+            self.selected_plan = plans.last().map(|doc| doc.id);
+        }
+        self.plans = plans.clone();
+        for (model, _) in self.models.values() {
+            if let PaneModel::Plan(pane) = model {
+                pane.update(cx, |pane, cx| pane.sync(plans.clone(), select_latest, cx));
+            }
+        }
+    }
+
+    /// Selects a specific plan revision in the Plan pane (now and if created later).
+    pub fn show_plan(&mut self, id: crate::conversation::PlanDocId, cx: &mut App) {
+        self.selected_plan = Some(id);
+        for (model, _) in self.models.values() {
+            if let PaneModel::Plan(pane) = model {
+                pane.update(cx, |pane, cx| pane.select(id, cx));
+            }
+        }
+    }
+
+    /// Displays a transient notice (e.g. after Save PLAN.md) in any live Plan pane.
+    pub fn plan_notice(&self, notice: Option<SharedString>, cx: &mut App) {
+        for (model, _) in self.models.values() {
+            if let PaneModel::Plan(pane) = model {
+                pane.update(cx, |pane, cx| pane.set_notice(notice.clone(), cx));
+            }
+        }
+    }
+
+    /// Whether this chat has any plan proposals or an active saved plan.
+    pub fn has_plans(&self) -> bool {
+        !self.plans.is_empty()
+    }
+
+    /// Whether a plan is currently awaiting the user's review.
+    pub fn plan_awaiting(&self) -> bool {
+        self.plans.iter().any(|doc| doc.status == crate::conversation::ProposalStatus::AwaitingReview)
     }
 
     /// Redraws the Canvas pane: a canvas changed, or a picture was drawn.
@@ -299,6 +355,11 @@ impl ChatPanes {
                     let canvases = self.canvases.clone().unwrap_or_else(|| wack_canvas::Canvases::new(std::env::temp_dir().join("wackcode-no-canvas"), None));
                     PaneModel::Canvas(cx.new(|cx| CanvasPane::new(canvases, cx)))
                 }
+                PaneKind::Plan => {
+                    let plans = self.plans.clone();
+                    let selected = self.selected_plan;
+                    PaneModel::Plan(cx.new(|cx| PlanPane::new(plans, selected, cx)))
+                }
             };
             let subscription = match &model {
                 PaneModel::Changes(entity) => {
@@ -326,6 +387,10 @@ impl ChatPanes {
                     cx.observe(entity, move |owner, _, cx| on_change(owner, cx))
                 }
                 PaneModel::Canvas(entity) => {
+                    let on_change = on_change.clone();
+                    cx.observe(entity, move |owner, _, cx| on_change(owner, cx))
+                }
+                PaneModel::Plan(entity) => {
                     let on_change = on_change.clone();
                     cx.observe(entity, move |owner, _, cx| on_change(owner, cx))
                 }
@@ -375,6 +440,7 @@ impl ChatPanes {
             PaneModel::Agents(entity) => cx.observe(entity, |_, _, cx| cx.notify()),
             PaneModel::Browser(entity) => cx.observe(entity, |_, _, cx| cx.notify()),
             PaneModel::Canvas(entity) => cx.observe(entity, |_, _, cx| cx.notify()),
+            PaneModel::Plan(entity) => cx.observe(entity, |_, _, cx| cx.notify()),
         };
         self.models.insert(id, (model, subscription));
     }
@@ -418,6 +484,7 @@ impl ChatPanes {
             (PaneKind::Agents, _) => "Agents".into(),
             (PaneKind::Browser, _) => "Browser".into(),
             (PaneKind::Canvas, _) => "Canvas".into(),
+            (PaneKind::Plan, _) => "Plan".into(),
         }
     }
 

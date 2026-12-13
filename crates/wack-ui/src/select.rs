@@ -56,6 +56,7 @@ pub enum Scope {
     Agents,
     Changes,
     Tasks,
+    Plan,
     Scene,
 }
 

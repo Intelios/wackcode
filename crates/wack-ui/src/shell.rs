@@ -52,7 +52,7 @@ use crate::{
         CloseModelSuggestions, RefreshCatalog, FetchModels, TickAllFetched, AddFetchedModels, CloseFetchedModels, PickModelSuggestion, ToggleFetchedModel,
         NewChat, NewChatIn, SelectDraft, CloseDraft, NewTerminal, NewTerminalWith, TogglePaneMenu, ClosePaneMenu, HideSidePanel, ToggleSidePanel, RevealProject, OpenPaneKind, NextTab, OpenEffortMenu, OpenModelMenu, OpenSettings,
         OpenSettingsSection, PinProject, PreviousTab, RecoverFresh, RemoveConnection, RemovePicture, ShowCommandOutput, ShowPicture, ShuffleBackdrop, ToggleBackdropShuffle, ToggleModelLogos, RemoveProject, ResetDockSize,
-        PickCommand, RetryFailedTurn, RetryNow, RetryWorkspaceFiles, SelectChat, Send, Stop, StopCommand, ToggleAutoRetry, MoveToBackground, ToggleTasks, ToggleTasksPane, StopTask, ShowTask, ToggleAgentsPane, ShowTeam, ToggleBrowserPane, ToggleCanvasPane, ShowCanvas, WriteInComposer, ShowAgent, StopAgent, ShowChanges, ToggleChanges, ToggleProject, ToggleSidebar, ToggleTerminal, TriggerProjectCommand, Unqueue,
+        PickCommand, RetryFailedTurn, RetryNow, RetryWorkspaceFiles, SelectChat, Send, Stop, StopCommand, ToggleAutoRetry, MoveToBackground, ToggleTasks, ToggleTasksPane, StopTask, ShowTask, ToggleAgentsPane, ShowTeam, ToggleBrowserPane, ToggleCanvasPane, ShowCanvas, TogglePlanPane, ShowPlan, SavePlanDoc, WriteInComposer, ShowAgent, StopAgent, ShowChanges, ToggleChanges, ToggleProject, ToggleSidebar, ToggleTerminal, TriggerProjectCommand, Unqueue,
         ToggleAutoTitles, ToggleTitleModels, ChooseTitleModel, ToggleStepSummaries, ToggleSummaryModels, ChooseSummaryModel, RenameChat, RenameChatAt, CancelRename, ToggleProjectPicker, CloseProjectPicker, ChooseNewChatProject, OpenChatMenu, CloseChatMenu, ChatMenuPick, ChatPick, OpenPromptMenu, ClosePromptMenu, CopyPrompt, EditPrompt, CancelEdit, SendEdit, RewindPrompt, RetryPrompt, CancelRewind, ToggleRewindFile, ToggleRewindFiles, ConfirmRewind, UndoRewind, ToggleModelReasoning, ToggleModelRow, ToggleModelVision, AttachPictures, AttachFiles, AttachTerminalSelection, RemoveAttachment, InsertFile, RemoveFile, SteerQueued, RemoveQueued, OpenPicture, ClosePicture, StepPicture,
         StartSuggestion, DismissSuggestion, CopySuggestion, OpenChat,
         ArchiveChat, ArchiveCurrentChat, ClearSearch, RevealScratchpadFile, DeleteAllArchived, DeleteArchivedChat, ToggleArchived, UnarchiveChat,
@@ -1334,7 +1334,7 @@ impl Render for Shell {
                     let (x, y) = to_solver(f32::from(mouse.x), f32::from(mouse.y));
                     (pane, point(px(x), px(y)))
                 }),
-                addable: [PaneKind::Changes, PaneKind::Terminal, PaneKind::Tasks, PaneKind::Agents, PaneKind::Browser, PaneKind::Canvas]
+                addable: [PaneKind::Changes, PaneKind::Terminal, PaneKind::Plan, PaneKind::Tasks, PaneKind::Agents, PaneKind::Browser, PaneKind::Canvas]
                     .into_iter()
                     .filter(|&kind| self.pane_allowed(kind, cx))
                     .collect(),
@@ -2371,6 +2371,19 @@ impl Render for Shell {
                 .on_action(cx.listener(|shell, _: &ToggleAgentsPane, window, cx| shell.toggle_pane(PaneKind::Agents, window, cx)))
                 .on_action(cx.listener(|shell, _: &ToggleBrowserPane, window, cx| shell.toggle_pane(PaneKind::Browser, window, cx)))
                 .on_action(cx.listener(|shell, _: &ToggleCanvasPane, window, cx| shell.toggle_pane(PaneKind::Canvas, window, cx)))
+                .on_action(cx.listener(|shell, _: &TogglePlanPane, window, cx| shell.toggle_pane(PaneKind::Plan, window, cx)))
+                .on_action(cx.listener(|shell, action: &ShowPlan, _, cx| {
+                    if !shell.pane_allowed(PaneKind::Plan, cx) {
+                        return;
+                    }
+                    let id = action.id;
+                    shell.change_layout(cx, |layout| layout.open(PaneKind::Plan));
+                    shell.with_session(cx, |session, cx| session.panes.show_plan(id, cx));
+                }))
+                .on_action(cx.listener(|shell, action: &SavePlanDoc, _, cx| {
+                    let id = action.id;
+                    shell.with_app(cx, |app, cx| app.save_plan_doc(Some(id), cx));
+                }))
                 .on_action(cx.listener(|shell, action: &WriteInComposer, window, cx| shell.write_in_composer(&action.text, window, cx)))
                 .on_action(cx.listener(|shell, action: &ShowCanvas, _, cx| {
                     let (canvas, artboards) = (action.canvas.clone(), action.artboards.clone());
@@ -2911,6 +2924,11 @@ pub struct PaneWords {
     /// The chat has a canvas, so the Canvas word shows; and whether it is in front.
     pub has_canvas: bool,
     pub canvas: bool,
+    /// The chat has a plan (proposed, approved, or revised), so the Plan toggle shows.
+    pub has_plan: bool,
+    pub plan: bool,
+    /// A plan is currently awaiting review (shows an indicator dot when the Plan pane is hidden).
+    pub plan_awaiting: bool,
     /// A Chat chat: no project, so no Changes or Terminal, and its scratchpad instead.
     pub chat_area: bool,
     /// Some other pane shows in the side panel (Tasks, Agents…).
@@ -2931,6 +2949,9 @@ impl PaneWords {
             browser: visible.iter().any(|pane| pane.kind == PaneKind::Browser),
             has_canvas: panes.canvases().is_some_and(|canvases| !canvases.is_empty()) || panes.layout.first_of(PaneKind::Canvas).is_some(),
             canvas: visible.iter().any(|pane| pane.kind == PaneKind::Canvas),
+            has_plan: panes.has_plans() || panes.layout.first_of(PaneKind::Plan).is_some(),
+            plan: visible.iter().any(|pane| pane.kind == PaneKind::Plan),
+            plan_awaiting: panes.plan_awaiting(),
             chat_area: false,
             other_pane: panes.layout.shown(Dock::Right).is_some(),
         }
@@ -4617,6 +4638,25 @@ fn pane_toggles(words: &PaneWords, theme: &Theme) -> impl IntoElement {
         .child(toggle("toggle-browser", Icon::Globe, "Browser", None, words.browser, Box::new(ToggleBrowserPane)))
         .when(words.has_canvas, |segment| {
             segment.child(toggle("toggle-canvas", Icon::Board, "Canvas", None, words.canvas, Box::new(ToggleCanvasPane)))
+        })
+        .when(!words.chat_area && words.has_plan, |segment| {
+            let dot = words.plan_awaiting && !words.plan;
+            segment.child(
+                div()
+                    .relative()
+                    .child(toggle("toggle-plan", Icon::Brain, "Plan ⌘⇧P", None, words.plan, Box::new(TogglePlanPane)))
+                    .when(dot, |wrap| {
+                        wrap.child(
+                            div()
+                                .absolute()
+                                .top(px(3.))
+                                .right(px(4.))
+                                .size(px(5.))
+                                .rounded_full()
+                                .bg(theme.accent),
+                        )
+                    }),
+            )
         })
 }
 

@@ -96,6 +96,8 @@ pub enum ChatEvent {
     BrowserTabsChanged(Vec<wack_browser::SavedTab>),
     /// The agent started a canvas: the Canvas pane opens for it.
     AgentStartedCanvas,
+    /// A plan was submitted for review: the Plan pane opens beside the transcript.
+    PlanProposed,
     /// The agent or a sub-agent opened a tab (Settings › Browser may show the pane).
     AgentOpenedTab,
     /// The agent started a sub-agent: a Team chat's Agents pane may open on its overview.
@@ -448,6 +450,7 @@ impl ChatSession {
         };
         chat.conversation.agents = chat.agent_rows();
         chat.refresh_from(0);
+        chat.sync_plan_pane(false, cx);
         chat.panes.sync(cx, |_, cx| cx.notify());
         chat.count_changes(cx);
         chat
@@ -1001,6 +1004,7 @@ impl ChatSession {
         self.canvas_faces.clear();
         self.cache = ReplyCache::default();
         self.refresh_from(0);
+        self.sync_plan_pane(false, cx);
         follow_tail(&self.list);
         self.count_changes(cx);
         cx.notify();
@@ -1161,7 +1165,8 @@ impl ChatSession {
         }
         let now = now_millis();
         let mut from = self.conversation.entries.len().saturating_sub(1);
-        let (awaiting_before, mode_before) = (self.conversation.awaiting, self.conversation.plan.mode);
+        let (awaiting_before, plan_before) = (self.conversation.awaiting, self.conversation.plan.clone());
+        let mode_before = plan_before.mode;
         let mut finished = None;
         let mut refresh_changes = false;
         // The model is being asked again: the calls it made have all come back.
@@ -1223,13 +1228,27 @@ impl ChatSession {
         if finished.is_some() {
             from = from.min(crate::work::run_start(&self.conversation.entries));
         }
-        // A plan that stopped awaiting a decision loses its actions, wherever it is.
-        if self.conversation.awaiting != awaiting_before
-            && let Some(before) = awaiting_before
-        {
-            from = from.min(before);
+        // Any change to plan state or awaiting proposal refreshes all plan cards (so statuses and
+        // v1/v2 numbering stay in sync) and updates the Plan side pane.
+        let plan_changed = self.conversation.awaiting != awaiting_before || self.conversation.plan != plan_before;
+        let new_proposal = self.conversation.awaiting.is_some() && self.conversation.awaiting != awaiting_before;
+        if plan_changed {
+            if let Some(first_plan) = self
+                .conversation
+                .entries
+                .iter()
+                .position(|entry| matches!(entry, Entry::Turn(turn) if turn.proposal.is_some()))
+            {
+                from = from.min(first_plan);
+            }
+            if let Some(before) = awaiting_before {
+                from = from.min(before);
+            }
         }
         self.refresh_from(from);
+        if plan_changed {
+            self.sync_plan_pane(new_proposal, cx);
+        }
         self.find_settled(cx);
         if asking {
             self.pause_for_burst(cx);
@@ -1239,6 +1258,9 @@ impl ChatSession {
         self.panes.canvas_writing(writing, cx);
         if self.conversation.plan.mode != mode_before {
             cx.emit(ChatEvent::ModeChanged(self.conversation.plan.mode));
+        }
+        if new_proposal {
+            cx.emit(ChatEvent::PlanProposed);
         }
         if let Some(result) = finished {
             cx.emit(ChatEvent::Finished(result));
@@ -1378,6 +1400,17 @@ impl ChatSession {
         self.conversation.awaiting_plan().map(|proposal| proposal.text.clone())
     }
 
+    /// Looks up a plan document in this chat by id, for Save PLAN.md from the Plan pane.
+    pub fn plan_doc(&self, id: crate::conversation::PlanDocId) -> Option<crate::conversation::PlanDoc> {
+        self.conversation.plan_doc(id)
+    }
+
+    /// Pushes the conversation's plan documents to `ChatPanes` and any live Plan pane.
+    pub fn sync_plan_pane(&mut self, select_latest: bool, cx: &mut Context<Self>) {
+        let plans = self.conversation.plans();
+        self.panes.set_plans(plans, select_latest, cx);
+    }
+
     /// Puts focus back in the composer at the next frame: after the plan card is acted on.
     pub fn focus_composer(&mut self, cx: &mut Context<Self>) {
         self.focus_request = Some(self.composer.read(cx).focus_handle(cx));
@@ -1404,22 +1437,42 @@ impl ChatSession {
         self.refresh_plan_card(cx);
     }
 
-    /// A word under the plan card's buttons, after Copy or Save.
+    /// A word under the plan card's buttons (and in the Plan pane), after Copy or Save.
     pub fn plan_notice(&mut self, text: String, cx: &mut Context<Self>) {
+        self.panes.plan_notice(Some(text.clone().into()), cx);
         self.conversation.plan_view.notice = Some(text);
         self.refresh_plan_card(cx);
     }
 
-    /// Abandons the plan awaiting review and returns the chat to Build. The conversation is kept.
+    /// A word in the Plan pane's header when saving an approved or earlier revision.
+    pub fn set_plan_pane_notice(&mut self, text: String, cx: &mut Context<Self>) {
+        self.panes.plan_notice(Some(text.into()), cx);
+        cx.notify();
+    }
+
+    /// Abandons the plan awaiting review and returns the chat to Build. The conversation is kept,
+    /// and the Plan tab closes if open (leaving other right-dock tabs untouched).
     pub fn discard_plan(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         if self.running() {
             return Err("Wait for the agent to finish first.".into());
         }
         wack_core::discard_plan(&self.session_path)?;
-        let before = self.conversation.awaiting;
         self.conversation.discard_plan();
-        if let Some(index) = before {
+        let plan_entries: Vec<usize> = self
+            .conversation
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| matches!(entry, Entry::Turn(turn) if turn.proposal.is_some()).then_some(index))
+            .collect();
+        for index in plan_entries {
             self.refresh_entry(index);
+        }
+        self.sync_plan_pane(false, cx);
+        if let Some(pane_id) = self.panes.layout.first_of(PaneKind::Plan) {
+            self.change_layout(cx, |layout| {
+                layout.close(pane_id);
+            });
         }
         cx.emit(ChatEvent::ModeChanged(wack_core::AgentMode::Build));
         self.focus_composer(cx);

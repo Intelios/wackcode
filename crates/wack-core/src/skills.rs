@@ -145,6 +145,7 @@ pub fn resolve_message_in(commands: &[Command], text: &str, cwd: &Path, has_proj
         match builtin.name {
             "new" | "copy" | "init" if !args.is_empty() => return Err(format!("/{} takes nothing after it.", builtin.name)),
             "name" if args.is_empty() => return Err("Type the chat's new name after /name.".into()),
+            "swarm" if !has_project => return Err("/swarm needs a Code project.".into()),
             "canvas" if !has_canvas => return Err("/canvas needs the WackCode app with its browser engine.".into()),
             _ => {}
         }
@@ -697,7 +698,7 @@ mod tests {
         let mut reopened = Store::open(f.store.folder()).unwrap();
         reopened.set_home_override(f.home.path().to_path_buf());
         let names: Vec<String> = reopened.command_catalog().into_iter().map(|command| command.name).collect();
-        assert_eq!(names, ["compact", "init", "canvas", "new", "name"]);
+        assert_eq!(names, ["compact", "init", "canvas", "swarm", "new", "name"]);
         assert!(!reopened.skills_overview()[0].skills[0].enabled);
     }
 
@@ -723,6 +724,14 @@ mod tests {
         assert!(resolve_message(&commands, "/new now", cwd).is_err());
         assert!(resolve_message(&commands, "/name", cwd).is_err());
         assert!(resolve_message(&commands, "/nope", cwd).unwrap_err().contains("/nope"));
+        assert!(resolve_message(&commands, "/swarm", cwd).is_err());
+        assert!(resolve_message_in(&commands, "/swarm task", cwd, false, false).is_err());
+        let Outgoing::Prompt { text, command } = resolve_message(&commands, "/swarm Check both", cwd).unwrap() else { panic!() };
+        assert_eq!(text, "Check both");
+        assert!(command.is_swarm());
+        assert_eq!(command.line(), "/swarm Check both");
+        store.set_command_enabled(&builtin_key("swarm"), false).unwrap();
+        assert!(resolve_message(&store.command_catalog(), "/swarm task", cwd).is_err());
         // Without a browser engine (CLI), `/canvas` refuses cleanly.
         assert!(resolve_message(&commands, "/canvas Settings", cwd).unwrap_err().contains("browser engine"));
         // With a browser engine, `/canvas` expands with the full guide tailored to Code vs Chat.

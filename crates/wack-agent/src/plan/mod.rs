@@ -374,6 +374,7 @@ impl Feature for Plan {
             || [STOP_TASK, WAIT_FOR_TASKS].contains(&name)
             // The sub-agent tools judge for themselves: only roles that make no edits work, gated
             // as planning.
+            || crate::agents::swarm::is_tool(name)
             || [crate::agents::AGENT, crate::agents::AGENT_MESSAGE].contains(&name)
         {
             return Verdict::Allow;

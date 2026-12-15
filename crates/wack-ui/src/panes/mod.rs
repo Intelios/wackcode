@@ -77,6 +77,8 @@ pub struct ChatPanes {
     tasks: Option<Tasks>,
     /// The chat's sub-agents, for its Agents pane.
     agents: Option<Agents>,
+    // Keep board filters, scroll positions and member selection when the dock is closed.
+    agent_view: Option<Entity<AgentsPane>>,
     /// The chat's Team as its Agents pane shows it.
     team: Option<agents::TeamSource>,
     /// The chat's browser tabs, for its Browser pane.
@@ -100,6 +102,7 @@ impl ChatPanes {
             run_command: None,
             tasks: None,
             agents: None,
+            agent_view: None,
             team: None,
             browser: None,
             canvases: None,
@@ -340,11 +343,11 @@ impl ChatPanes {
                 PaneKind::Agents => {
                     let agents = self.agents.clone().unwrap_or_default();
                     let team = self.team.clone();
-                    PaneModel::Agents(cx.new(|cx| {
+                    PaneModel::Agents(self.agent_view.get_or_insert_with(|| cx.new(|cx| {
                         let mut pane = AgentsPane::new(agents, folder, cx);
                         pane.set_team_source(team, cx);
                         pane
-                    }))
+                    })).clone())
                 }
                 PaneKind::Browser => {
                     let tabs = self.browser.clone().unwrap_or_else(|| wack_browser::ChatTabs::new(None));

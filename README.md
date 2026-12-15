@@ -99,6 +99,8 @@ Turn on **Settings › Computer use** to let coding chats test and inspect nativ
 
 When a job splits cleanly, like exploring three subsystems at once or reviewing a diff with fresh eyes, the agent can spawn **Explore**, **Review**, and **General** sub-agents (or your own custom `.md` roles, plus any in `~/.claude/agents` if you switch them on). Up to six run in parallel, each with its own context window and session log.
 
+For a single job, try `/swarm Review the parser and its tests in parallel, then verify the findings`. The coordinator, workers and verifier all use the chat's selected model, even with Team enabled. Pick a small model first to keep the cost down. The **Agents** pane opens with a shared board where you can follow the conversation, inspect individual sessions and send a public message to a worker. In Build, workers share the project folder. In Plan and Ultra Plan they research the plan. The next message uses your usual settings.
+
 Turn on **Team** from the model picker to split the composer's model pill in two:
 
 - **Lead:** your chat's main model plans the approach, coordinates tasks, reviews diffs, and talks to you.

@@ -3313,3 +3313,83 @@ pub fn developer_data(expanded: bool, tab: wack_core::OverlayTab) -> crate::dev_
     }
 }
 
+/// A swarm checking the retry behaviour, including a public review correction.
+pub fn swarm(phase: wack_core::agents::swarm::Phase) -> (Vec<Item>, wack_core::agents::Agents) {
+    use wack_core::agents::{
+        Agents, Status,
+        swarm::{Board, Member, Phase, Post},
+    };
+    let now = wack_core::tasks::now_millis();
+    let live = phase == Phase::Live;
+    let mut board = Board::default();
+    board.key = "swarm:sample".into();
+    board.title = "Retry limits and date parsing".into();
+    board.task = "Fix retry timing and cover both forms of Retry-After with tests.".into();
+    board.model = "GLM-5.3-Flash".into();
+    board.phase = phase;
+    let registry = Agents::new();
+    let samples = agents_registry(&std::env::temp_dir().join("wackcode-gallery-swarm")).list();
+    for (name, brief, index) in [
+        ("coordinator", "Split the retry work and collect the evidence.", None),
+        ("verifier", "Review both changes together and run the retry suite.", Some(2)),
+        ("parser", "Support HTTP dates and integer delays in the header parser.", Some(0)),
+        ("backoff", "Enforce the ceiling for server-provided wait times.", Some(1)),
+    ] {
+        let working = live && name == "backoff";
+        let stopped = board.phase == Phase::Stopped && name == "backoff";
+        let id = index.map(|i: usize| {
+            let mut info = samples[i].clone();
+            info.role = format!("swarm:{name}");
+            info.description = brief.into();
+            info.model = board.model.clone();
+            info.status = if stopped {
+                Status::Stopped { by: wack_core::agents::StoppedBy::User }
+            } else if working {
+                Status::Running
+            } else {
+                Status::Done
+            };
+            let id = info.id.clone();
+            registry.insert_fixture(info);
+            id
+        });
+        board.members.push(Member { name: name.into(), brief: brief.into(), id, working, failed: stopped, tokens: 8120, ..Default::default() });
+    }
+    for (from, to, text) in [
+        ("coordinator", "parser", "Handle both forms of Retry-After. Own the date parser and its unit tests."),
+        ("coordinator", "backoff", "Check every caller and cap server delays consistently. Keep the existing jitter for local retries."),
+        ("parser", "backoff", "The parser returns a duration for either format. Can you apply the ceiling after parsing?"),
+        ("backoff", "parser", "Yes. Keep the raw value in the parser so other callers can inspect it."),
+        ("parser", "verifier", "Added coverage for dates in the past and invalid headers. All six parser tests pass."),
+        ("verifier", "backoff", "The title request still skips the 60-second cap. Please add a regression test for that caller."),
+    ] {
+        board.posts.push(Post {
+            number: board.posts.len() + 1,
+            time: now - 120000 + board.posts.len() as u64 * 20000,
+            from: from.into(),
+            to: vec![to.into()],
+            text: text.into(),
+        });
+    }
+    let mut chat = Conversation::default();
+    chat.send_command(
+        &board.task,
+        wack_core::skills::CommandUse { name: "swarm".into(), kind: wack_core::skills::Kind::Builtin, args: board.task.clone() },
+        now - 140000,
+    );
+    call(&mut chat, "assign", "swarm_assign", json!({"title":board.title}), Some("Assigned both workers."), now - 125000);
+    if !live {
+        let passed = board.phase == Phase::Verified;
+        board.posts.push(Post {
+            number: 7,
+            time: now,
+            from: "verifier".into(),
+            to: vec!["coordinator".into()],
+            text: if passed { "All retry tests pass, including the title request." } else { "Review interrupted before sign-off." }.into(),
+        });
+        chat.finish(&Ok(if passed { Outcome::Done } else { Outcome::Stopped }), now);
+    }
+    chat.boards.insert(0, board.clone());
+    registry.restore_boards(vec![board]);
+    (items(&chat, &[], now), registry)
+}

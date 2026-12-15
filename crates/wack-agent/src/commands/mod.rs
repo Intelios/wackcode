@@ -9,7 +9,7 @@
 //!   answers to the alias `skill:<name>`.
 //! - **Expansion** happens in the engine, the same for the app and `wack`: a template's body with
 //!   its `$1` / `$ARGUMENTS` placeholders filled ([`expand_template`]), a skill's `<skill>` block
-//!   ([`crate::skills::expand`]), and `/init`'s prompt. The other built-ins act on the app and
+//!   ([`crate::skills::expand`]), and `/init`'s prompt. `/swarm` runs its task with the board. App actions
 //!   never reach the model. What the user typed is kept beside the expanded text as a
 //!   [`CommandUse`], so the transcript shows `/pdf form.pdf` rather than the whole skill.
 //! - **Only a leading `/name`** is a command. The `/` menu opens on a `/` after whitespace too,
@@ -41,6 +41,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin { name: "compact", hint: Some("[focus]"), description: "Summarise older conversation context" },
     Builtin { name: "init", hint: None, description: "Create or refine this project's AGENTS.md" },
     Builtin { name: "canvas", hint: Some("[brief]"), description: "Explore UI directions on a canvas beside the chat" },
+    Builtin { name: "swarm", hint: Some("<task>"), description: "Split a task between parallel agents with a shared board and independent review" },
     Builtin { name: "new", hint: None, description: "Open a new chat" },
     Builtin { name: "name", hint: Some("<name>"), description: "Rename this chat" },
     Builtin { name: "copy", hint: None, description: "Copy the latest reply" },
@@ -75,6 +76,10 @@ pub struct CommandUse {
 }
 
 impl CommandUse {
+    pub fn is_swarm(&self) -> bool {
+        self.kind == Kind::Builtin && self.name == "swarm"
+    }
+
     /// The line as typed, `/name args`.
     pub fn line(&self) -> String {
         if self.args.is_empty() { format!("/{}", self.name) } else { format!("/{} {}", self.name, self.args) }
@@ -463,6 +468,11 @@ pub fn expand(command: &Command, args: &str, cwd: &Path) -> Option<Result<String
         Action::Template(template) => Some(Ok(expand_template(&template.body, args))),
         Action::Skill(skill) => Some(skills::expand(skill, args)),
         Action::Builtin(builtin) if builtin.name == "init" => Some(init_prompt(cwd)),
+        Action::Builtin(builtin) if builtin.name == "swarm" => Some(if args.trim().is_empty() {
+            Err("Describe the task after /swarm.".into())
+        } else {
+            Ok(args.to_owned())
+        }),
         Action::Builtin(_) => None,
     }
 }
@@ -494,7 +504,7 @@ mod tests {
     #[test]
     fn the_first_claim_wins_and_later_ones_are_renamed() {
         let commands = catalog(&[template("review"), template("new")], &[skill("review", "a"), skill("pdf", "a"), skill("copy", "a")], &HashSet::new());
-        assert_eq!(names(&commands)[6..], ["review", "command:new", "skill:review", "pdf", "skill:copy"]);
+        assert_eq!(names(&commands)[BUILTINS.len()..], ["review", "command:new", "skill:review", "pdf", "skill:copy"]);
         let pdf = find(&commands, "pdf").unwrap();
         assert_eq!(pdf.aliases, ["skill:pdf"]);
         assert_eq!(find(&commands, "skill:pdf").unwrap().name, "pdf");
@@ -507,14 +517,14 @@ mod tests {
         let mut taken = template("pdf");
         taken.name = "skill:pdf".into();
         let commands = catalog(&[template("pdf"), taken], &[skill("pdf", "a")], &HashSet::new());
-        assert_eq!(names(&commands)[6..], ["pdf", "skill:pdf", "skill:pdf:2"]);
+        assert_eq!(names(&commands)[BUILTINS.len()..], ["pdf", "skill:pdf", "skill:pdf:2"]);
     }
 
     #[test]
     fn switching_one_off_frees_its_name() {
         let off = HashSet::from([file_key(Kind::Template, Path::new("/c/review.md")), builtin_key("copy")]);
         let commands = catalog(&[template("review")], &[skill("review", "a"), skill("copy", "a")], &off);
-        assert_eq!(names(&commands), ["compact", "init", "canvas", "new", "name", "review", "skill:copy"]);
+        assert_eq!(names(&commands), ["compact", "init", "canvas", "swarm", "new", "name", "review", "skill:copy"]);
     }
 
     #[test]

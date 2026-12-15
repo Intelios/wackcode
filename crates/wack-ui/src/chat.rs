@@ -372,6 +372,7 @@ impl ChatSession {
         // one that was working when the app quit reads as interrupted.
         let agents = Agents::new();
         agents.restore(saved_agents);
+        agents.restore_boards(conversation.boards.values().cloned().collect());
         let agents_watch = watch_agents(&agents, cx);
         panes.set_agents(agents.clone());
         let browser_watch = watch_browser(&tabs, cx);
@@ -998,6 +999,8 @@ impl ChatSession {
         let mut conversation = Conversation::from_history(&history);
         conversation.suggestion_view = std::mem::take(&mut self.conversation.suggestion_view);
         conversation.summaries = std::mem::take(&mut self.conversation.summaries);
+        self.agents.restore_boards(conversation.boards.values().cloned().collect());
+        self.panes.refresh_agents(cx);
         self.conversation = conversation;
         self.conversation.agents = self.agent_rows();
         self.comment_drafts = self.canvases.drafts();
@@ -1188,6 +1191,17 @@ impl ChatSession {
                         }
                         // Everything waiting is delivered together.
                         Event::Steered(_) => self.steering.clear(),
+                        Event::State { key, value } if key.starts_with(wack_core::agents::swarm::PREFIX) => {
+                            if let Some(index) = self.conversation.entries.iter().rposition(|entry| matches!(entry, Entry::Prompt { command: Some(c), .. } if c.is_swarm())) {
+                                from = from.min(index);
+                                if value["members"].as_array().is_some_and(|members| members.len() > 1)
+                                    && self.conversation.boards.get(&index).is_none_or(|board| board.members.len() <= 1) {
+                                    self.change_layout(cx, |layout| layout.open(PaneKind::Agents));
+                                    self.panes.select_agent(key, cx);
+                                }
+                            }
+                            self.panes.refresh_agents(cx);
+                        }
                         // A tool may have changed files.
                         Event::ToolResult { .. } => refresh_changes = true,
                         Event::Question { id, questions, wrap_up } => {

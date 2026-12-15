@@ -182,6 +182,7 @@ impl RetryBanner {
 /// A slash command as the user typed it.
 #[derive(Clone, Debug)]
 pub struct CommandShown {
+    pub swarm: Option<crate::panes::agents::SwarmSummary>,
     /// `/pdf`.
     pub name: SharedString,
     pub args: SharedString,
@@ -625,7 +626,8 @@ fn command_bubble(bubble: gpui::Div, command: &CommandShown, theme: &Theme, hand
             .tag("command-name"),
     )
     .when(!command.args.is_empty(), |bubble| {
-        bubble.child(div().flex_none().text_color(theme.text_faint).child("·")).child(prompt_text(&command.args, theme, handlers))
+        bubble.child(div().flex_none().text_color(theme.text_faint).child("·"))
+            .child(div().min_w_0().max_w_full().child(prompt_text(&command.args, theme, handlers)))
     })
 }
 
@@ -821,6 +823,9 @@ pub fn item(item: &Item, previous: Option<&Item>, theme: &Theme, handlers: &Hand
                     // The editor's own buttons stand where the actions would.
                     None if editing.is_some() => prompt.child(div().h(px(10.))),
                     None => prompt.child(crate::rewind::actions(number, copy, &handlers.prompts, group, theme)),
+                })
+                .when_some(command.as_ref().and_then(|c| c.swarm.as_ref()), |prompt, swarm| {
+                    prompt.child(swarm.card(theme, handlers.still))
                 })
                 .tag("prompt")
                 .into_any_element()

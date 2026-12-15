@@ -32,7 +32,7 @@ use crate::store::{ModelChoice, Reasoning, Resolved, Store};
 // What the UI needs of sub-agents, so it depends on the engine alone.
 pub use wack_agent::agents::definition::{BUILTIN_LABEL, Problem, builtins};
 pub use wack_agent::agents::{
-    AGENT, AGENT_MESSAGE, AGENTS_STATE, COPY_DIRECTIVE, Activity, AgentDef, AgentInfo, ModelPref, NOTE_PREFIX, Signal, Status, StoppedBy, Tier, children_folder,
+    AGENT, AGENT_MESSAGE, AGENTS_STATE, COPY_DIRECTIVE, Activity, AgentDef, AgentInfo, ModelPref, NOTE_PREFIX, Signal, Status, StoppedBy, Tier, children_folder, swarm,
 };
 
 const LIBRARY_LABEL: &str = "Your agents";

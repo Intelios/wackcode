@@ -1059,6 +1059,14 @@ pub fn all() -> Vec<Scene> {
             },
         },
         Scene {
+            name: "swarm-command", description: "Starting a swarm from the command menu.", size: WINDOW,
+            build: |_,cx| {
+                let commands = wack_core::skills::catalog(&[], &[], &Default::default());
+                let rows = commands.iter().filter(|c| c.name == "swarm").map(crate::slash_menu::SlashRow::from).collect();
+                slash_scene(Some(rows),"/sw",None,cx)
+            },
+        },
+        Scene {
             name: "slash-menu",
             description: "The / menu over a chat's composer, following /re.",
             size: WINDOW,
@@ -2945,6 +2953,34 @@ pub fn all() -> Vec<Scene> {
                 })
                 .into()
             },
+        },
+        Scene {
+            name: "swarm-board", description: "A public board with a correction from the verifier.", size: WINDOW,
+            build: |_,cx| swarm_scene("board",None,cx),
+        },
+        Scene {
+            name: "swarm-members", description: "The swarm roster and per-member spend.", size: WINDOW,
+            build: |_,cx| swarm_scene("members",None,cx),
+        },
+        Scene {
+            name: "swarm-worker", description: "Reading a worker's transcript and posting publicly.", size: WINDOW,
+            build: |_,cx| swarm_scene("worker",None,cx),
+        },
+        Scene {
+            name: "swarm-complete", description: "A verified swarm in history.", size: WINDOW,
+            build: |_,cx| swarm_scene("complete",None,cx),
+        },
+        Scene {
+            name: "swarm-stopped", description: "Worker cancellation in the swarm roster.", size: WINDOW,
+            build: |_, cx| swarm_scene("stopped", None, cx),
+        },
+        Scene {
+            name: "swarm-interrupted", description: "An interrupted swarm in a narrow dock.", size: WINDOW,
+            build: |_,cx| swarm_scene("interrupted",None,cx),
+        },
+        Scene {
+            name: "swarm-backdrop", description: "The live board over a backdrop.", size: WINDOW,
+            build: |_,cx| swarm_scene("board",Some(over(fixtures::backdrop(wack_core::Texture::None),cx)),cx),
         },
         Scene {
             name: "agents-pane",
@@ -5320,6 +5356,56 @@ fn dev_overlay_scene(expanded: bool, tab: wack_core::OverlayTab, backdrop: Optio
             fixtures::strip(Some(fixtures::FINISHED_TITLE)),
         )
         .with_dev_overlay(overlay);
+        match backdrop {
+            Some(picture) => shell.with_backdrop(picture),
+            None => shell,
+        }
+    })
+    .into()
+}
+
+fn swarm_scene(view: &str, backdrop: Option<crate::backdrop::Picture>, cx: &mut App) -> AnyView {
+    use wack_core::agents::swarm::Phase;
+    let phase = match view {
+        "complete" => Phase::Verified,
+        "stopped" => Phase::Stopped,
+        "interrupted" => Phase::Interrupted,
+        _ => Phase::Live,
+    };
+    let live = phase == Phase::Live;
+    let (items, agents) = fixtures::swarm(phase);
+    cx.new(|cx| {
+        let mut layout = Layout::default();
+        let id = layout.open(PaneKind::Agents);
+        layout.right_width = Some(if view == "interrupted" { 320. } else { 460. });
+        let mut panes = ChatPanes::new(layout, "/Users/you/Documents/GitHub/wackcode".into());
+        panes.insert(
+            id,
+            PaneModel::Agents(cx.new(|cx| {
+                let mut pane = AgentsPane::new(agents, "/Users/you/Documents/GitHub/wackcode".into(), cx);
+                pane.show_board("swarm:sample".into(), matches!(view, "members" | "stopped"), cx);
+                if view == "worker" {
+                    pane.select("a2".into(), cx);
+                }
+                pane
+            })),
+            cx,
+        );
+        let shell = Shell::showing_tabs(
+            fixtures::sidebar(Selected::Working),
+            Screen::Chat {
+                title: fixtures::WORKING_TITLE.into(),
+                project: fixtures::project(),
+                body: Body::Items(items),
+                composer: if live {
+                    fixtures::composer_agents()
+                } else {
+                    fixtures::composer_after_turn(Input::Drawn { text: None, placeholder: crate::chat::FOLLOW_UP_PLACEHOLDER.into() })
+                },
+            },
+            fixtures::strip(Some(fixtures::WORKING_TITLE)),
+        )
+        .with_panes(panes, false);
         match backdrop {
             Some(picture) => shell.with_backdrop(picture),
             None => shell,

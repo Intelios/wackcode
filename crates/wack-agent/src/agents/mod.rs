@@ -41,6 +41,7 @@ pub mod definition;
 mod feature;
 pub mod prompt;
 pub mod team;
+pub mod swarm;
 pub mod tools;
 
 #[cfg(test)]
@@ -262,6 +263,7 @@ impl Default for Agents {
     fn default() -> Self {
         Self {
             inner: Arc::new(Inner {
+                boards: Mutex::default(),
                 children: Mutex::default(),
                 messenger: Mutex::default(),
                 copy_source: Mutex::default(),
@@ -277,6 +279,7 @@ impl Default for Agents {
 }
 
 struct Inner {
+    boards: Mutex<Vec<swarm::Swarm>>,
     children: Mutex<Vec<Arc<Child>>>,
     /// The latest run's `agent_message`, and its folder: how the user's own follow-ups reach a
     /// child between runs.
@@ -488,7 +491,7 @@ impl Child {
             live.status = status;
             live.ended_at = Some(now_millis());
             live.activity = None;
-            if live.background {
+            if live.background && !self.role.starts_with("swarm:") {
                 if let Some(registry) = self.registry.upgrade() {
                     let note = Note { tag: format!("{NOTE_PREFIX}{}", self.id), text: self.background_report(&report) };
                     registry.inbox.lock().unwrap_or_else(|e| e.into_inner()).push_back((note, !live.quiet));
@@ -622,6 +625,9 @@ impl Agents {
     pub async fn message_from_user(&self, id: &str, text: &str) -> Result<String, String> {
         let messenger = self.inner.messenger.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let child = self.get(id).ok_or_else(|| format!("There is no agent {id} in this chat."))?;
+        if child.role.starts_with("swarm:") {
+            return self.post_to_member(id, text);
+        }
         if child.active() {
             child.steer(&tools::from_user(text));
             return Ok(format!("Sent to agent {id}."));

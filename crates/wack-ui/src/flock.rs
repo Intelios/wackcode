@@ -422,6 +422,18 @@ fn painted(tour: Tour, time: f32, colour: Hsla) -> gpui::Canvas<()> {
         .size(px(MARK))
 }
 
+/// The board uses the fireflies figure throughout a live swarm.
+pub fn swarm_mark(key: SharedString, colour: Hsla, still: bool) -> AnyElement {
+    let frame = move |t: f32| {
+        gpui::canvas(|_, _, _| (), move |bounds, (), window, _| {
+            let dots = std::array::from_fn(|i| swarm(i, t * CYCLE));
+            paint_dots(window, bounds, &dots, colour, 1., 1.);
+        }).flex_none().size(px(MARK))
+    };
+    if still { return frame(0.).into_any_element(); }
+    frame(0.).with_animation(ElementId::Name(key), Animation::new(Duration::from_secs_f32(CYCLE)).repeat(), move |_, t| frame(t)).into_any_element()
+}
+
 /// The working mark, flocking on its own tour (seeded by `key`); `still` (Reduce Motion) holds
 /// it as the spark.
 pub fn mark(key: SharedString, colour: Hsla, still: bool) -> AnyElement {

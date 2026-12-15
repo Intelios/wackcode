@@ -2516,7 +2516,13 @@ impl AppState {
         }
         let choice = resolved.choice();
         let team = if project.is_some() { self.new_chat_team.clone() } else { None };
-        if let Some(missing) = self.crew_missing(team.as_ref()) {
+        let swarm = job.command().is_some_and(|c| c.is_swarm());
+        if swarm && self.store.agents_config().delegation == wack_core::agents::Delegation::Off {
+            self.notice = Some(wack_core::agents::swarm::OFF.into());
+            cx.notify();
+            return;
+        }
+        if !swarm && let Some(missing) = self.crew_missing(team.as_ref()) {
             self.notice = Some(missing.into());
             cx.notify();
             return;
@@ -3637,7 +3643,8 @@ impl AppState {
                 session.update(cx, |session, cx| session.note(refused, cx));
                 return;
             }
-            if let Some(missing) = self.store.chat(chat).and_then(|listed| self.crew_missing(listed.team.as_ref())) {
+            if !matches!(&outgoing, Outgoing::Prompt {command, ..} if command.is_swarm())
+                && let Some(missing) = self.store.chat(chat).and_then(|listed| self.crew_missing(listed.team.as_ref())) {
                 session.update(cx, |session, cx| session.note(missing, cx));
                 return;
             }
@@ -4011,6 +4018,14 @@ impl AppState {
                 session.wake_paused = false;
             });
         }
+        let mut chat = chat;
+        if job.command().is_some_and(|c| c.is_swarm()) {
+            chat.team = None;
+            if self.store.agents_config().delegation == wack_core::agents::Delegation::Off {
+                session.update(cx, |s, cx| s.note(wack_core::agents::swarm::OFF.into(), cx));
+                return false;
+            }
+        }
         match self.store.run_setup(&chat) {
             Ok(mut setup) => {
                 setup.mcp_hub = Some(self.mcp.clone());
@@ -4216,6 +4231,9 @@ impl AppState {
 
     /// A Team chat's first worker since launch opens its Agents pane on the overview, once.
     fn team_worker_started(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.sessions.get(id).is_some_and(|session| session.read(cx).agents.this_message().iter().any(|m| m.role.starts_with(wack_core::agents::swarm::PREFIX))) {
+            return;
+        }
         let team = self.store.chat(id).is_some_and(|chat| chat.team.is_some());
         if !team || !self.team_pane_opened.insert(id.to_string()) {
             return;

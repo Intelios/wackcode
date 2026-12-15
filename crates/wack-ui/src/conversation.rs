@@ -406,6 +406,8 @@ pub struct PlanView {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Conversation {
+    /// One public swarm board per originating slash command, even across steering turns.
+    pub boards: std::collections::BTreeMap<usize, wack_core::agents::swarm::Board>,
     pub entries: Vec<Entry>,
     /// The mode in force and the plan awaiting review, as the session last recorded them.
     pub plan: PlanState,
@@ -658,7 +660,13 @@ impl Conversation {
                 HistoryEntry::Message { message, usage, at, command, thought_ms } => {
                     conversation.replay(message, *usage, *at, command.clone(), *thought_ms)
                 }
-                HistoryEntry::State { key, value } => conversation.apply_state(key, value),
+                HistoryEntry::State { key, value } => {
+                    if let Some(board) = wack_core::agents::swarm::Board::saved(key, value) {
+                        conversation.board(board);
+                    } else {
+                        conversation.apply_state(key, value);
+                    }
+                }
                 HistoryEntry::Note { tag, text, at } if tag.starts_with(NOTE_PREFIX) || tag.starts_with(AGENT_NOTE_PREFIX) => {
                     conversation.news(News { tag: tag.clone(), text: text.clone() }, *at, false)
                 }
@@ -739,9 +747,18 @@ impl Conversation {
         }
     }
 
+    fn board(&mut self, board: wack_core::agents::swarm::Board) {
+        if let Some(index) = self.entries.iter().rposition(|entry| matches!(entry, Entry::Prompt { command: Some(c), .. } if c.is_swarm())) {
+            self.boards.insert(index, board);
+        }
+    }
+
     /// Folds in a feature's saved state.
     pub fn apply_state(&mut self, key: &str, value: &Value) {
         match key {
+            key if key.starts_with(wack_core::agents::swarm::PREFIX) => {
+                if let Ok(board) = serde_json::from_value(value.clone()) { self.board(board); }
+            }
             PLAN_STATE => {
                 let Some(state) = PlanState::from_value(value) else {
                     return;
@@ -1661,6 +1678,25 @@ mod tests {
                 Entry::Compacted(compaction) if compaction.summary == summary && compaction.tokens_before == Some(14_000) && compaction.tokens_after == Some(4_000)
             ));
         }
+    }
+
+    #[test]
+    fn swarm_cards_stay_with_their_commands_and_only_unfinished_boards_are_interrupted() {
+        use wack_core::agents::swarm::{Board, Phase};
+        let mut history = Vec::new();
+        for (name, phase) in [("first", Phase::Verified), ("second", Phase::Live)] {
+            let command = CommandUse { name: "swarm".into(), args: name.into(), kind: wack_core::skills::Kind::Builtin };
+            history.push(HistoryEntry::Message { message: Message::user(name), usage: None, at: Some(1), command: Some(command), thought_ms: None });
+            let mut board = Board::default();
+            board.key = format!("swarm:{name}");
+            board.phase = phase;
+            history.push(HistoryEntry::State { key: board.key.clone(), value: serde_json::to_value(board).unwrap() });
+            history.push(at(assistant(vec![Block::Text { text: "Report".into() }]), 2, None));
+        }
+        let replayed = Conversation::from_history(&history);
+        assert_eq!(replayed.boards[&0].phase, Phase::Verified);
+        assert_eq!(replayed.boards[&2].phase, Phase::Interrupted);
+        assert_eq!(Conversation::from_history(&history[..3]).boards.len(), 1);
     }
 
     #[test]

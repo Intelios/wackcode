@@ -546,6 +546,9 @@ async fn agent(args: &mut Args, folder: &Path) -> Result<ExitCode, String> {
         None => connection.models.first().cloned().ok_or("This connection has no models.")?,
     };
 
+    if chat && skills::parse_line(prompt.trim()).is_some_and(|(name, _)| name == "swarm") {
+        return Err("/swarm needs a Code project. Run without --chat.".into());
+    }
     if chat {
         return chat_run(&store, connection.clone(), model, effort, resume, prompt, piped).await;
     }
@@ -583,7 +586,8 @@ async fn agent(args: &mut Args, folder: &Path) -> Result<ExitCode, String> {
     let stem = session.path().file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
     let resolved = Resolved { connection: connection.clone(), effort: model.pick(effort), model: model.clone() };
     // A Team's crew: a model of the run's connection unless another is named.
-    let crew = match &crew {
+    let swarm = command.as_ref().is_some_and(|c| c.is_swarm());
+    let crew = match crew.as_ref().filter(|_| !swarm) {
         Some(id) => {
             let named = crew_connection.as_deref().map_or(connection, |name| store.connection(name).unwrap_or(connection));
             if crew_connection.as_deref().is_some_and(|name| store.connection(name).is_none()) {
@@ -598,9 +602,14 @@ async fn agent(args: &mut Args, folder: &Path) -> Result<ExitCode, String> {
         None => None,
     };
     let team = crew.as_ref().map(|crew| crew.settings.model.clone());
-    if let Some(setup) = store.agents_setup(store.child_model(&resolved, &stem, session.cwd())?, crew, &stem, session.cwd(), agents.clone()) {
+    if let Some(mut setup) = store.agents_setup(store.child_model(&resolved, &stem, session.cwd())?, crew, &stem, session.cwd(), agents.clone()) {
+        if swarm {
+            setup.chat.settings.effort = model.effort_for(resolved.effort);
+        }
         kit = kit.with_agents(&session, setup);
-        print::watch_agents(&agents);
+        if !swarm {
+            print::watch_agents(&agents);
+        }
     }
     // The usage ledger records this run under the session file's stem, the closest thing to a
     // chat it has, and a write that fails is retried while the run lasts.
@@ -645,8 +654,9 @@ async fn agent(args: &mut Args, folder: &Path) -> Result<ExitCode, String> {
     tools.extend(kit.tools());
     tools.extend(wack_web::tools(&store.web_setup())?);
     tools.extend(mcp.tools);
-    let agent_tools = kit.agent_tools(&tools);
+    let agent_tools = kit.delegation_tools(&session, &tools, command.as_ref())?;
     tools.extend(agent_tools);
+    kit.coordinator_tools(&mut tools);
     let registry = Arc::new(Registry::new(tools)?);
     // The effort must be one the model lists in Settings › Providers; without --effort, the
     // app's default for it.
@@ -710,7 +720,16 @@ async fn agent(args: &mut Args, folder: &Path) -> Result<ExitCode, String> {
     }
 
     let printer = print::Printer::new(asking);
-    let mut outcome = agent.run_as(&prompt, command, &control, &|event| printer.event(event)).await;
+    let mut outcome = agent
+        .run_as(&prompt, command, &control, &|event| {
+            if !swarm || !matches!(event, wack_agent::Event::Thinking(_)) {
+                printer.event(event);
+            }
+        })
+        .await;
+    if swarm && matches!(outcome, Ok(Outcome::Done)) && agents.board(None).is_some_and(|b| b.phase == wack_agent::agents::swarm::Phase::Incomplete) {
+        outcome = Err("The swarm ended without verification.".into());
+    }
     // While commands run in the background the agent is not done: each report wakes it, as the
     // app would, up to MAX_WAKES times.
     let mut wakes = 0;
@@ -718,7 +737,7 @@ async fn agent(args: &mut Args, folder: &Path) -> Result<ExitCode, String> {
     // cap, which their own start budget bounds.
     let news = || tasks.has_news() || agents.has_news();
     let working = || tasks.running().len() + agents.active().len();
-    while matches!(outcome, Ok(Outcome::Done)) && !control.stopped() {
+    while !swarm && matches!(outcome, Ok(Outcome::Done)) && !control.stopped() {
         if !news() {
             let running = working();
             if running == 0 {
@@ -753,7 +772,7 @@ async fn agent(args: &mut Args, folder: &Path) -> Result<ExitCode, String> {
     tasks.terminate_all();
     hub.0.terminate_all();
     printer.finish();
-    if let Some(summary) = print::team_summary(&agents) {
+    if !swarm && let Some(summary) = print::team_summary(&agents) {
         eprintln!("{}", print::dim(&summary));
     }
     eprintln!("{}", print::dim(&format!("{}\nsession: {}", printer.usage_line(), agent.session().path().display())));

@@ -40,6 +40,7 @@ pub struct Kit {
     agents: Option<(AgentsSetup, PathBuf, AgentsFeature)>,
     /// Whether the chat's Team is on, and the note that tells the model.
     team: TeamFeature,
+    swarm: Option<crate::agents::swarm::Director>,
     unrestricted: bool,
     /// The session's working folder.
     cwd: PathBuf,
@@ -64,6 +65,7 @@ impl Kit {
             tasks: None,
             agents: None,
             team: TeamFeature::off(),
+            swarm: None,
             unrestricted,
             cwd: session.cwd().to_path_buf(),
         }
@@ -100,6 +102,32 @@ impl Kit {
         }
         self.agents = Some((setup, session.path().to_path_buf(), feature));
         self
+    }
+
+    /// Select the command's orchestration before constructing the immutable tool registry.
+    pub fn delegation_tools(&mut self, session: &Session, pool: &[Arc<dyn Tool>], command: Option<&crate::CommandUse>) -> Result<Vec<Arc<dyn Tool>>, String> {
+        let Some(command) = command.filter(|c| c.is_swarm()) else { return Ok(self.agent_tools(pool)) };
+        let (setup, _, _) = self.agents.as_ref().ok_or(crate::agents::swarm::OFF)?;
+        let swarm = crate::agents::swarm::Director::new(setup.clone(), pool, session, self.skills.clone(), self.plan.mode().planning(), &command.args)?;
+        let tools = swarm.tools();
+        self.team = TeamFeature::off();
+        self.swarm = Some(swarm);
+        Ok(tools)
+    }
+
+    /// Workers receive the full role-filtered pool first. The coordinator only delegates,
+    /// asks questions and submits plans. In particular wait_for_tasks cannot wait on a board.
+    pub fn coordinator_tools(&self, tools: &mut Vec<Arc<dyn Tool>>) {
+        if self.swarm.is_some() {
+            tools.retain(|tool| {
+                let spec = tool.spec();
+                crate::agents::swarm::is_tool(&spec.name)
+                    || matches!(
+                        spec.name.as_str(),
+                        crate::ask::ASK_USER_QUESTION | crate::plan::PLAN_MODE_COMPLETE | crate::plan::READ_PLAN | crate::todo::TODO
+                    )
+            });
+        }
     }
 
     /// The sub-agent tools, given every other tool the chat has (children get their share of
@@ -157,6 +185,9 @@ impl Kit {
         }
         if let Some((setup, _, _)) = &self.agents {
             agent = agent.with_agents(setup.agents.clone());
+        }
+        if let Some(swarm) = &self.swarm {
+            agent = agent.with_swarm(swarm.clone());
         }
         self.features().into_iter().fold(agent, Agent::with_feature)
     }

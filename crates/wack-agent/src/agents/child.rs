@@ -193,6 +193,10 @@ async fn run(child: &Arc<Child>, launch: Launch, control: &Control) -> Result<(S
     if let Some(recorder) = model.recorder {
         agent = agent.with_recorder(Arc::new(ForSubagent { inner: recorder, id: ledger_id }));
     }
+    if child.role.starts_with("swarm:") && let Some(registry) = child.registry.upgrade()
+        && let Some(inbox) = (Agents { inner: registry }).swarm_inbox(&child.id) {
+        agent = agent.with_feature(Box::new(inbox));
+    }
     let observer = child.clone();
     let root = cwd.clone();
     let sink = move |event: Event| observe(&observer, &root, event);
@@ -432,6 +436,7 @@ impl Feature for Rules {
                 "As a sub-agent you can't use {name}: it belongs to the agent that started you. Do the work with your other tools, and put anything for the user in your report."
             ));
         }
+        if super::swarm::is_tool(name) { return Verdict::Allow; }
         if !self.planning {
             return Verdict::Allow;
         }

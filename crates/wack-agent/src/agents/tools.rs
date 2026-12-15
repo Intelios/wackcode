@@ -373,6 +373,9 @@ impl Tool for AgentMessage {
                 format!("There is no agent {id} in this chat. Its agents: {}.", known.join(", "))
             }
         })?;
+        if child.role.starts_with("swarm:") {
+            return Err("Swarm members only receive messages on their live board.".into());
+        }
         // A call with no id is the user's own, from the agent's pane.
         let from_user = context.call_id.is_empty();
         let message = if from_user { self::from_user(message) } else { message.to_string() };

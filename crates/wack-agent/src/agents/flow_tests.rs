@@ -1026,3 +1026,107 @@ async fn the_lead_sends_the_same_instructions_and_tools_with_team_on_or_off() {
     assert_eq!(instructions(&on), instructions(&off));
     assert_eq!(on.provider.requests()[0].tools, off.provider.requests()[0].tools);
 }
+
+fn swarm_run(steps: Vec<Step>, children: ScriptedProvider, mode: AgentMode) -> Parent {
+    let folder = tempfile::tempdir().unwrap();
+    let session = Session::create(&folder.path().join("sessions/swarm.jsonl"), folder.path()).unwrap();
+    let agents = Agents::new();
+    let crew = ChildModel { provider: Arc::new(ScriptedProvider::default()), settings: settings("wrong-tier"), recorder: None };
+    let setup = AgentsSetup {
+        catalog: definition::builtins(),
+        delegation: Delegation::OnRequest,
+        chat: ChildModel { provider: Arc::new(children), settings: settings("small"), recorder: None },
+        helper: Some(crew.clone()),
+        agents: agents.clone(),
+        child_prompt: None,
+        crew: Some(crew),
+    };
+    let mut kit = Kit::new(&session, Some(mode), false, None).with_agents(&session, setup);
+    let mut tools = kit.tools();
+    tools.push(Arc::new(Look));
+    let command = crate::CommandUse { kind: crate::commands::Kind::Builtin, name: "swarm".into(), args: "Investigate two packages".into() };
+    tools.extend(kit.delegation_tools(&session, &tools, Some(&command)).unwrap());
+    kit.coordinator_tools(&mut tools);
+    let provider = ScriptedProvider::new(steps);
+    let agent = Agent::new(Arc::new(provider.clone()), Arc::new(Registry::new(tools).unwrap()), session, &Profile::code(), settings("small"));
+    Parent { agent: kit.attach(agent), provider, events: Arc::default(), agents, folder }
+}
+
+fn assign_pair() -> Step {
+    call(&[("assign", "swarm_assign", json!({"workers":[{"name":"left","brief":"Inspect left"},{"name":"right","brief":"Inspect right"}]}))])
+}
+
+fn verdict(pass: bool) -> Step {
+    call(&[("verify", "swarm_verify", json!({"passed":pass,"evidence":"Checked both packages","to":["left"]}))])
+}
+
+#[tokio::test]
+async fn swarm_reviews_corrections_in_the_same_session_and_keeps_public_history() {
+    let children = ScriptedProvider::new([say("Left"), say("Right"), verdict(false), say("Fixed"), verdict(true)]);
+    let mut p =
+        swarm_run(vec![assign_pair(), call(&[("done", "swarm_finish", json!({"complete":true}))]), say("Verified both.")], children.clone(), AgentMode::Build);
+    let result = tokio::time::timeout(Duration::from_secs(5), p.run("Investigate", &Control::new())).await;
+    assert_eq!(result.unwrap(), Ok(Outcome::Done));
+    let board = p.agents.board(None).unwrap();
+    assert_eq!(board.phase, swarm::Phase::Verified, "{board:?}");
+    assert_eq!(board.reviews, 2);
+    assert_eq!(p.agents.list().len(), 3);
+    assert!(!p.agents.has_news());
+    assert_eq!(children.requests().len(), 5);
+    assert!(p.provider.requests().iter().all(|req| req.tools.iter().all(|t| !matches!(t.name.as_str(), "read" | "wait_for_tasks" | "agent"))));
+    for req in children.requests() {
+        assert_eq!(req.model, "small");
+        assert!(!req.tools.iter().any(|t| matches!(t.name.as_str(), "agent" | "agent_message" | "swarm_assign" | "swarm_finish")));
+    }
+    assert!(p.agents.message_from_user("a1", "resume").await.is_err());
+    let saved = Session::open(p.agent.session().path()).unwrap();
+    assert_eq!(swarm::Board::saved(&board.key, saved.state(&board.key).unwrap()).unwrap().posts, board.posts);
+}
+
+#[tokio::test]
+async fn swarm_stops_after_three_unsuccessful_reviews() {
+    let children = ScriptedProvider::new([say("Left"), say("Right"), verdict(false), say("First fix"), verdict(false), say("Second fix"), verdict(false)]);
+    let mut p = swarm_run(vec![assign_pair(), say("Still incomplete.")], children.clone(), AgentMode::Build);
+    let result = tokio::time::timeout(Duration::from_secs(5), p.run("Investigate", &Control::new())).await;
+    assert_eq!(result.unwrap(), Ok(Outcome::Done));
+    let board = p.agents.board(None).unwrap();
+    assert_eq!(board.phase, swarm::Phase::Incomplete);
+    assert_eq!(board.reviews, 3);
+    assert_eq!(children.requests().len(), 7);
+    assert!(p.agents.active().is_empty());
+}
+
+#[tokio::test]
+async fn swarm_stop_cancels_waiting_coordinator_and_children() {
+    let children = ScriptedProvider::new([Step::Hang { text: "one".into() }, Step::Hang { text: "two".into() }]);
+    let mut p = swarm_run(vec![assign_pair()], children.clone(), AgentMode::Plan);
+    let control = Control::new();
+    let stop = async {
+        while children.requests().len() < 2 {
+            tokio::task::yield_now().await;
+        }
+        control.stop();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(p.run("Plan", &control), stop) }).await.unwrap();
+    assert_eq!(result, Ok(Outcome::Stopped));
+    let saved = Session::open(p.agent.session().path()).unwrap();
+    let roster: Vec<AgentInfo> = serde_json::from_value(saved.state(AGENTS_STATE).unwrap().clone()).unwrap();
+    assert_eq!(roster.len(), 2);
+    assert!(roster.iter().all(|a| matches!(a.status, Status::Stopped { by: StoppedBy::User })));
+    assert!(p.agents.active().is_empty());
+    assert!(!p.agents.wakes());
+    assert_eq!(p.agents.board(None).unwrap().phase, swarm::Phase::Stopped);
+    assert!(p.agents.list().iter().all(|a| !a.edits));
+}
+
+#[tokio::test]
+async fn swarm_rejects_unverified_completion_and_limits_stall_recovery() {
+    let mut p = swarm_run(
+        vec![call(&[("early", "swarm_finish", json!({"complete":true}))]), say("idle"), say("idle"), say("idle")],
+        ScriptedProvider::default(),
+        AgentMode::Build,
+    );
+    p.run("Work", &Control::new()).await.unwrap();
+    assert!(p.results()[0].1);
+    assert_eq!(p.agents.board(None).unwrap().phase, swarm::Phase::Incomplete);
+}

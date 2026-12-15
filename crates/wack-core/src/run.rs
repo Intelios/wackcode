@@ -137,6 +137,15 @@ pub enum RunEvent {
     },
 }
 
+impl Job {
+    pub fn command(&self) -> Option<&CommandUse> {
+        match self {
+            Self::Command { command, .. } | Self::Attached { command: Some(command), .. } => Some(command),
+            _ => None,
+        }
+    }
+}
+
 impl Store {
     /// Resolves a chat's project and model into a run, building the provider that holds the key.
     pub fn run_setup(&self, chat: &Chat) -> Result<RunSetup, String> {
@@ -327,6 +336,16 @@ pub async fn run(
             context_tokens,
         })
     };
+    if job.command().is_some_and(CommandUse::is_swarm) {
+        if setup.kind != ChatKind::Code {
+            return finished(Err("/swarm needs a Code project.".into()), None);
+        }
+        let Some(agents) = &mut setup.agents else {
+            return finished(Err(wack_agent::agents::swarm::OFF.into()), None);
+        };
+        // Ordinary children cap Ultra at High. A swarm uses the chosen effort for everyone.
+        agents.chat.settings.effort = setup.settings.effort;
+    }
     let session = if setup.session_path.exists() {
         Session::open(&setup.session_path)
     } else {
@@ -437,7 +456,10 @@ pub async fn run(
     }
     tools.extend(mcp.tools);
     // Sub-agents last: each child gets its role's share of everything above.
-    let agent_tools = kit.agent_tools(&tools);
+    let agent_tools = match kit.delegation_tools(&session, &tools, job.command()) {
+        Ok(tools) => tools,
+        Err(message) => return finished(Err(message), None),
+    };
     tools.extend(agent_tools);
     // Canvases after the children's share: a canvas is the chat's conversation with the user,
     // so sub-agents never draw on one.
@@ -455,6 +477,7 @@ pub async fn run(
         }
         tools.extend(wack_computer::tools::tools(computer.clone()));
     }
+    kit.coordinator_tools(&mut tools);
     let registry = match Registry::new(tools) {
         Ok(registry) => Arc::new(registry),
         Err(message) => return finished(Err(message), None),

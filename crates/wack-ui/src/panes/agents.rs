@@ -18,6 +18,9 @@
 //!   list and the request's workers. Its chat side ([`TeamView`]) is read from the app as the pane
 //!   draws ([`TeamSource`]), so it is never stale and nothing pushes it.
 
+mod swarm;
+pub use swarm::SwarmSummary;
+
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
@@ -68,6 +71,7 @@ pub struct TeamView {
 pub type TeamSource = Rc<dyn Fn(&App) -> Option<TeamView>>;
 
 pub struct AgentsPane {
+    board: swarm::Reader,
     agents: Agents,
     cwd: PathBuf,
     /// The agent whose work shows; the newest when none was picked.
@@ -106,6 +110,7 @@ impl AgentsPane {
             }
         });
         Self {
+            board: swarm::Reader::new(cx),
             agents,
             cwd,
             selected: None,
@@ -127,6 +132,11 @@ impl AgentsPane {
     }
 
     pub fn select(&mut self, id: String, cx: &mut Context<Self>) {
+        if id.starts_with(wack_core::agents::swarm::PREFIX) {
+            let members = self.board.key.as_ref() == Some(&id) && self.board.members;
+            self.show_board(id, members, cx);
+            return;
+        }
         if self.selected.as_ref() != Some(&id) || self.on_team {
             self.sent = None;
             self.scroll.scroll_to_bottom();
@@ -176,9 +186,9 @@ impl AgentsPane {
             let result = work.await.unwrap_or_else(|_| Err("The message could not be sent.".into()));
             let _ = pane.update(cx, |pane, cx| {
                 match result {
-                    Ok(_) => {
+                    Ok(message) => {
                         pane.field.update(cx, |field, cx| field.set_text("", cx));
-                        pane.sent = Some(("Sent.".into(), false));
+                        pane.sent = Some((message.into(), false));
                     }
                     Err(message) => pane.sent = Some((message.into(), true)),
                 }
@@ -291,6 +301,7 @@ fn state(info: &AgentInfo) -> AgentState {
 }
 
 fn role(info: &AgentInfo) -> String {
+    if let Some(name) = info.role.strip_prefix(wack_core::agents::swarm::PREFIX) { return format!("@{name}"); }
     let mut chars = info.role.chars();
     chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
@@ -306,9 +317,13 @@ impl Render for AgentsPane {
         let list = self.agents.list();
         let team = self.team.clone().and_then(|source| source(cx));
         // A Team shows its overview until an agent is picked.
-        let overview = team.is_some() && (self.on_team || self.selected.is_none());
+        let board = self.agents.board(self.board.key.as_deref());
+        let showing = board.as_ref().filter(|b| {
+            self.selected.is_none() && !self.on_team && (self.board.key.as_ref() == Some(&b.key) || b.phase == wack_core::agents::swarm::Phase::Live)
+        });
+        let overview = showing.is_none() && team.is_some() && (self.on_team || self.selected.is_none());
         let picked = if overview { None } else { self.picked(&list) };
-        if !overview && picked.is_none() {
+        if showing.is_none() && !overview && picked.is_none() {
             return div()
                 .track_focus(&self.focus)
                 .size_full()
@@ -334,6 +349,25 @@ impl Render for AgentsPane {
         // A strip of pills, one per agent in the order they started, so the work below keeps the
         // pane's whole width. A Team's own pill leads it.
         let mut rows = div().id("agents-list").flex_none().max_h(px(STRIP_HEIGHT)).overflow_y_scroll().px(px(10.)).py(px(8.)).border_b_1().border_color(theme.border).flex().flex_wrap().gap(px(6.));
+        if let Some(b) = &board {
+            let key = b.key.clone();
+            rows = rows.child(
+                div()
+                    .id("swarm-pill")
+                    .h(px(26.))
+                    .px(px(10.))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .border_1()
+                    .border_color(theme.border)
+                    .when(showing.is_some(), |d| d.bg(theme.accent_wash))
+                    .hover(|d| d.bg(theme.hover))
+                    .on_click(cx.listener(move |pane, _, _, cx| pane.select(key.clone(), cx)))
+                    .child(div().typography(Type::UiStrong).text_color(theme.accent_text).child("Swarm")),
+            );
+        }
         if team.is_some() {
             let pane = cx.entity();
             let working = list.iter().any(|info| info.status == Status::Running);
@@ -359,7 +393,12 @@ impl Render for AgentsPane {
             );
         }
         for info in &list {
-            let picked = picked.as_ref().is_some_and(|picked| picked.id == info.id);
+            if info.role.starts_with(wack_core::agents::swarm::PREFIX)
+                && !board.as_ref().is_some_and(|b| b.members.iter().any(|m| m.id.as_ref() == Some(&info.id)))
+            {
+                continue;
+            }
+            let picked = showing.is_none() && picked.as_ref().is_some_and(|picked| picked.id == info.id);
             let (_, colour) = transcript::agent_state_word(state(info), &theme);
             let id = info.id.clone();
             let pane = cx.entity();
@@ -382,11 +421,23 @@ impl Render for AgentsPane {
                     .on_click(move |_, _, cx| pane.update(cx, |pane, cx| pane.select(id.clone(), cx)))
                     .child(div().flex_none().size(px(6.)).rounded_full().bg(colour))
                     .child(div().flex_none().typography(Type::Small).text_color(if picked { theme.text } else { theme.text_soft }).child(role(info)))
-                    .child(div().min_w_0().truncate().typography(Type::Small).text_color(theme.text_dim).child(info.description.clone()))
+                    .when(!info.role.starts_with(wack_core::agents::swarm::PREFIX),|pill|pill.child(
+                        div().min_w_0().truncate().typography(Type::Small).text_color(theme.text_dim).child(info.description.clone())))
                     .tag("agent-pill"),
             );
         }
 
+        if let Some(b) = showing {
+            return div()
+                .track_focus(&self.focus)
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(rows)
+                .child(self.board_view(b, &list, &theme, cx))
+                .tag("agents-pane")
+                .into_any_element();
+        }
         let Some(selected) = picked else {
             let team = team.unwrap_or_default();
             let this = self.agents.this_message();
@@ -400,6 +451,10 @@ impl Render for AgentsPane {
                 .tag("agents-pane")
                 .into_any_element();
         };
+        let member = selected.role.starts_with(wack_core::agents::swarm::PREFIX);
+        let writable = !member || board.as_ref().is_some_and(|b| {
+            b.phase == wack_core::agents::swarm::Phase::Live && b.members.iter().any(|m| !m.failed && m.id.as_ref() == Some(&selected.id))
+        });
         let working = selected.status.active();
         let running = selected.status == Status::Running;
         let (word, colour) = transcript::agent_state_word(state(&selected), &theme);
@@ -527,6 +582,7 @@ impl Render for AgentsPane {
                 _ => theme.text_faint,
             }).child(match note {
                 Some((text, _)) => text,
+                None if member => "Posted publicly as @user on the swarm board.".into(),
                 None if working => "It reads your message before its next step.".into(),
                 None => "It works another round with what it learned; the chat hears its report.".into(),
             }));
@@ -539,7 +595,7 @@ impl Render for AgentsPane {
             .flex_col()
             .child(header)
             .child(div().id("agent-work").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll).child(work))
-            .child(footer);
+            .when(writable, |d| d.child(footer));
 
         div().track_focus(&self.focus).size_full().flex().flex_col().child(rows).child(detail).tag("agents-pane").into_any_element()
     }

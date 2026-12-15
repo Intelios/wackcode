@@ -371,6 +371,7 @@ pub struct Agent {
     cwd: PathBuf,
     tasks: Tasks,
     agents: Agents,
+    swarm: Option<crate::agents::swarm::Director>,
     recorder: Option<Arc<dyn Recorder>>,
     /// The sub-agent this is, for tools that keep its work apart (its own browser tabs).
     caller: Option<String>,
@@ -378,6 +379,15 @@ pub struct Agent {
     images: Images,
     /// The one folder file tools may reach (a Chat chat's scratchpad), from the profile.
     confine: Option<PathBuf>,
+}
+
+// Dropping the task while awaiting the provider or a child must not leave paid work running.
+impl Drop for Agent {
+    fn drop(&mut self) {
+        if let Some(swarm) = &self.swarm {
+            swarm.stop(true);
+        }
+    }
 }
 
 enum Planned {
@@ -417,11 +427,17 @@ impl Agent {
             cwd,
             tasks: Tasks::scratch(),
             agents: Agents::new(),
+            swarm: None,
             recorder: None,
             caller: None,
             images,
             confine,
         }
+    }
+
+    pub(crate) fn with_swarm(mut self, swarm: crate::agents::swarm::Director) -> Self {
+        self.swarm = Some(swarm.clone());
+        self.with_feature(Box::new(swarm))
     }
 
     /// Keeps pictures in `images` instead of beside this agent's session: a sub-agent shares its
@@ -471,6 +487,9 @@ impl Agent {
 
     /// Tells the recorder about one finished model invocation.
     fn record(&self, purpose: Purpose, started: Instant, outcome: CallOutcome, usage: Option<Usage>) {
+        if let (Some(swarm), Some(usage)) = (&self.swarm, usage) {
+            swarm.record(usage);
+        }
         usage::report(&self.recorder, purpose, &self.settings.model, started, outcome, usage);
     }
 
@@ -518,7 +537,14 @@ impl Agent {
         // Saved after the user's message so rewinding to before this message restores the state
         // that stood before it (e.g. a plan awaiting review before approval or revision).
         self.save_state(events)?;
-        self.turns(control, events).await
+        let result = self.turns(control, events).await;
+        if let Some(swarm) = &self.swarm {
+            for child in swarm.stop(control.stopped()) {
+                child.ended().await;
+            }
+            self.save_state(events)?;
+        }
+        result
     }
 
     /// Runs with no message from the user, for news a feature has for the model (a background
@@ -576,7 +602,9 @@ impl Agent {
     /// parent's. Constant through the run, so publishing once as it starts is exact; every entry
     /// point publishes before its first step.
     fn publish_copy_source(&self) {
-        self.agents.set_copy_source(self.system.clone(), self.registry.clone(), self.settings.clone());
+        if self.swarm.is_none() {
+            self.agents.set_copy_source(self.system.clone(), self.registry.clone(), self.settings.clone());
+        }
     }
 
     /// Asks the model and runs its tools until it stops.
@@ -585,9 +613,25 @@ impl Agent {
         // A feature sent the model back once this run (`Feature::follow_up`).
         let mut followed_up = false;
         let mut threshold_compaction_failed = false;
+        let mut answer_steering = false;
         loop {
             if control.stopped() {
                 return Ok(Outcome::Stopped);
+            }
+            if let Some(swarm) = self.swarm.clone() {
+                if swarm.over_limit() {
+                    return Err("The swarm coordinator reached its turn limit. Check the board for unfinished work.".into());
+                }
+                while !answer_steering && swarm.waiting() {
+                    self.save_state(events)?;
+                    tokio::select! {
+                        () = control.cancel.cancelled() => return Ok(Outcome::Stopped),
+                        () = control.steering() => { swarm.wake(); break; }
+                        () = swarm.changed() => {}
+                    }
+                }
+                answer_steering = false;
+                self.save_state(events)?;
             }
             if self.over_threshold() && !threshold_compaction_failed {
                 // A failure here is not fatal: the request is still tried, and if it really is
@@ -757,7 +801,10 @@ impl Agent {
                 }
             };
             let (response, thought_ms) = match attempt_outcome {
-                AttemptOutcome::Steered => continue,
+                AttemptOutcome::Steered => {
+                    answer_steering = true;
+                    continue;
+                }
                 AttemptOutcome::Overflow => {
                     compacted_for_overflow = true;
                     match self.compact(None, true, control, events).await {
@@ -793,10 +840,14 @@ impl Agent {
                 if let Some(text) = control.take_steering() {
                     self.session.push(Message::user(text.clone()), None)?;
                     events(Event::Steered(text));
+                    answer_steering = true;
                     continue;
                 }
                 // News that arrived while the model wrote its last reply is read before it stops.
                 if self.features.iter().any(|feature| feature.pending()) {
+                    continue;
+                }
+                if self.swarm.as_ref().is_some_and(|swarm| swarm.recover()) {
                     continue;
                 }
                 let reply = response.message.text();
@@ -833,6 +884,7 @@ impl Agent {
             if let Some(text) = &steered {
                 // Results come first: a provider reads the message's start as the calls' answers.
                 content.push(Block::Text { text: text.clone() });
+                answer_steering = true;
                 events(Event::Steered(text.clone()));
             }
             self.session.push(Message { role: Role::User, content }, None)?;
@@ -1273,7 +1325,7 @@ mod tests {
             let registry = Arc::new(Registry::new(kit.tools()).unwrap());
             let provider = Arc::new(ScriptedProvider::new(Vec::new()));
             let session = Session::open(session.path()).unwrap();
-            (names, kit.attach(Agent::new(provider, registry, session, &Profile::code(), settings)).system)
+            (names, kit.attach(Agent::new(provider, registry, session, &Profile::code(), settings)).system.clone())
         };
 
         let (names, system) = build(Some(memory.clone()), true);

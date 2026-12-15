@@ -28,7 +28,7 @@ impl AgentsFeature {
         // The app may have restored the list already, so this asks the registry, not `restore`.
         let orphans = saved
             .into_iter()
-            .filter(|info| info.status.active() && agents.get(&info.id).is_some_and(|child| !child.active() && child.info().status == super::Status::Interrupted))
+            .filter(|info| !info.role.starts_with("swarm:") && info.status.active() && agents.get(&info.id).is_some_and(|child| !child.active() && child.info().status == super::Status::Interrupted))
             .map(|info| Note {
                 tag: format!("{NOTE_PREFIX}{}:interrupted", info.id),
                 text: format!(
@@ -68,7 +68,7 @@ impl Feature for AgentsFeature {
             .agents
             .active()
             .into_iter()
-            .filter(|info| info.background)
+            .filter(|info| info.background && !info.role.starts_with("swarm:"))
             .map(|info| format!("- {} ({} · {})", info.id, info.role, info.description))
             .collect();
         if working.is_empty() {

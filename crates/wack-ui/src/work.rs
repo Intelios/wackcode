@@ -125,6 +125,7 @@ pub fn entry_items(
                     text: text.clone().into(),
                     steered: *steered,
                     command: command.as_ref().map(|command| CommandShown {
+                        swarm: conversation.boards.get(&index).map(crate::panes::agents::SwarmSummary::from),
                         name: format!("/{}", command.name).into(),
                         args: command.args.clone().into(),
                         open: open.contains(&key),
@@ -1406,6 +1407,7 @@ pub fn sentence(rows: &[WorkRow]) -> String {
                 _ if n == 1 => "used a skill".to_string(),
                 _ => format!("used {n} skills"),
             },
+            "swarm" => "coordinated the swarm".to_string(),
             "memory" => "used memory".to_string(),
             "mcp" => if n == 1 { "used an MCP tool".to_string() } else { format!("used {n} MCP tools") },
             "canvas" => "worked on the canvas".to_string(),
@@ -1589,6 +1591,7 @@ fn kind_of(row: &WorkRow) -> Option<&'static str> {
         "Fetched" => "fetch",
         "Searched the web" => "web",
         AGENT_VERB | "Reported" => "agent",
+        "Coordinated" => "swarm",
         "Asked" => "ask",
         "Used skill" => "skill",
         "Saved memory" | "Updated memory" | "Recalled memory" | "Forgot memory" => "memory",
@@ -1757,6 +1760,16 @@ pub fn tool_row(tool: &ToolStep, cwd: &Path, live: bool) -> WorkRow {
     let ok = result.filter(|result| !result.is_error).map(|result| result.text.as_str());
 
     let (verb, target, success_meta, detail): (&str, Target, Option<String>, Option<Detail>) = match tool.name.as_str() {
+        name if wack_core::agents::swarm::is_tool(name) => {
+            let action = match name {
+                "swarm_assign" => "worker assignments",
+                "swarm_post" => "a board update",
+                "swarm_read" => "board review",
+                "swarm_verify" => "verification",
+                _ => "the final report",
+            };
+            ("Coordinated", Target::Words(action.into()), None, ok.map(|text| Detail::Text(text.to_string().into())))
+        }
         // Loading a skill is the agent choosing to follow it, so it reads as that, named by its
         // folder. The path's shape decides, not the skills on disk now, so an old chat still reads
         // right after a skill is renamed or removed.

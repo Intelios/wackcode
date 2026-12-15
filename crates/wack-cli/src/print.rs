@@ -40,6 +40,7 @@ struct State {
     thinking: bool,
     usage: Usage,
     replies: u32,
+    posts: usize,
 }
 
 pub struct Printer {
@@ -73,6 +74,7 @@ impl Printer {
                 Self::stream(&mut state, &dim(&text));
             }
             Event::ToolStart { .. } | Event::ToolInput { .. } => {}
+            Event::ToolCall { name, .. } | Event::ToolResult { name, is_error: false, .. } if wack_agent::agents::swarm::is_tool(&name) => {}
             Event::ToolCall { name, input, .. } => {
                 state.thinking = false;
                 Self::break_line(&mut state);
@@ -147,6 +149,15 @@ impl Printer {
                 if let Some(list) = TodoList::from_value(&value) {
                     Self::break_line(&mut state);
                     println!("{}", dim(&todo_line(&list)));
+                }
+            }
+            Event::State { key, value } if key.starts_with(wack_agent::agents::swarm::PREFIX) => {
+                if let Ok(board) = serde_json::from_value::<wack_agent::agents::swarm::Board>(value) {
+                    for post in board.posts.iter().skip(state.posts) {
+                        let line: String = post.text.lines().next().unwrap_or_default().chars().take(140).collect();
+                        eprintln!("{}", dim(&format!("#{} @{} → @{}  {line}",post.number,post.from,post.to.join(" @"))));
+                    }
+                    state.posts = board.posts.len();
                 }
             }
             Event::State { .. } => {}

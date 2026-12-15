@@ -6,7 +6,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    path::Path,
+    path::{Path, PathBuf},
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -494,7 +494,7 @@ fn turn_work_items(
                 work_index += 1;
                 let group_live = turn.live && is_last;
                 let last_step = steps.last().map(|(step_index, _)| *step_index);
-                let rows: Vec<WorkRow> = steps
+                let mut rows: Vec<WorkRow> = steps
                     .iter()
                     // The todo list has its own place by the composer; its calls are bookkeeping.
                     .filter(|(_, step)| !matches!(step, Step::Tool(tool) if tool.name == wack_core::todo::TODO))
@@ -505,6 +505,9 @@ fn turn_work_items(
                         step_row(step, &format!("{key}-{step_index}"), cwd, group_live, thinking_now, open, agents, now)
                     })
                     .collect();
+                // In-project files read by name alone, except where a collision or a generic
+                // name would make the row ambiguous: those get their folder back, faint.
+                disambiguate_paths(&mut rows);
                 if rows.is_empty() && !group_live {
                     continue;
                 }
@@ -746,14 +749,17 @@ fn gather_pictures(rows: Vec<WorkRow>, open: &HashSet<String>) -> Vec<WorkRow> {
         let joins = picture_read(&row) && gathered.last().is_some_and(&picture_read);
         if !joins {
             files = match &row.target {
+                Target::Path { full, .. } if picture_read(&row) => vec![full.to_string()],
                 Target::Code(path) if picture_read(&row) => vec![path.to_string()],
                 _ => Vec::new(),
             };
             gathered.push(row);
             continue;
         }
-        if let Target::Code(path) = &row.target {
-            files.push(path.to_string());
+        match &row.target {
+            Target::Path { full, .. } => files.push(full.to_string()),
+            Target::Code(path) => files.push(path.to_string()),
+            _ => {}
         }
         let Some(last) = gathered.last_mut() else { continue };
         last.pictures.extend(row.pictures);
@@ -834,6 +840,7 @@ pub fn activity(rows: &[WorkRow]) -> Option<String> {
     }
     let verb = present(&row.verb);
     let target = match &row.target {
+        Target::Path { name, .. } => name.to_string(),
         Target::Code(text) if row.verb.as_ref() == "Fetched" => text.split('/').next().unwrap_or(text).to_string(),
         Target::Code(text) if row.verb.as_ref() != "Ran" => text.rsplit('/').next().unwrap_or(text).to_string(),
         Target::Code(text) | Target::Words(text) | Target::Note(text, _) => text.to_string(),
@@ -1330,6 +1337,7 @@ pub fn sentence(rows: &[WorkRow]) -> String {
     for row in rows {
         let Some(name) = kind_of(row) else { continue };
         let subject = match &row.target {
+            Target::Path { full, .. } => full.to_string(),
             Target::Code(text) | Target::Words(text) => text.to_string(),
             _ => String::new(),
         };
@@ -1728,6 +1736,113 @@ pub(crate) fn shown_path(path: &str, cwd: &Path) -> String {
     Path::new(path).strip_prefix(cwd).map(|relative| relative.display().to_string()).unwrap_or_else(|_| path.to_string())
 }
 
+/// A file path as the transcript shows it, classified against the project lexically (never
+/// touching the disk: rendering must not do I/O). `full` is project-relative for a file inside
+/// the project, or the path as written (absolute, `~/…`, or normalized through `..`) outside
+/// it; `name` is the basename the row reads; `folder` is `Some` only outside the project —
+/// inside, a faint tail appears later and only where a collision or a generic name needs it
+/// ([`disambiguate_paths`]).
+pub(crate) fn classify_path(raw: &str, cwd: &Path) -> Target {
+    let written = raw.trim().trim_end_matches('/');
+    let stripped = written.strip_prefix("file://").unwrap_or(written);
+    let typed = Path::new(stripped);
+    // `~` never resolves here: it is the user's home, which is never the project.
+    let tilde = stripped.starts_with('~');
+    let absolute = if tilde || typed.is_absolute() {
+        typed.to_path_buf()
+    } else {
+        cwd.join(typed)
+    };
+    let mut normalized = PathBuf::new();
+    for part in absolute.components() {
+        match part {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other),
+        }
+    }
+    let inside = !tilde && normalized.starts_with(cwd);
+    let full = if inside {
+        normalized.strip_prefix(cwd).unwrap_or(&normalized).display().to_string()
+    } else if tilde {
+        stripped.to_string()
+    } else {
+        normalized.display().to_string()
+    };
+    let trimmed = full.trim_end_matches('/');
+    let (folder, name) = match trimmed.rsplit_once('/') {
+        Some((folder, name)) if !name.is_empty() => (Some(folder.to_string()), name.to_string()),
+        _ => (None, trimmed.to_string()),
+    };
+    Target::Path {
+        full: full.into(),
+        name: name.into(),
+        folder: if inside { None } else { folder.map(Into::into) },
+        outside: !inside,
+    }
+}
+
+/// Whether a file's basename says nothing without its folder (`mod.rs`, `index.ts`): its stem
+/// is one every project reuses.
+pub(crate) fn generic_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    matches!(stem, "mod" | "lib" | "main" | "index" | "__init__")
+}
+
+/// Adds faint folder tails to the in-project path rows of a group that need one: rows sharing a
+/// basename get the shortest trailing folder suffix that tells them apart, and generic names
+/// (`mod.rs`) get their parent folder. Outside rows already carry their folder from
+/// [`classify_path`]. Idempotent: computed from `full`, so a live group rebuilt each frame
+/// converges rather than accumulates.
+pub(crate) fn disambiguate_paths(rows: &mut [WorkRow]) {
+    // Owned copies up front: the hints are computed before any row is touched.
+    let paths: Vec<Option<(String, String)>> = rows
+        .iter()
+        .map(|row| match &row.target {
+            Target::Path { full, name, outside: false, .. } => Some((full.to_string(), name.to_string())),
+            _ => None,
+        })
+        .collect();
+    let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (at, path) in paths.iter().enumerate() {
+        if let Some((_, name)) = path {
+            by_name.entry(name.as_str()).or_default().push(at);
+        }
+    }
+    // What each row's folder should become, if anything: a collision's shortest distinguishing
+    // trailing suffix, else a generic name's parent folder.
+    let mut folders: HashMap<usize, String> = HashMap::new();
+    for (name, ats) in &by_name {
+        let distinct: HashSet<&str> = ats.iter().filter_map(|at| paths[*at].as_ref().map(|(full, _)| full.as_str())).collect();
+        if distinct.len() > 1 {
+            let entries: Vec<(String, String)> = ats.iter().filter_map(|at| paths[*at].clone()).collect();
+            for (path, hint) in crate::changes_card::disambiguate_folders(&entries) {
+                // Every row of the file takes the hint, not just the first: one file edited
+                // twice shows the same folder on both rows.
+                for at in ats.iter().filter(|at| paths[**at].as_ref().is_some_and(|(full, _)| *full == path)) {
+                    folders.insert(*at, hint.trim_end_matches('/').to_string());
+                }
+            }
+        } else if generic_name(name) {
+            for at in ats {
+                if let Some((full, _)) = &paths[*at] {
+                    let parent = full.trim_end_matches('/').rsplit('/').nth(1).unwrap_or_default();
+                    if !parent.is_empty() {
+                        folders.insert(*at, parent.to_string());
+                    }
+                }
+            }
+        }
+    }
+    for (at, folder) in folders {
+        if let Target::Path { folder: shown, .. } = &mut rows[at].target {
+            *shown = Some(folder.into());
+        }
+    }
+}
+
 fn text_field<'a>(input: &'a Option<Value>, name: &str) -> Option<&'a str> {
     input.as_ref()?.get(name)?.as_str()
 }
@@ -1782,7 +1897,7 @@ pub fn tool_row(tool: &ToolStep, cwd: &Path, live: bool) -> WorkRow {
         ),
         "read" => (
             "Read",
-            Target::Code(path("path").unwrap_or_default().into()),
+            text_field(input, "path").map(|raw| classify_path(raw, cwd)).unwrap_or_else(|| Target::Code("".into())),
             ok.map(|text| match picture_size(text) {
                 Some(size) => size,
                 None if text.starts_with("(The file is empty") => "empty".into(),
@@ -1797,7 +1912,7 @@ pub fn tool_row(tool: &ToolStep, cwd: &Path, live: bool) -> WorkRow {
             let (added, removed) = tool.result.as_ref().and_then(|result| replaced_counts(&result.text)).unwrap_or((lines.len(), 0));
             (
                 "Wrote",
-                Target::Code(path("path").unwrap_or_default().into()),
+                text_field(input, "path").map(|raw| classify_path(raw, cwd)).unwrap_or_else(|| Target::Code("".into())),
                 None,
                 (!lines.is_empty()).then(|| Detail::Diff(Diff { path: path("path").unwrap_or_default().into(), lines: cap(lines), added, removed })),
             )
@@ -1822,7 +1937,7 @@ pub fn tool_row(tool: &ToolStep, cwd: &Path, live: bool) -> WorkRow {
             };
             (
                 "Edited",
-                Target::Code(path("path").unwrap_or_default().into()),
+                text_field(input, "path").map(|raw| classify_path(raw, cwd)).unwrap_or_else(|| Target::Code("".into())),
                 None,
                 (!lines.is_empty()).then(|| Detail::Diff(Diff { path: path("path").unwrap_or_default().into(), lines: cap(lines), added, removed })),
             )
@@ -2093,17 +2208,17 @@ pub fn tool_row(tool: &ToolStep, cwd: &Path, live: bool) -> WorkRow {
 /// work the model is doing, not as words still arriving.
 fn call_writing_words(tool: &ToolStep, cwd: &Path) -> (&'static str, Target) {
     let writing = tool.writing.as_ref();
-    let file = writing.and_then(|writing| writing.path()).map(|path| shown_path(&path, cwd));
+    let file = writing.and_then(|writing| writing.path());
     let words = |text: &str| Target::Words(text.to_string().into());
     match tool.name.as_str() {
         wack_core::plan::PLAN_MODE_COMPLETE => ("Writing", words("the plan")),
         wack_core::plan::READ_PLAN => ("Reading", words("the plan")),
         "write" => match file {
-            Some(file) => ("Writing", Target::Code(file.into())),
+            Some(file) => ("Writing", classify_path(&file, cwd)),
             None => ("Writing", words("a file")),
         },
         "edit" => match file {
-            Some(file) => ("Editing", Target::Code(file.into())),
+            Some(file) => ("Editing", classify_path(&file, cwd)),
             None => ("Editing", words("a file")),
         },
         "bash" => ("Preparing", words("a command")),
@@ -2992,9 +3107,77 @@ mod tests {
         );
         let row = tool_row(&edit, cwd, false);
         assert_eq!(row.verb.as_ref(), "Edited");
-        assert!(matches!(&row.target, Target::Code(path) if path.as_ref() == "src/main.rs"));
+        assert!(matches!(&row.target, Target::Path { full, name, folder: None, outside: false } if full.as_ref() == "src/main.rs" && name.as_ref() == "main.rs"));
         assert!(matches!(row.meta, Meta::Lines { added: 2, removed: 2 }));
         assert!(matches!(&row.detail, Some(Detail::Diff(diff)) if diff.lines.iter().any(|line| line.kind == LineKind::Gap)));
+    }
+
+    #[test]
+    fn paths_are_classified_inside_and_outside_the_project() {
+        let cwd = Path::new("/work/app");
+        let classified = |raw: &str| match classify_path(raw, cwd) {
+            Target::Path { full, name, folder, outside } => (full.to_string(), name.to_string(), folder.map(|f| f.to_string()), outside),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(classified("src/a.rs"), ("src/a.rs".into(), "a.rs".into(), None, false));
+        assert_eq!(classified("./src/a.rs"), ("src/a.rs".into(), "a.rs".into(), None, false));
+        assert_eq!(classified("/work/app/src/a.rs"), ("src/a.rs".into(), "a.rs".into(), None, false), "absolute inside still counts as inside");
+        assert_eq!(classified("a.rs"), ("a.rs".into(), "a.rs".into(), None, false));
+        assert_eq!(classified("/tmp/x.rs"), ("/tmp/x.rs".into(), "x.rs".into(), Some("/tmp".into()), true));
+        assert_eq!(classified("../elsewhere/x.rs"), ("/work/elsewhere/x.rs".into(), "x.rs".into(), Some("/work/elsewhere".into()), true), "a relative path that escapes is outside");
+        let (full, name, folder, outside) = classified("~/notes/x.rs");
+        assert!(outside && full == "~/notes/x.rs" && name == "x.rs" && folder.as_deref() == Some("~/notes"), "home is never the project");
+        assert_eq!(classified("src/../a.rs"), ("a.rs".into(), "a.rs".into(), None, false), ".. that stays inside is inside");
+        assert_eq!(classified("/work/applying/x.rs"), ("/work/applying/x.rs".into(), "x.rs".into(), Some("/work/applying".into()), true), "a sibling with a longer name is outside");
+    }
+
+    #[test]
+    fn in_project_rows_drop_the_folder_except_on_collision_or_generic_names() {
+        let path_row = |full: &str| WorkRow {
+            key: full.into(),
+            verb: "Edited".into(),
+            target: classify_path(full, Path::new("/repo")),
+            meta: Meta::None,
+            detail: None,
+            open: false,
+            agent: None,
+            pictures: Vec::new(),
+        };
+        // Unique, meaningful names: no folder.
+        let mut rows = vec![path_row("crates/wack-ui/src/work.rs"), path_row("src/theme.rs")];
+        disambiguate_paths(&mut rows);
+        assert!(rows.iter().all(|row| matches!(&row.target, Target::Path { folder: None, .. })), "{rows:?}");
+
+        // Colliding basenames: the shortest trailing folder suffix that tells them apart.
+        let mut rows = vec![path_row("packages/web/src/Button.tsx"), path_row("packages/cli/src/Button.tsx"), path_row("src/theme.rs")];
+        disambiguate_paths(&mut rows);
+        let folder_of = |row: &WorkRow| match &row.target {
+            Target::Path { folder, .. } => folder.as_ref().map(|folder| folder.to_string()),
+            _ => None,
+        };
+        assert_eq!(folder_of(&rows[0]).as_deref(), Some("web/src"));
+        assert_eq!(folder_of(&rows[1]).as_deref(), Some("cli/src"));
+        assert_eq!(folder_of(&rows[2]), None, "the unique file stays bare");
+
+        // A generic name keeps its parent even alone; a collision overrides it with the fuller hint.
+        let mut rows = vec![path_row("crates/retry/src/mod.rs"), path_row("src/theme.rs")];
+        disambiguate_paths(&mut rows);
+        assert_eq!(folder_of(&rows[0]).as_deref(), Some("src"));
+        assert_eq!(folder_of(&rows[1]), None);
+        let mut rows = vec![path_row("a/mod.rs"), path_row("b/mod.rs")];
+        disambiguate_paths(&mut rows);
+        assert_eq!(folder_of(&rows[0]).as_deref(), Some("a"));
+        assert_eq!(folder_of(&rows[1]).as_deref(), Some("b"));
+
+        // Root-level generic names have no parent to show, and outside files keep their own.
+        let mut rows = vec![path_row("lib.rs"), path_row("/tmp/elsewhere/lib.rs")];
+        disambiguate_paths(&mut rows);
+        assert_eq!(folder_of(&rows[0]), None, "no parent inside the project");
+        assert_eq!(folder_of(&rows[1]).as_deref(), Some("/tmp/elsewhere"), "outside rows are never stripped");
+
+        // Idempotent: rebuilding a live group converges.
+        disambiguate_paths(&mut rows);
+        assert_eq!(folder_of(&rows[1]).as_deref(), Some("/tmp/elsewhere"));
     }
 
     #[test]
@@ -3607,7 +3790,8 @@ mod tests {
         assert_eq!(work.rows[0].verb.as_ref(), "Writing");
         assert!(matches!(&work.rows[0].target, Target::Words(words) if words.as_ref() == "the plan"), "no count of characters");
         assert!(matches!(&work.rows[0].meta, Meta::Clock(time) if time.as_ref() == "7s"));
-        assert!(matches!(&work.rows[1].target, Target::Code(path) if path.as_ref() == "src/lib.rs"));
+        // `lib.rs` is a generic name: its parent folder stays, faint, or it would read as nothing.
+        assert!(matches!(&work.rows[1].target, Target::Path { full, name, folder: Some(folder), outside: false } if full.as_ref() == "src/lib.rs" && name.as_ref() == "lib.rs" && folder.as_ref() == "src"));
     }
 
     #[test]

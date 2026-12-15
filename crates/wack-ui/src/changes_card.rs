@@ -8,8 +8,10 @@
 //!   `"Edited N file(s)"`, or `"Changed N files"`, with net `+added −removed` totals and a button
 //!   to open the Changes pane (`ShowChanges`).
 //! - Surfaces up to [`MAX_SHOWN_FILES`] (3) files with a `"Show N more"` / `"Show less"` toggle.
-//!   Colliding basenames show their shortest distinguishing trailing folder suffix; non-colliding
-//!   deep paths shorten to `…/parent/`.
+//!   Files inside the project read by their name alone — the folder is the user's own tree —
+//!   except colliding basenames, which show their shortest distinguishing trailing folder
+//!   suffix, and generic names (`mod.rs`), which keep their parent folder. Files outside the
+//!   project keep their folder, deep paths shortened to `…/parent/`.
 //! - Clicking a file row expands its inline diff right inside the card, with a copy button and a
 //!   link to jump to that file in the Changes pane. Expansion state lives in the chat's `open` set
 //!   via `Handlers::toggle`, never in this view.
@@ -31,9 +33,9 @@ use crate::{
     tags::Tag,
     theme::Theme,
     tooltip::tip,
-    transcript::{DiffLine, Handlers, LineKind, diff_line_in},
+    transcript::{DiffLine, Handlers, LineKind, Target, diff_line_in},
     typography::{MONO_FONT, Type, Typography},
-    work::{cap, edit_lines, plural, shown_path, write_lines},
+    work::{cap, classify_path, edit_lines, generic_name, plural, write_lines},
 };
 
 /// The most files shown before folding the rest behind "Show N more".
@@ -115,17 +117,21 @@ struct FileAcc {
 }
 
 /// Normalizes a tool's `path` argument relative to `cwd` so repeated touches to the same file
-/// (relative, `./`-prefixed, or absolute inside `cwd`) fold into one row.
+/// (relative, `./`-prefixed, or absolute inside `cwd`) fold into one row. Paths outside the
+/// project stay absolute (or as written), so they never masquerade as project files.
 fn normalize_path(raw: &str, cwd: &Path) -> String {
-    let relative = shown_path(raw, cwd);
-    let mut trimmed = relative.as_str();
+    let full = match classify_path(raw, cwd) {
+        Target::Path { full, .. } => full.to_string(),
+        _ => raw.to_string(),
+    };
+    let mut trimmed = full.as_str();
     while let Some(rest) = trimmed.strip_prefix("./") {
         trimmed = rest;
     }
     if trimmed.len() > 1 {
         trimmed = trimmed.trim_end_matches('/');
     }
-    if trimmed.is_empty() { relative } else { trimmed.to_string() }
+    if trimmed.is_empty() { full } else { trimmed.to_string() }
 }
 
 /// Shortens a deep path for display, matching version 2's `displayPath`.
@@ -154,7 +160,8 @@ fn split_path(path: &str) -> (String, String) {
 
 /// Shortest distinguishing trailing folder suffixes for files that share a basename.
 /// Example: `packages/web/src/Button.tsx` + `packages/cli/src/Button.tsx` -> `"web/src/"` vs `"cli/src/"`.
-fn disambiguate_folders(entries: &[(String, String)]) -> HashMap<String, String> {
+/// Shared with the work log's rows (`work::disambiguate_paths`).
+pub(crate) fn disambiguate_folders(entries: &[(String, String)]) -> HashMap<String, String> {
     let mut by_name: HashMap<&str, Vec<&str>> = HashMap::new();
     for (path, name) in entries {
         by_name.entry(name.as_str()).or_default().push(path.as_str());
@@ -361,7 +368,19 @@ pub fn from_turn(turn: &Turn, turn_key: &str, cwd: &Path, open: &HashSet<String>
 
     for (index, (path, default_dir, name)) in raw_splits.into_iter().enumerate() {
         let acc = by_path.remove(&path).expect("present");
-        let dir = hints.get(&path).cloned().unwrap_or(default_dir);
+        // Inside the project the folder is noise: it shows only to tell colliding basenames
+        // apart or to give a generic name (`mod.rs`) its parent. Outside, it stays.
+        let outside = path.starts_with('/') || path.starts_with('~');
+        let dir = if let Some(hint) = hints.get(&path) {
+            hint.clone()
+        } else if outside {
+            default_dir
+        } else if generic_name(&name) {
+            let parent = path.trim_end_matches('/').rsplit('/').nth(1).unwrap_or_default();
+            if parent.is_empty() { String::new() } else { format!("{parent}/") }
+        } else {
+            String::new()
+        };
         let file_key = format!("{card_key}-file-{index}");
         let copy_text = format_copy_text(acc.only_writes, &acc.copy_chunks);
         total_added += acc.added;
@@ -716,7 +735,7 @@ mod tests {
         let card = from_turn(&one_edit, "turn-1", Path::new("/repo"), &HashSet::new()).unwrap();
         assert_eq!(card.heading.as_ref(), "Edited 1 file");
         assert_eq!(card.files[0].path.as_ref(), "crates/wack-llm/src/sse.rs");
-        assert_eq!(card.files[0].dir.as_ref(), "…/src/");
+        assert_eq!(card.files[0].dir.as_ref(), "", "a project file's folder is the user's own tree: no tail");
         assert_eq!(card.files[0].name.as_ref(), "sse.rs");
         assert_eq!((card.added, card.removed), (2, 1));
 
@@ -728,7 +747,7 @@ mod tests {
         assert_eq!(card.heading.as_ref(), "Created 2 files");
         assert_eq!((card.added, card.removed), (3, 0));
         assert_eq!(card.files[0].dir.as_ref(), "");
-        assert_eq!(card.files[1].dir.as_ref(), "src/");
+        assert_eq!(card.files[1].dir.as_ref(), "", "shallow or deep, a project file reads by name alone");
     }
 
     #[test]
@@ -796,6 +815,20 @@ mod tests {
         let card = from_turn(&turn, "turn-1", Path::new("/repo"), &HashSet::new()).unwrap();
         assert_eq!(card.files[0].dir.as_ref(), "");
         assert_eq!(card.files[1].dir.as_ref(), "src/");
+    }
+
+    #[test]
+    fn in_project_files_drop_their_folder_unless_generic_or_outside() {
+        let turn = turn_with(vec![
+            tool_step("e1", "edit", json!({ "path": "deeply/nested/dir/app.rs", "edits": [{ "old_text": "a", "new_text": "b" }] }), Some(("Edited.", false))),
+            tool_step("e2", "edit", json!({ "path": "crates/retry/mod.rs", "edits": [{ "old_text": "a", "new_text": "b" }] }), Some(("Edited.", false))),
+            tool_step("e3", "edit", json!({ "path": "/tmp/scratch/notes.rs", "edits": [{ "old_text": "a", "new_text": "b" }] }), Some(("Edited.", false))),
+        ]);
+        let card = from_turn(&turn, "turn-1", Path::new("/repo"), &HashSet::new()).unwrap();
+        assert_eq!(card.files[0].dir.as_ref(), "", "an ordinary project file reads by name alone, however deep");
+        assert_eq!(card.files[1].dir.as_ref(), "retry/", "a generic name keeps its parent folder");
+        assert_eq!(card.files[2].dir.as_ref(), "…/scratch/", "outside the project the folder stays, shortened");
+        assert_eq!(card.files[2].path.as_ref(), "/tmp/scratch/notes.rs");
     }
 
     #[test]

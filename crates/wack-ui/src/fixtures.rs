@@ -2893,6 +2893,21 @@ pub fn turn_changes_turn() -> Vec<Item> {
         Some("Edited Cargo.toml (1 change)."),
         START + 10_000,
     );
+    // One file outside the project: its row and its card keep the full path, faint.
+    call(
+        &mut conversation,
+        "tc-e5",
+        "edit",
+        json!({
+            "path": "/tmp/retry-harness/config.toml",
+            "edits": [{
+                "old_text": "max_wait = 30",
+                "new_text": "max_wait = 60"
+            }]
+        }),
+        Some("Edited /tmp/retry-harness/config.toml (1 change)."),
+        START + 12_000,
+    );
     call(&mut conversation, "tc-b1", "bash", json!({ "command": "cargo test -p wack-llm retry" }), Some("test result: ok. 11 passed; 0 failed"), START + 13_000);
     conversation.apply(
         &Event::Text("Moved the retry ceiling into `retry::policy` and wired `Retry-After` parsing into `http.rs` and `wack-core`. All 11 retry tests pass.".into()),
@@ -2923,7 +2938,7 @@ pub fn turn_changes_turn() -> Vec<Item> {
     conversation.apply(&Event::Reply { usage: Some(Usage { input: 840, output: 420, cache_read: 19_200, cache_write: 0 }) }, t2 + 7_000);
     conversation.finish(&Ok(Outcome::Done), t2 + 8_000);
 
-    items(&conversation, &["turn-1-changes-file-1"], t2 + 12_000)
+    items(&conversation, &["turn-1-changes-file-1", "turn-1-changes-more"], t2 + 12_000)
 }
 
 /// A Code chat showing compaction summaries: a collapsed manual compaction boundary and an

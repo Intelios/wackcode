@@ -13,8 +13,11 @@
 //!   until the reader opens it, live or settled (the owner's pick, 2026-12-05, after Claude
 //!   Desktop). Settled, the line is what it did, its chevron after the words ("Read 3 files and
 //!   ran a command ›"); opened, every row hangs under it, indented, in words alone, no icons: the
-//!   verb in grey, what it acted on in the body ink (a file's name, then its folder faint; a
-//!   command in mono), then what came of it (+/− in the diff colours, a pass in success's, a
+//!   verb in grey, what it acted on in the body ink (a file in the project by its name alone —
+//!   its folder is the user's own tree, so it is noise — with the folder faint only when the file
+//!   is outside the project, or when a collision or a generic name like `mod.rs` would read
+//!   ambiguous without it; a command in mono), then what came of it (+/− in the diff colours, a
+//!   pass in success's, a
 //!   failure in danger's). A row with more to show (a diff, a command's output) opens in place.
 //!   Opening and closing move: what opens grows under its line as its chevron turns
 //!   ([`unfolding`]).
@@ -326,6 +329,11 @@ impl WorkRow {
 pub enum Target {
     /// A path or a command, in mono.
     Code(SharedString),
+    /// A file the step acted on, already classified against the project (`work::classify_path`):
+    /// `full` is project-relative inside it, or as written outside; `name` is what the row
+    /// shows; `folder` is the faint tail, present only outside the project, on a basename
+    /// collision, or for a generic name (`mod.rs`) — never for an ordinary project file.
+    Path { full: SharedString, name: SharedString, folder: Option<SharedString>, outside: bool },
     /// Words: a search, what a call does.
     Words(SharedString),
     /// What the model said between steps, shown whole: its text, and that parsed as Markdown.
@@ -1410,26 +1418,18 @@ fn starting(work: &Work, theme: &Theme, handlers: &Handlers) -> AnyElement {
         .into_any_element()
 }
 
-/// Verbs whose subject is a path, shown as its file's name with its folder after it, faint.
-fn names_a_path(verb: &str) -> bool {
-    matches!(verb, "Read" | "Edited" | "Wrote" | "Listed" | "Writing" | "Editing")
-}
-
-/// A path as a file's name, then its folder, faint: "retry.rs crates/wack-llm/src".
-fn path_words(path: &SharedString, theme: &Theme) -> AnyElement {
-    let trimmed = path.trim_end_matches('/');
-    let (folder, name) = match trimmed.rsplit_once('/') {
-        Some((folder, name)) => (Some(folder.to_string()), name.to_string()),
-        None => (None, trimmed.to_string()),
-    };
+/// A file's name, then its folder faint when the row carries one: only for a file outside the
+/// project, a basename collision, or a generic name (`work::classify_path` decides; the data
+/// says, the row does not re-split anything).
+fn path_words(name: &SharedString, folder: &Option<SharedString>, theme: &Theme) -> AnyElement {
     div()
         .min_w_0()
         .flex()
         .items_center()
         .gap(px(6.))
         .overflow_hidden()
-        .child(div().flex_none().typography(Type::StepStrong).text_color(theme.text).child(name))
-        .children(folder.map(|folder| div().min_w_0().truncate().typography(Type::Step).text_color(theme.text_faint).child(folder)))
+        .child(div().flex_none().typography(Type::StepStrong).text_color(theme.text).child(name.clone()))
+        .children(folder.clone().map(|folder| div().min_w_0().truncate().typography(Type::Step).text_color(theme.text_faint).child(folder)))
         .into_any_element()
 }
 
@@ -1503,7 +1503,7 @@ fn log_row(row: &WorkRow, live: bool, theme: &Theme, handlers: &Handlers) -> Any
             let id = SharedString::from(format!("{}-doing", row.key));
             div().min_w_0().truncate().typography(Type::Step).text_color(theme.text).child(crate::motion::shining_text(id, text.clone(), theme.text, theme.accent_text, handlers.still)).into_any_element()
         }
-        Target::Code(text) if names_a_path(&row.verb) => path_words(text, theme),
+        Target::Path { name, folder, .. } => path_words(name, folder, theme),
         Target::Code(text) => div().min_w_0().truncate().typography(Type::StepMono).text_color(theme.text).child(text.clone()).into_any_element(),
         Target::Words(text) => div().min_w_0().truncate().typography(Type::Step).text_color(theme.text).child(text.clone()).into_any_element(),
         Target::Note(..) | Target::Thought(_) | Target::Stream(_) => div().into_any_element(),

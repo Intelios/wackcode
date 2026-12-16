@@ -154,7 +154,7 @@ pub fn guide(cwd: &Path, today: &str, tools: &[&ToolSpec], co_author: Option<&st
     ]);
     lines.extend([
         String::new(),
-        "Pictures: to show the user a picture from this conversation in your reply, write `![what it shows](img:… \"Optional caption\")` with its `img:` reference (given with the picture, or found with list_images). Never invent references, and never use remote URLs or file paths you have not read. To show an image file you created or found on disk, call `read` on it first: it gets an `img:` reference (and, when you can see pictures, you verify what it looks like).".to_string(),
+        pictures_guidance("or found on disk"),
     ]);
     let reach = reach_for(tools);
     if !reach.is_empty() {
@@ -166,6 +166,12 @@ pub fn guide(cwd: &Path, today: &str, tools: &[&ToolSpec], co_author: Option<&st
         lines.extend([String::new(), list]);
     }
     lines.join("\n")
+}
+
+/// How the model shows the user a picture from the conversation. Both guides carry it, so the rule
+/// cannot drift between them; the only difference is where a model looks for a file it made.
+fn pictures_guidance(where_files: &str) -> String {
+    format!("Pictures: when your work took screenshots or read or made an image — or the user asked about a picture — show the picture that best answers or illustrates your reply inline in the final message, with `![what it shows](img:… \"Optional caption\")` and its `img:` reference (given with each picture as `[Picture reference: img:…]`, or found with list_images). A picture you saw or made is worth showing by default: don't only describe it in words. One or two are usually enough, and plain text is right when no picture helps. Never invent references, and never use remote URLs or file paths you have not read. To show an image file you created {where_files}, call `read` on it first: it gets an `img:` reference (and, when you can see pictures, you verify what it looks like).")
 }
 
 /// When to use the app's own tool families, ported from version 2's Code guide, written from the
@@ -240,7 +246,7 @@ pub fn chat_guide(today: &str, tools: &[&ToolSpec]) -> String {
     } else {
         add(format!("Files: this chat has a private scratchpad folder, which is your working directory. Your file tools ({}) work only inside it and anything outside is refused, so do not try. Use it for drafts and for files the user asks you to make, and say the file's name when you create or change one. The user opens the folder with Reveal scratchpad in the chat's menu and can drop files into it for you to read.", files.join(", ")));
     }
-    add("Pictures: to show the user a picture from this conversation in your reply, write `![what it shows](img:… \"Optional caption\")` with its `img:` reference (given with the picture, or found with list_images). Never invent references, and never use remote URLs or file paths you have not read. To show an image file you created in the scratchpad, call `read` on it first: it gets an `img:` reference (and, when you can see pictures, you verify what it looks like).".into());
+    add(pictures_guidance("in the scratchpad"));
     if search {
         let then = if web { "read the best results with web_fetch before relying on them" } else { "say which results you relied on" };
         add(format!("web_search: searches the web and returns titles, links and short summaries. Use it for current or external facts instead of guessing, then {then}. Queries go to a third-party service, so never put private details in one."));
@@ -475,6 +481,20 @@ mod tests {
         let parts = chat_system(CHAT_PROMPT, "d", &[]);
         assert_eq!(parts.len(), 2);
         assert!(parts.iter().all(|part| !part.text.contains("Project rules")));
+    }
+
+    #[test]
+    fn both_guides_say_when_to_show_a_picture_in_the_final_reply() {
+        let folder = tempfile::tempdir().unwrap();
+        let code = guide(folder.path(), "2026-12-06", &[], None);
+        let chat = chat_guide("2026-12-06", &[]);
+        for text in [&code, &chat] {
+            assert!(text.contains("show the picture that best answers or illustrates your reply inline in the final message"), "{text}");
+            assert!(text.contains("A picture you saw or made is worth showing by default: don't only describe it in words."), "{text}");
+            assert!(text.contains("plain text is right when no picture helps"), "{text}");
+        }
+        assert!(code.contains("an image file you created or found on disk"));
+        assert!(chat.contains("an image file you created in the scratchpad"));
     }
 
     #[test]

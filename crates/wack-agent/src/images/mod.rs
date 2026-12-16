@@ -198,7 +198,13 @@ fn ingest_now(store: &Images, output: ToolOutput, tool: Option<&str>) -> ToolOut
                     append(&mut text, &format!("{which}{note}"));
                 }
                 if let Some(id) = &id {
-                    append(&mut text, &format!("{which}[Picture reference: {}]", reference(id)));
+                    let reference = reference(id);
+                    append(
+                        &mut text,
+                        &format!(
+                            "{which}[Picture reference: {reference}] To show it inline in your final reply, write ![what it shows]({reference} \"Optional caption\")."
+                        ),
+                    );
                     store.record(&store::Indexed { id: id.clone(), label: image.label.clone(), tool: tool.map(str::to_string) });
                 }
                 kept.push(Image { id, label: image.label, ..viewing.image });

@@ -3183,9 +3183,9 @@ mod tests {
         let steps = vec![call(&[("s1", "shot", json!({}))]), say("I see it.")];
         let mut rig = rig(steps, vec![Arc::new(Shot)]);
         assert_eq!(rig.run("look", &Control::new()).await, Ok(Outcome::Done));
-        assert_eq!(sent_result(&rig.provider.requests()[1]), ("The page.\n[Picture reference: img:4d44c07cf62f]".to_string(), 1));
+        assert_eq!(sent_result(&rig.provider.requests()[1]), ("The page.\n[Picture reference: img:4d44c07cf62f] To show it inline in your final reply, write ![what it shows](img:4d44c07cf62f \"Optional caption\").".to_string(), 1));
         // The transcript gets the text; the picture travels only in the conversation.
-        assert_eq!(rig.results(), [("The page.\n[Picture reference: img:4d44c07cf62f]".to_string(), false)]);
+        assert_eq!(rig.results(), [("The page.\n[Picture reference: img:4d44c07cf62f] To show it inline in your final reply, write ![what it shows](img:4d44c07cf62f \"Optional caption\").".to_string(), false)]);
 
         let reopened = Session::open(rig.agent.session().path()).unwrap();
         assert_eq!(reopened.messages(), rig.agent.session().messages());

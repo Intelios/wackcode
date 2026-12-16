@@ -78,10 +78,17 @@ fn show(question: &Question, number: usize, total: usize, wrap_up: bool) {
 impl Asking {
     /// Puts a question on screen. Its answer is the next line typed.
     pub fn ask(&self, id: String, questions: Vec<Question>, wrap_up: bool) {
-        if let Some(first) = questions.first() {
-            show(first, 1, questions.len(), wrap_up);
+        let mut slot = self.waiting.lock().unwrap();
+        let waiting = slot.get_or_insert_with(|| Waiting {
+            id: String::new(), questions: Vec::new(), wrap_up: false, answers: Vec::new(),
+        });
+        waiting.id = id;
+        waiting.questions.extend(questions);
+        waiting.wrap_up |= wrap_up;
+        let index = waiting.answers.len();
+        if let Some(next) = waiting.questions.get(index) {
+            show(next, index + 1, waiting.questions.len(), waiting.wrap_up);
         }
-        *self.waiting.lock().unwrap() = Some(Waiting { id, questions, wrap_up, answers: Vec::new() });
     }
 
     /// Takes a typed line as the answer to the question on screen. False when there is none, so
@@ -91,7 +98,8 @@ impl Asking {
         let Some(waiting) = slot.as_mut() else {
             return false;
         };
-        let question = &waiting.questions[waiting.answers.len()];
+        // A stale submission can race the arrival of the appended questions.
+        let Some(question) = waiting.questions.get(waiting.answers.len()) else { return true; };
         let done = match read_reply(question, line, waiting.wrap_up) {
             Reply::Cancel => Some(Answer::Cancelled),
             Reply::WrapUp => Some(Answer::WrapUp),
@@ -102,14 +110,14 @@ impl Asking {
                         show(next, waiting.answers.len() + 1, waiting.questions.len(), waiting.wrap_up);
                         None
                     }
-                    None => Some(Answer::Answered(std::mem::take(&mut waiting.answers))),
+                    None => Some(Answer::Answered(waiting.answers.clone())),
                 }
             }
         };
-        if let Some(answer) = done {
-            let id = waiting.id.clone();
+        if let Some(answer) = done
+            && control.answer(&waiting.id, answer)
+        {
             *slot = None;
-            control.answer(&id, answer);
         }
         true
     }
@@ -130,6 +138,26 @@ mod tests {
             options: vec![option("Small"), option("Large"), option("Both")],
             multi_select,
         }
+    }
+
+    #[test]
+    fn appending_keeps_the_previous_picks_and_current_question() {
+        let asking = Asking::default();
+        let control = Control::with_user();
+        let mut second = question(false);
+        second.id = "format".into();
+        asking.ask("q1".into(), vec![question(false), second], false);
+        assert!(asking.answer("1", &control));
+        let mut third = question(false);
+        third.id = "size".into();
+        asking.ask("q2".into(), vec![third], true);
+        let slot = asking.waiting.lock().unwrap();
+        let card = slot.as_ref().unwrap();
+        assert_eq!(card.id, "q2");
+        assert!(card.wrap_up);
+        assert_eq!(card.questions.len(), 3);
+        assert_eq!(card.answers[0].selected, ["Small"]);
+        assert_eq!(card.questions[card.answers.len()].id, "format");
     }
 
     fn picked(reply: Reply) -> (Vec<String>, Option<String>) {

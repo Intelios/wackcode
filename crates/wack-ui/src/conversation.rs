@@ -170,6 +170,7 @@ pub struct Turn {
     pub ended: Option<u64>,
     pub usage: Usage,
     pub live: bool,
+    pub waiting_for_answer: bool,
     pub end: Option<TurnEnd>,
     /// A retry is pending: why it failed, which retry it is, and when the next try fires.
     pub retrying: Option<RetryState>,
@@ -672,13 +673,14 @@ impl Conversation {
                 }
                 // A server that failed or stopped: the model was told, and the transcript says so.
                 HistoryEntry::Note { tag, text, .. } if tag.starts_with(MCP_NOTE_PREFIX) => conversation.held_notices.push(text.clone()),
-                HistoryEntry::Note { .. } => {}
+                HistoryEntry::Note { tag, text, .. } => conversation.answer_questions(tag, text),
                 // Always last; added after the final turn closes.
                 HistoryEntry::Rewound { .. } => {}
             }
         }
         conversation.flush_notices();
         conversation.close_turn(None);
+        Self::close_questions(&mut conversation.entries);
         if let Some(HistoryEntry::Rewound { files, canvas }) = history.last() {
             conversation.entries.push(Entry::Rewound { files: *files, canvas: *canvas });
         }
@@ -908,6 +910,28 @@ impl Conversation {
         self.plans().into_iter().find(|doc| doc.id == id)
     }
 
+    /// Resolve the original calls in place, including questions asked before steering.
+    fn answer_questions(&mut self, tag: &str, text: &str) {
+        if !tag.starts_with(wack_core::ask::ANSWER_PREFIX) { return; }
+        if let Some(turn) = self.current() {
+            turn.settle_reply();
+            turn.waiting_for_answer = false;
+        }
+        for (id, result) in wack_core::ask::answer_results(tag, text) {
+            for entry in self.entries.iter_mut().rev() {
+                if let Entry::Turn(turn) = entry
+                    && let Some(tool) = turn.tool(&id)
+                    && tool.name == wack_core::ask::ASK_USER_QUESTION
+                    && let Some(outcome) = &mut tool.result
+                    && outcome.text == wack_core::ask::PENDING
+                {
+                    outcome.text = result.to_string();
+                    break;
+                }
+            }
+        }
+    }
+
     /// The turn still being written to, if the last entry is one.
     fn current(&mut self) -> Option<&mut Turn> {
         match self.entries.last_mut() {
@@ -1122,6 +1146,7 @@ impl Conversation {
             return;
         }
         if let Event::Noted { tag, text } = event {
+            self.answer_questions(tag, text);
             if tag.starts_with(NOTE_PREFIX) || tag.starts_with(AGENT_NOTE_PREFIX) {
                 self.news(News { tag: tag.clone(), text: text.clone() }, Some(now), true);
             } else if tag.starts_with(MCP_NOTE_PREFIX) {
@@ -1200,7 +1225,12 @@ impl Conversation {
                 turn.notices.push(text.clone());
             }
             Event::Interrupted => turn.interrupt(),
-            Event::Steered(_) | Event::Question { .. } | Event::Noted { .. } | Event::Context { .. } => {}
+            Event::QuestionWaiting => {
+                turn.settle_reply();
+                turn.waiting_for_answer = true;
+            }
+            Event::Context { .. } => turn.waiting_for_answer = false,
+            Event::Steered(_) | Event::Question { .. } | Event::Noted { .. } => {}
         }
     }
 
@@ -1213,6 +1243,23 @@ impl Conversation {
             }),
             _ => None,
         })
+    }
+
+    // A stopped, failed or interrupted run leaves no card to answer.
+    fn close_questions(entries: &mut [Entry]) {
+        for entry in entries {
+            let Entry::Turn(turn) = entry else { continue; };
+            turn.waiting_for_answer = false;
+            for step in &mut turn.steps {
+                if let Step::Tool(tool) = step
+                    && tool.name == wack_core::ask::ASK_USER_QUESTION
+                    && let Some(result) = &mut tool.result
+                    && result.text == wack_core::ask::PENDING
+                {
+                    result.text.clear();
+                }
+            }
+        }
     }
 
     /// The run ended.
@@ -1228,6 +1275,8 @@ impl Conversation {
             turn.end = Some(end);
         }
         self.close_turn(Some(now));
+        let start = crate::work::run_start(&self.entries);
+        Self::close_questions(&mut self.entries[start..]);
     }
 
     /// A compaction the user asked for has started.
@@ -1491,6 +1540,32 @@ mod tests {
             Entry::Turn(turn) => Some(turn),
             _ => None,
         }).collect()
+    }
+
+    #[test]
+    fn batched_answers_resolve_original_calls_on_replay_and_live() {
+        let ask = wack_core::ask::ASK_USER_QUESTION;
+        let mut history = vec![at(Message::user("plan"), 1, None)];
+        let mut live = Conversation::default();
+        live.send("plan", 1);
+        for id in ["a", "b"] {
+            let input = json!({});
+            let pending = wack_core::ask::PENDING;
+            history.push(at(assistant(vec![Block::ToolUse { id: id.into(), name: ask.into(), input: input.clone() }]), 2, None));
+            history.push(at(results(&[(id, pending)], None), 3, None));
+            live.apply(&Event::ToolCall { id: id.into(), name: ask.into(), input }, 2);
+            live.apply(&Event::ToolResult { id: id.into(), name: ask.into(), content: pending.into(), is_error: false, images: vec![] }, 3);
+        }
+        let tag = r#"answers:[["a",0,3],["b",5,7]]"#;
+        let text = "yes\n\nno";
+        history.push(noted(tag, text));
+        live.apply(&Event::Noted { tag: tag.into(), text: text.into() }, 5);
+        for mut conversation in [live, Conversation::from_history(&history)] {
+            let turn = conversation.current().unwrap();
+            for (id, expected) in [("a", "yes"), ("b", "no")] {
+                assert_eq!(turn.tool(id).unwrap().result.as_ref().unwrap().text, expected);
+            }
+        }
     }
 
     #[test]

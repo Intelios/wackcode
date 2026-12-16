@@ -18,19 +18,17 @@
 //! comes back through [`Control::answer`].
 
 use std::{
-    collections::{HashMap, VecDeque},
-    future::Future,
+    collections::VecDeque,
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::Instant,
 };
 
 use futures::future::join_all;
 use serde_json::Value;
-use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use wack_llm::{
     Block, Delta, Effort, ErrorKind, Image, MAX_ATTEMPTS, Message, Provider, Request, RetryNotice, Role, StopReason,
@@ -39,7 +37,7 @@ use wack_llm::{
 
 use crate::{
     agents::Agents,
-    ask::{Answer, Question},
+    ask::{Answer, Question, Questions},
     commands::CommandUse,
     compaction::{self, Summary},
     images::{self, Images},
@@ -197,24 +195,14 @@ pub struct Control {
     /// Wakes a pending auto-retry backoff wait when the user clicks "Retry now".
     retry_now: Arc<tokio::sync::Notify>,
     interactive: Arc<AtomicBool>,
-    questions: Arc<Questions>,
+    pub(crate) questions: Arc<Questions>,
 }
 
-#[derive(Default)]
-struct Questions {
-    next: AtomicU64,
-    waiting: Mutex<HashMap<String, oneshot::Sender<Answer>>>,
-}
+struct QuestionScope<'a>(&'a Questions);
 
-/// Forgets a question nobody will answer: the run was stopped while it waited.
-struct Waiting<'a> {
-    questions: &'a Questions,
-    id: String,
-}
-
-impl Drop for Waiting<'_> {
+impl Drop for QuestionScope<'_> {
     fn drop(&mut self) {
-        self.questions.waiting.lock().unwrap().remove(&self.id);
+        self.0.clear();
     }
 }
 
@@ -236,22 +224,7 @@ impl Control {
 
     /// Answers the question with this id. False when it is no longer waiting.
     pub fn answer(&self, id: &str, answer: Answer) -> bool {
-        match self.questions.waiting.lock().unwrap().remove(id) {
-            Some(sender) => sender.send(answer).is_ok(),
-            None => false,
-        }
-    }
-
-    /// Registers a question and returns its id with the wait for its answer.
-    pub(crate) fn open_question(&self) -> (String, impl Future<Output = Answer> + '_) {
-        let id = format!("q{}", self.questions.next.fetch_add(1, Ordering::SeqCst) + 1);
-        let (sender, receiver) = oneshot::channel();
-        self.questions.waiting.lock().unwrap().insert(id.clone(), sender);
-        let waiting = Waiting { questions: &self.questions, id: id.clone() };
-        (id, async move {
-            let _waiting = waiting;
-            receiver.await.unwrap_or(Answer::Cancelled)
-        })
+        !self.stopped() && self.questions.answer(id, answer)
     }
 
     /// Stops the run. Running tools are cut off and the reply being written is dropped.
@@ -339,9 +312,11 @@ pub enum Event {
     Interrupted,
     Compacting,
     Compacted { usage: Option<Usage>, summary: Summary, tokens_before: u64, tokens_after: u64 },
-    /// A tool is waiting for the user to answer. Answer with [`Control::answer`]. `wrap_up`
+    /// Append these questions to the card, replacing its submission ID. Answer with [`Control::answer`]. `wrap_up`
     /// offers Ultra Plan's "Write the plan now".
     Question { id: String, questions: Vec<Question>, wrap_up: bool },
+    /// No independent work remains until the user submits the card.
+    QuestionWaiting,
     /// A feature saved its state: the todo list, the plan awaiting review.
     State { key: String, value: Value },
     /// A note the app wrote for the model was saved (a background task's news).
@@ -609,6 +584,7 @@ impl Agent {
 
     /// Asks the model and runs its tools until it stops.
     async fn turns(&mut self, control: &Control, events: EventSink<'_>) -> Result<Outcome, String> {
+        let _questions = QuestionScope(&control.questions);
         let mut compacted_for_overflow = false;
         // A feature sent the model back once this run (`Feature::follow_up`).
         let mut followed_up = false;
@@ -627,6 +603,7 @@ impl Agent {
                     tokio::select! {
                         () = control.cancel.cancelled() => return Ok(Outcome::Stopped),
                         () = control.steering() => { swarm.wake(); break; }
+                        () = control.questions.submitted() => { swarm.wake(); break; }
                         () = swarm.changed() => {}
                     }
                 }
@@ -654,6 +631,11 @@ impl Agent {
             // A tool may have changed the mode, a compaction summarised a note away, or a
             // background task has news.
             self.save_notes(events)?;
+            for note in control.questions.notes() {
+                let Note { tag, text } = note.clone();
+                self.session.push_note(note)?;
+                events(Event::Noted { tag, text });
+            }
             // A message steered in since the last request goes into this one.
             if let Some(text) = control.take_steering() {
                 self.session.push(Message::user(text.clone()), None)?;
@@ -847,6 +829,17 @@ impl Agent {
                 if self.features.iter().any(|feature| feature.pending()) {
                     continue;
                 }
+                if control.questions.pending() {
+                    if control.questions.open() {
+                        events(Event::QuestionWaiting);
+                        tokio::select! {
+                            () = control.cancel.cancelled() => return Ok(Outcome::Stopped),
+                            () = control.steering() => {}
+                            () = control.questions.wait() => {}
+                        }
+                    }
+                    continue;
+                }
                 if self.swarm.as_ref().is_some_and(|swarm| swarm.recover()) {
                     continue;
                 }
@@ -1035,6 +1028,17 @@ impl Agent {
                 let result = match plan {
                     Planned::Settled(result) => result.clone().map(ToolOutput::from),
                     Planned::Run { .. } if control.stopped() => Err(STOPPED.to_string()),
+                    Planned::Run { spec, .. } if spec.ends_run && (control.questions.pending()
+                        || calls.iter().any(|(_, name, _)| name == crate::ask::ASK_USER_QUESTION)) => {
+                        if control.questions.open() {
+                            events(Event::QuestionWaiting);
+                            tokio::select! {
+                                () = control.cancel.cancelled() => {}
+                                () = control.questions.wait() => {}
+                            }
+                        }
+                        Err("Read the user's answers before submitting a plan. Submit it in a separate reply.".into())
+                    }
                     // Judged now, not when the reply arrived: an earlier call in this reply may
                     // have changed what is allowed. The input is first brought into the shape the
                     // tool declares (`coerce.rs`), so a value of the wrong JSON type costs no turn.
@@ -1148,8 +1152,10 @@ impl Agent {
         }
         // On a small model the usual tail would be most of the window, leaving nothing to gain.
         let keep_tokens = self.settings.context_window.map_or(compaction::KEEP_TOKENS, |window| compaction::KEEP_TOKENS.min(window / 4));
-        let has_conversation = |end: usize| (start..end).any(|index| !self.session.is_note(index));
+        // The user's submitted answers are conversation even though they travel as notes.
         let notes = self.session.notes();
+        let conversational = |index: &usize| notes[*index].as_ref().is_none_or(|tag| tag.starts_with(crate::ask::ANSWER_PREFIX));
+        let has_conversation = |end: usize| (start..end).any(|index| conversational(&index));
         let mut cut = compaction::cut_index_with_notes(messages, notes, start, keep_tokens);
         if forced {
             let total = compaction::estimate_tokens(&messages[start..]);
@@ -1174,9 +1180,7 @@ impl Agent {
         let budget = self.settings.context_window.map_or(DEFAULT_SUMMARY_BUDGET_CHARS, |window| {
             (window as usize).saturating_mul(2).clamp(MIN_SUMMARY_BUDGET_CHARS, MAX_SUMMARY_BUDGET_CHARS)
         });
-        // The app's own notes are neither the conversation nor the user's words.
-        let conversation: Vec<Message> =
-            (start..cut).filter(|index| !self.session.is_note(*index)).map(|index| messages[index].clone()).collect();
+        let conversation: Vec<Message> = (start..cut).filter(conversational).map(|index| messages[index].clone()).collect();
         let mut request = compaction::request_with(
             &self.settings.model,
             self.session.summary(),
@@ -1219,6 +1223,9 @@ impl Agent {
         let keep = messages.len() - cut;
         let (tokens_before, tokens_after) = self.session.compact(summary.clone(), keep, response.usage)?;
         events(Event::Compacted { usage: response.usage, summary, tokens_before, tokens_after });
+        if let Some(note) = control.questions.reminder() {
+            self.session.push_note(note)?;
+        }
         Ok(true)
     }
 }
@@ -2365,6 +2372,149 @@ mod tests {
             };
             Ok(format!("{:?}", context.user.ask(vec![question], true).await).into())
         }
+    }
+
+    fn ask_input(count: usize, wait: bool) -> Value {
+        let questions = (0..count).map(|n| json!({
+            "id": format!("scope{n}"), "header": format!("Scope {n}"), "question": format!("Choice {n}?"),
+            "options":[{"label":"A","description":"First."},{"label":"B","description":"Second."}]
+        })).collect::<Vec<_>>();
+        json!({"questions":questions,"wait_for_answer":wait})
+    }
+
+    fn question_tools() -> Vec<Arc<dyn Tool>> {
+        vec![
+            Arc::new(crate::ask::AskUserQuestion::new(Arc::new(|| true))),
+            Arc::new(crate::ask::WaitForUserAnswer),
+            Arc::new(Echo("echo", Loading::Always)),
+            Arc::new(Finish),
+        ]
+    }
+
+    #[tokio::test]
+    async fn questions_accumulate_across_work_and_resolve_together() {
+        use crate::ask::{ASK_USER_QUESTION, WAIT_FOR_USER_ANSWER, QuestionAnswer, answer_results};
+        for blocking in [false, true] {
+            let mut steps = vec![
+                call(&[("a", ASK_USER_QUESTION, ask_input(3, false))]),
+                call(&[("read", "echo", json!({"text":"independent"}))]),
+                call(&[("b", ASK_USER_QUESTION, ask_input(2, blocking))]),
+            ];
+            if !blocking {
+                steps.push(call(&[("wait", WAIT_FOR_USER_ANSWER, json!({}))]));
+            }
+            steps.push(say("All done."));
+            let mut rig = rig(steps, question_tools());
+            let control = Control::with_user();
+            let drafts = Mutex::new(Vec::new());
+            let sink = |event| {
+                match &event {
+                    Event::Question { questions, .. } => {
+                        let mut answers = drafts.lock().unwrap();
+                        for q in questions {
+                            let index = answers.len();
+                            answers.push(QuestionAnswer {
+                                question_id: q.id.clone(), selected: vec![], custom: Some(format!("pick {index}")),
+                            });
+                        }
+                    }
+                    Event::QuestionWaiting => {
+                        let answers = drafts.lock().unwrap().clone();
+                        assert_eq!(answers.len(), 5);
+                        assert!(!control.answer("q1", Answer::Cancelled));
+                        assert!(!control.answer("q2", Answer::Answered(answers[..3].to_vec())));
+                        assert!(control.answer("q2", Answer::Answered(answers)));
+                        assert!(!control.answer("q2", Answer::Cancelled));
+                    }
+                    _ => {}
+                }
+                rig.events.lock().unwrap().push(event);
+            };
+            let outcome = tokio::time::timeout(Duration::from_secs(3), rig.agent.run("go", &control, &sink)).await.unwrap();
+            assert_eq!(outcome, Ok(Outcome::Done));
+            assert_eq!(rig.results()[1].0, "independent");
+            let requests = rig.provider.requests();
+            let messages = &requests.last().unwrap().messages;
+            assert_calls_answered(messages);
+            let text = messages.last().unwrap().text();
+            for n in 0..5 {
+                assert_eq!(text.matches(&format!("pick {n}")).count(), 1);
+            }
+            assert!(rig.saw(|event| matches!(event, Event::Noted {tag, text} if {
+                let parts = answer_results(tag, text);
+                parts.len() == 2 && parts[0].0 == "a" && parts[1].0 == "b" && parts[1].1.contains("pick 4")
+            })));
+        }
+    }
+
+    #[tokio::test]
+    async fn unanswered_questions_block_text_and_plan_completion() {
+        use crate::ask::ASK_USER_QUESTION;
+        for early in [say("Premature"), call(&[("early", "finish", json!({}))])] {
+            let mut rig = rig(vec![
+                call(&[("a", ASK_USER_QUESTION, ask_input(1, false))]), early,
+                call(&[("b", ASK_USER_QUESTION, ask_input(1, false))]),
+                call(&[("final", "finish", json!({}))]),
+            ], question_tools());
+            let control = Control::with_user();
+            let sink = |event| {
+                if matches!(event, Event::QuestionWaiting) {
+                    assert!(control.answer("q1", Answer::WrapUp));
+                }
+                rig.events.lock().unwrap().push(event);
+            };
+            let outcome = tokio::time::timeout(Duration::from_secs(3), rig.agent.run("go", &control, &sink)).await.unwrap();
+            assert_eq!(outcome, Ok(Outcome::Done));
+            let requests = rig.provider.requests();
+            assert_eq!(requests.len(), 4);
+            assert!(requests[2].messages.last().unwrap().text().contains("stop answering questions"));
+            assert_eq!(rig.results().iter().filter(|(text, _)| text == "Submitted.").count(), 1);
+            assert_eq!(rig.events.lock().unwrap().iter().filter(|e| matches!(e, Event::Question { .. })).count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_open_card_survives_compaction_and_a_submission_during_tool_work() {
+        let mut rig = rig(vec![
+            say("Initial reply."), say("Compacted history."),
+            call(&[("read", "echo", json!({"text":"work"}))]), say("Done."),
+        ], question_tools());
+        let control = Control::with_user();
+        assert_eq!(rig.run("go", &control).await, Ok(Outcome::Done));
+        let questions = crate::ask::normalize(&ask_input(1, false)).unwrap();
+        let (revision, _) = control.questions.append("a", questions, false).unwrap();
+        rig.agent.compact(None, true, &control, &|_| {}).await.unwrap();
+        let sink = |event| {
+            if matches!(event, Event::ToolCall { .. }) {
+                assert!(control.answer(&revision, Answer::Cancelled));
+            }
+            rig.events.lock().unwrap().push(event);
+        };
+        assert_eq!(rig.agent.carry_on(&control, &sink).await, Ok(Outcome::Done));
+        let requests = rig.provider.requests();
+        assert!(requests[2].messages.last().unwrap().text().contains("Choice 0?"));
+        assert!(requests[3].messages.last().unwrap().text().contains("dismissed"));
+        assert!(!control.questions.pending());
+        assert_eq!(rig.results()[0].0, "work");
+    }
+
+    #[tokio::test]
+    async fn an_answer_during_a_reply_is_delivered_without_steering() {
+        use crate::ask::ASK_USER_QUESTION;
+        let mut rig = rig(vec![call(&[("a", ASK_USER_QUESTION, ask_input(1, false))]), say("Investigating"), say("Done.")], question_tools());
+        let control = Control::with_user();
+        let sink = |event| {
+            if matches!(&event, Event::Text(t) if t == "Investigating") {
+                assert!(control.answer("q1", Answer::Cancelled));
+            }
+            rig.events.lock().unwrap().push(event);
+        };
+        let outcome = tokio::time::timeout(Duration::from_secs(3), rig.agent.run("go", &control, &sink)).await.unwrap();
+        assert_eq!(outcome, Ok(Outcome::Done));
+        assert!(!rig.saw(|e| matches!(e, Event::Interrupted | Event::Steered(_) | Event::QuestionWaiting)));
+        let requests = rig.provider.requests();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[2].messages.last().unwrap().text().contains("dismissed"));
     }
 
     #[tokio::test]

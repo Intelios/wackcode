@@ -119,6 +119,7 @@ pub enum Mood {
     Typing,
     Thinking,
     Tidying,
+    Waiting,
     Using,
 }
 
@@ -128,6 +129,7 @@ impl Mood {
             Mood::Typing => None,
             Mood::Thinking => Some("pondering…"),
             Mood::Tidying => Some("tidying up the conversation…"),
+            Mood::Waiting => Some("Waiting for your answer"),
             Mood::Using => Some("on it…"),
         }
     }
@@ -138,6 +140,7 @@ pub fn mood(turn: &Turn) -> Option<Mood> {
     if !turn.live || !turn.reply.trim().is_empty() {
         return None;
     }
+    if turn.waiting_for_answer { return Some(Mood::Waiting); }
     Some(match turn.steps.last() {
         Some(Step::Thought(_)) => Mood::Thinking,
         Some(Step::Compacting) => Mood::Tidying,
@@ -236,6 +239,7 @@ pub fn label(tool: &ToolStep, live: bool) -> (String, Icon) {
         }
         wack_core::memory::MEMORY_RECALL => (pick("Recalling a memory", "Recalled a memory"), Icon::Brain),
         wack_core::memory::MEMORY_FORGET => (pick("Forgetting a memory", "Forgot a memory"), Icon::Brain),
+        wack_core::ask::WAIT_FOR_USER_ANSWER => (pick("Waiting for your answer", "Waited for your answer"), Icon::Question),
         wack_core::ask::ASK_USER_QUESTION => (pick("Asking you", "Asked you"), Icon::Question),
         wack_core::chat_refs::READ_CHAT => (pick("Reading another chat", "Read another chat"), Icon::Comment),
         wack_canvas::tools::CANVAS => (pick("Drawing on a canvas", "Drew on a canvas"), Icon::Board),

@@ -366,7 +366,7 @@ impl Feature for Plan {
         // Planning's own tools always pass. `todo` changes only its own list and memory only its
         // notes in the app's data, never the project.
         if self.unrestricted
-            || [ASK_USER_QUESTION, PLAN_MODE_ENTER, PLAN_MODE_COMPLETE, READ_PLAN, TODO].contains(&name)
+            || [ASK_USER_QUESTION, crate::ask::WAIT_FOR_USER_ANSWER, PLAN_MODE_ENTER, PLAN_MODE_COMPLETE, READ_PLAN, TODO].contains(&name)
             || MEMORY_TOOLS.contains(&name)
             // A canvas lives in the chat's own folder in the app's data, never the project.
             || CANVAS_TOOLS.contains(&name)

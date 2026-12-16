@@ -72,7 +72,7 @@ pub use wack_agent::context;
 
 /// Asking the user: the questions a tool raises and the answers that go back.
 pub mod ask {
-    pub use wack_agent::ask::{ASK_USER_QUESTION, Answer, MAX_ANSWER_LENGTH, Question, QuestionAnswer, QuestionOption, normalize, parse_answers};
+    pub use wack_agent::ask::{ASK_USER_QUESTION, WAIT_FOR_USER_ANSWER, PENDING, ANSWER_PREFIX, answer_results, Answer, MAX_ANSWER_LENGTH, Question, QuestionAnswer, QuestionOption, normalize, parse_answers};
 }
 
 /// Plan mode: the state the session saves and the names the transcript looks for.

@@ -91,6 +91,8 @@ impl Printer {
                     }
                 }
             }
+            Event::ToolResult { name, content, .. }
+                if name == wack_agent::ask::ASK_USER_QUESTION && content == wack_agent::ask::PENDING => {}
             Event::ToolResult { content, is_error, .. } => {
                 let lines: Vec<&str> = content.lines().collect();
                 for line in lines.iter().take(RESULT_LINES) {
@@ -135,6 +137,10 @@ impl Printer {
                 println!("{}", dim("Compacting the conversation…"));
             }
             Event::Compacted { .. } => println!("{}", dim("Compacted.")),
+            Event::QuestionWaiting => {
+                Self::break_line(&mut state);
+                println!("{}", dim("Waiting for your answer."));
+            }
             Event::Question { id, questions, wrap_up } => {
                 Self::break_line(&mut state);
                 self.asking.ask(id, questions, wrap_up);

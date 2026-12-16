@@ -1580,7 +1580,19 @@ pub fn all() -> Vec<Scene> {
             name: "question",
             description: "Plan mode asking two questions, the first answered, with an earlier answer opened in the work log.",
             size: WINDOW,
-            build: |_, cx| question_scene(false, None, WINDOW, cx),
+            build: |_, cx| question_scene(false, None, false, cx),
+        },
+        Scene {
+            name: "question-working",
+            description: "A growing collection of questions while the model reads another file.",
+            size: WINDOW,
+            build: |_, cx| question_scene(false, None, true, cx),
+        },
+        Scene {
+            name: "question-overflow",
+            description: "Eight open questions in a narrow window.",
+            size: size(px(716.), px(600.)),
+            build: |_, cx| question_scene(false, None, true, cx),
         },
         Scene {
             name: "asked-record",
@@ -1594,7 +1606,7 @@ pub fn all() -> Vec<Scene> {
             size: WINDOW,
             build: |_, cx| {
                 let picture = over(fixtures::backdrop(wack_core::Texture::None), cx);
-                question_scene(true, Some(picture), WINDOW, cx)
+                question_scene(true, Some(picture), false, cx)
             },
         },
         Scene {
@@ -1634,7 +1646,7 @@ pub fn all() -> Vec<Scene> {
             name: "question-small",
             description: "The question card in the smallest window the app allows.",
             size: size(px(716.), px(492.)),
-            build: |_, cx| question_scene(false, None, size(px(716.), px(492.)), cx),
+            build: |_, cx| question_scene(false, None, false, cx),
         },
         Scene {
             name: "plan-card",
@@ -3325,7 +3337,7 @@ fn plan_empty_scene(cx: &mut App) -> AnyView {
 }
 
 /// A chat in Plan or Ultra Plan with the question card open.
-fn question_scene(ultra: bool, backdrop: Option<crate::backdrop::Picture>, _size: Size<Pixels>, cx: &mut App) -> AnyView {
+fn question_scene(ultra: bool, backdrop: Option<crate::backdrop::Picture>, working: bool, cx: &mut App) -> AnyView {
     let mode = if ultra { wack_core::AgentMode::UltraPlan } else { wack_core::AgentMode::Plan };
     cx.new(|_| {
         let composer = ComposerData {
@@ -3333,12 +3345,12 @@ fn question_scene(ultra: bool, backdrop: Option<crate::backdrop::Picture>, _size
             archived: None,
             mode,
             working: true,
-            question: Some(fixtures::question(ultra)),
+            question: Some(if working { fixtures::accumulated_questions() } else { fixtures::question(ultra) }),
             ..fixtures::composer_after_turn(Input::Drawn { text: None, placeholder: crate::app::placeholder(mode, false).into() })
         };
         let shell = Shell::showing_tabs(
             fixtures::sidebar(Selected::Working),
-            Screen::Chat { title: fixtures::WORKING_TITLE.into(), project: fixtures::project(), body: Body::Items(fixtures::asking_turn()), composer },
+            Screen::Chat { title: fixtures::WORKING_TITLE.into(), project: fixtures::project(), body: Body::Items(fixtures::question_turn(working)), composer },
             fixtures::strip(Some(fixtures::WORKING_TITLE)),
         );
         match backdrop {

@@ -801,7 +801,7 @@ mod tests {
         assert_eq!(provider.requests().len(), 1);
         let names: Vec<String> = provider.requests()[0].tools.iter().map(|tool| tool.name.clone()).collect();
         // The picture tools are deferred, so tool_search closes the list.
-        assert_eq!(names[10..], ["ask_user_question", "todo", "plan_mode_enter", "plan_mode_complete", "read_plan", "suggest_task", "tool_search"]);
+        assert_eq!(names[10..], ["ask_user_question", "wait_for_user_answer", "todo", "plan_mode_enter", "plan_mode_complete", "read_plan", "suggest_task", "tool_search"]);
         assert!(!names.iter().any(|name| name == "read_image"));
 
         let saved = save_plan(folder.path(), waiting.plan.as_deref().unwrap()).unwrap();
@@ -900,7 +900,7 @@ mod tests {
         run(chat, Job::Prompt("hello".into()), Control::new(), sink).await;
         let request = &provider.requests()[0];
         let names: Vec<&str> = request.tools.iter().map(|tool| tool.name.as_str()).collect();
-        assert_eq!(names, ["read", "write", "edit", "grep", "find", "ls", "ask_user_question", "memory_save", "memory_recall", "memory_forget", "tool_search"]);
+        assert_eq!(names, ["read", "write", "edit", "grep", "find", "ls", "ask_user_question", "wait_for_user_answer", "memory_save", "memory_recall", "memory_forget", "tool_search"]);
         let system: String = request.system.iter().map(|part| part.text.as_str()).collect::<Vec<_>>().join("\n");
         assert!(system.starts_with(wack_agent::prompt::CHAT_PROMPT));
         assert!(system.contains("private scratchpad folder"));

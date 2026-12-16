@@ -25,8 +25,9 @@ pub const CHAT_FILE_TOOLS: [&str; 6] = ["read", "write", "edit", "ls", "grep", "
 
 /// Every other tool a Chat chat may have, each still subject to its own switch in Settings.
 /// `browser_preview` is left out: it starts a project's Run command, and there is no project.
-const CHAT_TOOLS: [&str; 28] = [
+const CHAT_TOOLS: [&str; 29] = [
     ASK_USER_QUESTION,
+    crate::ask::WAIT_FOR_USER_ANSWER,
     LIST_IMAGES,
     READ_IMAGE,
     TOOL_SEARCH,
@@ -82,7 +83,7 @@ impl ChatKit {
     /// The tools this kit adds to a Chat chat's own, in the order the model is shown them.
     pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
         // There is no Ultra Plan interview here, so a question never belongs to one.
-        let mut tools: Vec<Arc<dyn Tool>> = vec![Arc::new(AskUserQuestion::new(Arc::new(|| false)))];
+        let mut tools: Vec<Arc<dyn Tool>> = vec![Arc::new(AskUserQuestion::new(Arc::new(|| false))), Arc::new(crate::ask::WaitForUserAnswer)];
         if let Some((memory, _)) = &self.memory {
             tools.extend(memory.tools());
         }

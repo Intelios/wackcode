@@ -34,7 +34,7 @@ use crate::{
 
 /// Tools only the chat itself has: spawning (so children never nest), talking to the user, the
 /// chat's plan and todo list and task cards, and the project's memory.
-const PARENT_ONLY: [&str; 7] = [super::AGENT, super::AGENT_MESSAGE, ASK_USER_QUESTION, TODO, PLAN_MODE_ENTER, PLAN_MODE_COMPLETE, SUGGEST_TASK];
+const PARENT_ONLY: [&str; 8] = [crate::ask::WAIT_FOR_USER_ANSWER, super::AGENT, super::AGENT_MESSAGE, ASK_USER_QUESTION, TODO, PLAN_MODE_ENTER, PLAN_MODE_COMPLETE, SUGGEST_TASK];
 /// Read-only parent tools excluded from fresh sub-agents (which don't share the parent's
 /// conversation) but allowed on `with_conversation` copies (which may start from a compacted
 /// conversation referencing `read_plan`).

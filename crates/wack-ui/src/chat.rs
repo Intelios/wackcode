@@ -7,7 +7,7 @@
 //!   `chat_transcript::entry_items`, entry by entry), and `spans[i]` is how
 //!   many of them entry `i` made. Only entries that changed are rebuilt, and `list` is told
 //!   exactly which items changed, so a long chat costs nothing extra while a reply streams.
-//!   Events only ever change the conversation's last entry or add entries after it.
+//!   Events usually affect the last entry. Answer notes can settle earlier calls in the same run.
 //! - One run at a time. The run itself is on Tokio; its events come back through a channel and are
 //!   applied a batch at a time. Dropping this model drops the run's task, which stops the run.
 //! - The chat's panes (`panes`) live here too, so they outlast switching chats; every change to
@@ -192,7 +192,7 @@ pub struct ChatSession {
     count_again: bool,
     /// Finished while the user was elsewhere.
     pub unread: bool,
-    /// The question the agent is waiting on.
+    /// The open question card, including while the agent keeps working.
     pub asking: Option<Asking>,
     /// Where focus should go at the next frame: the question card as it arrives, the composer
     /// after it closes.
@@ -274,7 +274,7 @@ pub struct SentPrompt {
     pub refs: Vec<wack_core::chat_refs::ChatRef>,
 }
 
-/// A question the agent is waiting on, and the answers so far.
+/// The current card revision and drafts. Appending preserves the active field and tab.
 pub struct Asking {
     id: String,
     pub questions: Vec<Question>,
@@ -794,11 +794,12 @@ impl ChatSession {
             )
     }
 
-    /// The agent asked: shows the card, and gives it focus.
+    /// Focus a new card once. Later arrivals only extend it.
     fn ask(&mut self, id: String, questions: Vec<Question>, wrap_up: bool, cx: &mut Context<Self>) {
         let mut others = Vec::new();
         let mut subscriptions = Vec::new();
-        for index in 0..questions.len() {
+        let offset = self.asking.as_ref().map_or(0, |card| card.questions.len());
+        for index in offset..offset + questions.len() {
             let field = cx.new(|cx| TextField::new(Type::Ui, "Other — type a custom answer", cx).multiline(4));
             subscriptions.push(cx.subscribe(&field, move |chat, field, event: &TextFieldEvent, cx| match event {
                 // Typing an answer of one's own replaces the choices.
@@ -817,6 +818,16 @@ impl ChatSession {
                 TextFieldEvent::Moved | TextFieldEvent::Menu(_) | TextFieldEvent::PastedPictures => {}
             }));
             others.push(field);
+        }
+        if let Some(card) = &mut self.asking {
+            card.id = id;
+            card.wrap_up |= wrap_up;
+            card.questions.extend(questions);
+            card.selected.resize_with(card.questions.len(), Vec::new);
+            card.others.extend(others);
+            card._subscriptions.extend(subscriptions);
+            cx.notify();
+            return;
         }
         let focus = cx.focus_handle();
         self.focus_request = Some(focus.clone());
@@ -911,8 +922,11 @@ impl ChatSession {
         let Some(asking) = &self.asking else {
             return;
         };
-        if let Some(run) = &self.run {
-            run.control.answer(&asking.id, answer);
+        if let Some(run) = &self.run
+            && !run.control.answer(&asking.id, answer)
+        {
+            // An append already advanced the card revision. Keep the drafts for its event.
+            return;
         }
         self.close_question(cx);
     }
@@ -1204,6 +1218,9 @@ impl ChatSession {
                         }
                         // A tool may have changed files.
                         Event::ToolResult { .. } => refresh_changes = true,
+                        Event::Noted { tag, .. } if tag.starts_with(wack_core::ask::ANSWER_PREFIX) => {
+                            from = from.min(work::run_start(&self.conversation.entries));
+                        }
                         Event::Question { id, questions, wrap_up } => {
                             self.ask(id.clone(), questions.clone(), *wrap_up, cx);
                         }

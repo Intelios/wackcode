@@ -118,7 +118,7 @@ impl<'a> ToolContext<'a> {
 
 /// A running tool's line to the user.
 pub struct User<'a> {
-    control: Control,
+    pub(crate) control: Control,
     events: EventSink<'a>,
 }
 
@@ -146,12 +146,21 @@ impl<'a> User<'a> {
         self.control.steering().await
     }
 
+    pub(crate) async fn wait_for_answers(&self) {
+        if self.control.questions.open() {
+            self.emit(Event::QuestionWaiting);
+            self.control.questions.wait().await;
+        }
+    }
+
     /// Shows the user questions and waits for the answer. Stopping the run drops the wait, and
     /// the question with it.
     pub async fn ask(&self, questions: Vec<Question>, wrap_up: bool) -> Answer {
-        let (id, answer) = self.control.open_question();
+        let queue = &self.control.questions;
+        let Some((id, questions)) = queue.append("", questions, wrap_up) else { return Answer::WrapUp; };
         (self.events)(Event::Question { id, questions, wrap_up });
-        answer.await
+        self.wait_for_answers().await;
+        queue.take_single("").map_or(Answer::Cancelled, |(_, answer)| answer)
     }
 }
 

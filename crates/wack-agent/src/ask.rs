@@ -2,6 +2,9 @@
 //!
 //! Ported from version 2 (itself adapted from `@narumitw/pi-plan-mode` v0.58.3, MIT).
 //!
+//! - A run owns one append-only card at a time. Its revision guards submission while new
+//!   tabs arrive. A lone blocking call gets the result directly. Every other submission
+//!   becomes one note after the tool results, with a range for each call for replay.
 //! - Every outcome is an ordinary result, never an error: an invalid call, nobody to ask, and a
 //!   dismissed card each tell the model what to do instead.
 //! - In Ultra Plan the card also offers "Write the plan now". Once the user presses it, every
@@ -10,15 +13,13 @@
 //! - The transcript marks the user's picks from the result text (`parse_answers`), so
 //!   `format_answers` and `parse_answers` must stay each other's inverse.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::{collections::HashSet, sync::{Arc, Mutex}};
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 
-use crate::tool::{Loading, Tool, ToolContext, ToolOutput, ToolSpec};
+use crate::{session::Note, tool::{Loading, Tool, ToolContext, ToolOutput, ToolSpec}};
 
 pub const ASK_USER_QUESTION: &str = "ask_user_question";
 /// The longest free-form answer the card accepts.
@@ -68,6 +69,10 @@ fn schema() -> Value {
         "additionalProperties": false,
         "required": ["questions"],
         "properties": {
+            "wait_for_answer": {
+                "type": "boolean",
+                "description": "Prefer false to continue independent work. True (default) waits for the entire open card."
+            },
             "questions": {
                 "type": "array",
                 "minItems": 1,
@@ -211,12 +216,11 @@ fn cancelled(message: &str) -> String {
 pub struct AskUserQuestion {
     /// Whether Ultra Plan is on, which offers the wrap-up button.
     interviewing: Arc<dyn Fn() -> bool + Send + Sync>,
-    wrap_up_requested: AtomicBool,
 }
 
 impl AskUserQuestion {
     pub fn new(interviewing: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
-        Self { interviewing, wrap_up_requested: AtomicBool::new(false) }
+        Self { interviewing }
     }
 }
 
@@ -228,10 +232,12 @@ impl Tool for AskUserQuestion {
             description: "Ask the user 1-3 structured questions with meaningful preset options when a preference, tradeoff, or missing detail materially changes what you would do. Do not ask about facts you can discover from the repository or system.".into(),
             input_schema: schema(),
             loading: Loading::Always,
-            // One card at a time.
+            // Appends must reach the card in call order.
             parallel_safe: false,
             hint: "ask the user structured multiple-choice questions when a decision is ambiguous".into(),
             guidelines: vec![
+                "Prefer wait_for_answer=false whenever you can continue useful work. In Plan and Ultra Plan keep investigating, in Build you may also make independent changes. Never act on an unresolved choice. Append new independent questions as you discover them. In Ultra Plan ask only one per call and wait before dependent follow-ups.".into(),
+                "Answers arrive together automatically. When blocked, call wait_for_user_answer alone. Never poll, finish or submit a plan before incorporating the answers.".into(),
                 "Ask about decisions the code cannot resolve, with 2–4 options and your recommendation first. Never ask whether an agreed plan is OK.".into(),
                 "Use ask_user_question for important choices the codebase cannot answer: approach, scope, UX preferences. Each question needs 2-4 mutually exclusive options and must stand on its own, since the user may see only the question card rather than earlier text or tool output; the user can always answer with free-form text instead.".into(),
                 "Do not use ask_user_question for facts discoverable from the repository, trivial decisions, or confirmations of an obvious next step.".into(),
@@ -247,21 +253,203 @@ impl Tool for AskUserQuestion {
             Err(error) => return Ok(cancelled(&format!("Error: {error}.")).into()),
         };
         let offer_wrap_up = (self.interviewing)();
-        if offer_wrap_up && self.wrap_up_requested.load(Ordering::SeqCst) {
-            return Ok(WRAP_UP_INSTRUCTION.to_string().into());
-        }
         if !context.user.present() {
             return Ok(cancelled("Interactive UI is not available, so the questions could not be shown.").into());
         }
-        Ok(match context.user.ask(questions.clone(), offer_wrap_up).await {
-            Answer::WrapUp => {
-                self.wrap_up_requested.store(true, Ordering::SeqCst);
-                WRAP_UP_INSTRUCTION.to_string()
+        let wait = input["wait_for_answer"] != false;
+        let user = &context.user;
+        let queue = &user.control.questions;
+        let Some((id, added)) = queue.append(&context.call_id, questions, offer_wrap_up) else {
+            return Ok(WRAP_UP_INSTRUCTION.to_string().into());
+        };
+        user.emit(crate::Event::Question { id, questions: added, wrap_up: offer_wrap_up });
+        if wait {
+            user.wait_for_answers().await;
+            if let Some((questions, answer)) = queue.take_single(&context.call_id) {
+                return Ok(result(&questions, &answer).into());
             }
-            Answer::Cancelled => cancelled("The user dismissed the questions without answering."),
-            Answer::Answered(answers) => format_answers(&questions, &answers),
-        }.into())
+        }
+        Ok(PENDING.to_string().into())
     }
+}
+
+pub const WAIT_FOR_USER_ANSWER: &str = "wait_for_user_answer";
+pub const PENDING: &str = "Questions shown. Answers will arrive together automatically. Continue independent work, then call wait_for_user_answer if blocked.";
+pub const ANSWER_PREFIX: &str = "answers:";
+
+pub struct WaitForUserAnswer;
+
+#[async_trait]
+impl Tool for WaitForUserAnswer {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: WAIT_FOR_USER_ANSWER.into(),
+            description: "Wait for all outstanding questions when a decision blocks progress. Returns immediately if none are open.".into(),
+            input_schema: json!({"type":"object","properties":{"question_id":{"type":"string","description":"Optional ID of the blocking decision."}},"additionalProperties":false}),
+            loading: Loading::Always,
+            parallel_safe: false,
+            hint: "wait for outstanding user answers when blocked".into(),
+            guidelines: vec![],
+            ends_run: false,
+            together: false,
+        }
+    }
+
+    async fn run(&self, _: Value, context: &ToolContext<'_>) -> Result<ToolOutput, String> {
+        context.user.wait_for_answers().await;
+        Ok("No questions remain open. Use the submitted answers, if any.".to_string().into())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Questions {
+    state: Mutex<State>,
+    changed: Notify,
+}
+
+#[derive(Default)]
+struct State {
+    revision: u64,
+    open: Vec<Group>,
+    ready: Vec<(Vec<Group>, Answer)>,
+    wrapped: bool,
+    ultra: bool,
+}
+
+struct Group {
+    call: String,
+    questions: Vec<Question>,
+}
+
+impl Questions {
+    // Each append invalidates submissions made from an older snapshot of the card.
+    pub(crate) fn append(&self, call: &str, mut questions: Vec<Question>, ultra: bool) -> Option<(String, Vec<Question>)> {
+        let mut state = self.state.lock().unwrap();
+        if state.wrapped {
+            return None;
+        }
+        state.revision += 1;
+        let id = format!("q{}", state.revision);
+        state.ultra |= ultra;
+        let mut used: HashSet<_> = state.open.iter()
+            .flat_map(|group| group.questions.iter().map(|q| q.id.clone())).collect();
+        for (index, question) in questions.iter_mut().enumerate() {
+            while !used.insert(question.id.clone()) {
+                question.id = format!("{id}_{index}_{}", question.id);
+            }
+        }
+        state.open.push(Group { call: call.into(), questions: questions.clone() });
+        Some((id, questions))
+    }
+
+    pub(crate) fn answer(&self, id: &str, answer: Answer) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.open.is_empty() || id != format!("q{}", state.revision) {
+            return false;
+        }
+        if let Answer::Answered(answers) = &answer {
+            let answered: HashSet<_> = answers.iter()
+                .filter(|a| !a.selected.is_empty() || a.custom.as_ref().is_some_and(|s| !s.trim().is_empty()))
+                .map(|a| &a.question_id)
+                .collect();
+            let mut questions = state.open.iter().flat_map(|g| &g.questions);
+            if questions.clone().count() != answers.len() || !questions.all(|q| answered.contains(&q.id)) {
+                return false;
+            }
+        }
+        if answer == Answer::WrapUp {
+            if !state.ultra { return false; }
+            state.wrapped = true;
+        }
+        state.ultra = false;
+        let groups = std::mem::take(&mut state.open);
+        state.ready.push((groups, answer));
+        self.changed.notify_waiters();
+        true
+    }
+
+    pub(crate) fn open(&self) -> bool {
+        !self.state.lock().unwrap().open.is_empty()
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        !state.open.is_empty() || !state.ready.is_empty()
+    }
+
+    pub(crate) async fn wait(&self) {
+        loop {
+            let notified = self.changed.notified();
+            if !self.open() { return; }
+            notified.await;
+        }
+    }
+
+    pub(crate) async fn submitted(&self) {
+        loop {
+            let notified = self.changed.notified();
+            if !self.state.lock().unwrap().ready.is_empty() { return; }
+            notified.await;
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        let mut state = self.state.lock().unwrap();
+        *state = State { revision: state.revision, ..State::default() };
+        self.changed.notify_waiters();
+    }
+
+    pub(crate) fn take_single(&self, call: &str) -> Option<(Vec<Question>, Answer)> {
+        let mut state = self.state.lock().unwrap();
+        let (groups, _) = state.ready.last()?;
+        if groups.len() != 1 || groups[0].call != call { return None; }
+        let (groups, answer) = state.ready.pop()?;
+        Some((groups.into_iter().next()?.questions, answer))
+    }
+
+    pub(crate) fn reminder(&self) -> Option<Note> {
+        let state = self.state.lock().unwrap();
+        if state.open.is_empty() { return None; }
+        let questions = state.open.iter().flat_map(|g| &g.questions).map(|q| {
+            let labels = q.options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>().join(", ");
+            format!("{}: {} ({labels})", q.id, q.question)
+        }).collect::<Vec<_>>().join("\n");
+        Some(Note { tag: "questions:pending".into(), text: format!("Already asked, still pending. Wait before finishing:\n{questions}") })
+    }
+
+    pub(crate) fn notes(&self) -> Vec<Note> {
+        let ready = std::mem::take(&mut self.state.lock().unwrap().ready);
+        ready.into_iter().map(|(groups, answer)| {
+            // Store byte ranges in the hidden tag so replay can recover each call's
+            // own result even for identical prompts or free text containing headings.
+            let mut text = String::new();
+            let mut ranges = Vec::new();
+            for group in groups {
+                let start = if matches!(answer, Answer::Answered(_)) || text.is_empty() {
+                    if !text.is_empty() { text.push_str("\n\n"); }
+                    let start = text.len();
+                    text.push_str(&result(&group.questions, &answer));
+                    start
+                } else { 0 };
+                ranges.push((group.call, start, text.len()));
+            }
+            Note { tag: format!("{ANSWER_PREFIX}{}", json!(ranges)), text }
+        }).collect()
+    }
+}
+
+fn result(questions: &[Question], answer: &Answer) -> String {
+    match answer {
+        Answer::WrapUp => WRAP_UP_INSTRUCTION.into(),
+        Answer::Cancelled => cancelled("The user dismissed the questions without answering."),
+        Answer::Answered(answers) => format_answers(questions, answers),
+    }
+}
+
+pub fn answer_results<'a>(tag: &str, text: &'a str) -> Vec<(String, &'a str)> {
+    let Some(raw) = tag.strip_prefix(ANSWER_PREFIX) else { return vec![]; };
+    serde_json::from_str::<Vec<(String, usize, usize)>>(raw).unwrap_or_default().into_iter()
+        .filter_map(|(id, start, end)| Some((id, text.get(start..end)?))).collect()
 }
 
 #[cfg(test)]

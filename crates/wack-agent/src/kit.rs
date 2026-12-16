@@ -124,7 +124,7 @@ impl Kit {
                 crate::agents::swarm::is_tool(&spec.name)
                     || matches!(
                         spec.name.as_str(),
-                        crate::ask::ASK_USER_QUESTION | crate::plan::PLAN_MODE_COMPLETE | crate::plan::READ_PLAN | crate::todo::TODO
+                        crate::ask::ASK_USER_QUESTION | crate::ask::WAIT_FOR_USER_ANSWER | crate::plan::PLAN_MODE_COMPLETE | crate::plan::READ_PLAN | crate::todo::TODO
                     )
             });
         }
@@ -147,7 +147,7 @@ impl Kit {
     pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
         let plan = self.plan.clone();
         let interviewing = Arc::new(move || plan.mode() == AgentMode::UltraPlan);
-        let mut tools: Vec<Arc<dyn Tool>> = vec![Arc::new(AskUserQuestion::new(interviewing)), self.todo.tool()];
+        let mut tools: Vec<Arc<dyn Tool>> = vec![Arc::new(AskUserQuestion::new(interviewing)), Arc::new(crate::ask::WaitForUserAnswer), self.todo.tool()];
         tools.extend(self.plan.tools());
         if let Some((memory, _)) = &self.memory {
             tools.extend(memory.tools());

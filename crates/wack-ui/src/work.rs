@@ -441,7 +441,7 @@ fn turn_work_items(
                 tally: "".into(),
                 label: "".into(),
                 live: true,
-                doing: Some(Doing::Starting),
+                doing: Some(if turn.waiting_for_answer { waiting_for_answer() } else { Doing::Starting }),
                 thinking: false,
                 rows: Vec::new(),
                 key: key.to_string().into(),
@@ -459,7 +459,7 @@ fn turn_work_items(
     // still working on what comes next.
     let trailing_milestone = matches!(chunks.last(), Some(Chunk::Commit(tool)) if tool.result.is_some())
         || matches!(chunks.last(), Some(Chunk::Compacted(..)));
-    if turn.live && turn.reply.trim().is_empty() && trailing_milestone {
+    if turn.live && turn.reply.trim().is_empty() && (trailing_milestone || (turn.waiting_for_answer && !matches!(chunks.last(), Some(Chunk::Work(_))))) {
         chunks.push(Chunk::Work(Vec::new()));
     }
 
@@ -541,7 +541,11 @@ fn turn_work_items(
                 // Held long enough to read: newer words wait for the line's current ones to have
                 // been up [`LINE_HOLD`], and a summary rises in when the line first shows it.
                 let (doing, named) = if group_live {
-                    let (wanted, step) = line_now(&rows, live_summary.map(|live| live.text.as_str()));
+                    let (wanted, step) = if turn.waiting_for_answer {
+                        (waiting_for_answer(), None)
+                    } else {
+                        line_now(&rows, live_summary.map(|live| live.text.as_str()))
+                    };
                     let line = hold_line(cache.lines.get(&group_key), wanted, step, Instant::now(), now);
                     let named = matches!(line.doing, Doing::Summary(_)).then_some(line.since);
                     let doing = line.doing.clone();
@@ -885,7 +889,7 @@ fn line_now(rows: &[WorkRow], summary: Option<&str>) -> (Doing, Option<SharedStr
                 1 => "Waiting on an agent".to_string(),
                 agents => format!("Waiting on {agents} agents"),
             }
-        } else if row.verb.as_ref() == "Asked" {
+        } else if matches!(row.verb.as_ref(), "Asked" | "Waited for") {
             WAITING_FOR_ANSWER.to_string()
         } else {
             activity(std::slice::from_ref(row)).unwrap_or_else(|| "Working".into())
@@ -920,6 +924,10 @@ fn line_now(rows: &[WorkRow], summary: Option<&str>) -> (Doing, Option<SharedStr
 
 /// The live line while a question waits on the user: never held back ([`hold_line`]).
 const WAITING_FOR_ANSWER: &str = "Waiting for your answer";
+
+fn waiting_for_answer() -> Doing {
+    Doing::Step { words: WAITING_FOR_ANSWER.into(), command: false, clock: None }
+}
 
 /// How long a live line's words stay up before it says something newer, as Claude Desktop holds
 /// its busy label: a step that came and went sooner is passed over, and the line reads rather
@@ -956,7 +964,7 @@ pub fn hold_line(held: Option<&LineHold>, wanted: Doing, step: Option<SharedStri
     if same_words(&held.doing, &wanted) || (step.is_some() && step == held.step) {
         return LineHold { doing: wanted, step, since: held.since, waiting: false };
     }
-    let urgent = matches!(&wanted, Doing::Step { words, .. } if words.as_ref() == WAITING_FOR_ANSWER);
+    let urgent = [&wanted, &held.doing].iter().any(|doing| matches!(doing, Doing::Step { words, .. } if words.as_ref() == WAITING_FOR_ANSWER));
     if matches!(held.doing, Doing::Starting) || urgent || now.saturating_duration_since(held.since) >= LINE_HOLD {
         return LineHold { doing: wanted, step, since: now, waiting: false };
     }
@@ -2063,6 +2071,7 @@ pub fn tool_row(tool: &ToolStep, cwd: &Path, live: bool) -> WorkRow {
             None,
             None,
         ),
+        wack_core::ask::WAIT_FOR_USER_ANSWER => ("Waited for", Target::Words("your answers".into()), None, None),
         wack_core::ask::ASK_USER_QUESTION => {
             let questions = input.as_ref().and_then(|input| wack_core::ask::normalize(input).ok()).unwrap_or_default();
             let answers = ok.and_then(|text| wack_core::ask::parse_answers(&questions, text));
@@ -2072,7 +2081,9 @@ pub fn tool_row(tool: &ToolStep, cwd: &Path, live: bool) -> WorkRow {
                 [first, rest @ ..] => format!("{} and {} more", first.header, rest.len()),
             };
             let outcome = ok.map(|text| {
-                if answers.is_some() {
+                if text == wack_core::ask::PENDING {
+                    "pending"
+                } else if answers.is_some() {
                     "answered"
                 } else if text.contains("stop answering questions") {
                     "wrapped up"
@@ -3549,7 +3560,9 @@ mod tests {
         let line = hold_line(Some(&hold_line(None, Doing::Starting, None, at(0.), 0)), done("Read retry.rs"), row("r1"), at(0.3), 300);
         assert_eq!(line.doing, done("Read retry.rs"));
         let asked = Doing::Step { words: WAITING_FOR_ANSWER.into(), command: false, clock: None };
-        assert_eq!(hold_line(Some(&line), asked.clone(), row("q1"), at(0.4), 400).doing, asked);
+        let waiting = hold_line(Some(&line), asked.clone(), row("q1"), at(0.4), 400);
+        assert_eq!(waiting.doing, asked);
+        assert_eq!(hold_line(Some(&waiting), Doing::Starting, None, at(0.5), 500).doing, Doing::Starting);
 
         // A thought held past its end keeps the time it stopped at.
         let thinking = hold_line(None, Doing::Thinking { started: Some(1_000), at: 1_300 }, row("t1"), at(0.), 1_300);

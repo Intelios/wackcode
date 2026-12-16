@@ -173,7 +173,8 @@ impl RenderOnce for QuestionCard {
             .typography(Type::Small)
             .text_color(tone_text)
             .when(ultra, |eyebrow| eyebrow.child(UltraMark::new("question-ultra-mark", px(10.))))
-            .child(if ultra { "Ultra Plan · Question" } else { "Question" });
+            .child(if ultra { "Ultra Plan · Question" } else { "Question" })
+            .when(count > 5, |label| label.child(format!("{} of {count}", tab + 1)));
         let heading = div()
             .flex_1()
             .min_w_0()
@@ -185,8 +186,10 @@ impl RenderOnce for QuestionCard {
 
         // The tabs are strung on a line; the one on show is filled.
         let tabs = (count > 1).then(|| {
+            // Keep the active tab in a sliding window, even in the smallest composer.
+            let start = tab.saturating_sub(2).min(count.saturating_sub(5));
             let thread = div().absolute().left(px(12.)).right(px(12.)).top(px(12.)).h(px(1.)).bg(line);
-            div().flex_none().relative().flex().gap(px(7.)).child(thread).children(data.questions.iter().enumerate().map(|(index, entry)| {
+            div().flex_none().relative().flex().gap(px(7.)).child(thread).children(data.questions.iter().enumerate().skip(start).take(5).map(|(index, entry)| {
                 let answered = data.drafts.get(index).is_some_and(Draft::answered);
                 let active = index == tab;
                 let ink = if active { tone.ink } else if answered { tone_text } else { theme.text_dim };

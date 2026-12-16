@@ -1348,6 +1348,10 @@ pub fn file_mention_turn() -> Vec<Item> {
 
 /// A planning turn that asked a question and is waiting on the next.
 pub fn asking_turn() -> Vec<Item> {
+    question_turn(false)
+}
+
+pub fn question_turn(working: bool) -> Vec<Item> {
     let mut conversation = Conversation::default();
     let now = START + 60_000;
     conversation.send("Plan how drafts should survive a crash.", now - 20_000);
@@ -1362,7 +1366,10 @@ pub fn asking_turn() -> Vec<Item> {
         Some("The user answered your questions:\n\n**Scope** — Should drafts of new chats survive too?\n- Every draft"),
         now - 9_000,
     );
-    call(&mut conversation, "ask-2", "ask_user_question", json!({ "questions": questions_json() }), None, now);
+    call(&mut conversation, "ask-2", "ask_user_question", json!({ "questions": questions_json() }), working.then_some(wack_core::ask::PENDING), now);
+    if working {
+        call(&mut conversation, "read-more", "read", json!({ "path": "crates/wack-core/src/store.rs" }), None, now);
+    }
     items(&conversation, &["ask-1"], now)
 }
 
@@ -1410,6 +1417,20 @@ fn questions_json() -> serde_json::Value {
 /// The questions the card is asking in the scenes.
 pub fn questions() -> Vec<wack_core::ask::Question> {
     wack_core::ask::normalize(&json!({ "questions": questions_json() })).unwrap_or_default()
+}
+
+/// A batch that grew while the user was selecting an answer.
+pub fn accumulated_questions() -> crate::question::QuestionData {
+    let mut data = question(false);
+    for (index, header) in ["Scope", "Retention", "Restore", "Cleanup", "Backups", "Attachments"].into_iter().enumerate() {
+        let mut extra = data.questions[0].clone();
+        extra.id = format!("extra-{index}");
+        extra.header = header.into();
+        data.questions.insert(1, extra);
+        data.drafts.insert(1, crate::question::Draft::default());
+    }
+    data.tab = data.questions.len() - 1;
+    data
 }
 
 /// The question card, first question answered with a preset, as Plan or Ultra Plan shows it.

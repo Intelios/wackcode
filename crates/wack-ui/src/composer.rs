@@ -765,6 +765,19 @@ impl Fit {
     }
 }
 
+/// Reserve both digits of each field, including the zero remainder that
+/// `work::duration` omits at whole minutes and hours. Only a new unit or
+/// a third hour digit needs more room.
+fn timer_sample(elapsed: &str) -> String {
+    if let Some((hours, _)) = elapsed.split_once('h') {
+        format!("{}h 00m", "0".repeat(hours.len().max(2)))
+    } else if elapsed.contains('m') {
+        "00m 00s".into()
+    } else {
+        "00s".into()
+    }
+}
+
 /// The tab on the card's top edge: a segment for each thing worth saying (see the module's
 /// header), joined by hairlines, no wider than `room` (the card's width less the tab's insets,
 /// once known; `measure` gives a small text's width). `None` when there is nothing to say.
@@ -785,6 +798,16 @@ fn tab(data: &ComposerData, running: usize, asking: bool, viewport: gpui::Size<P
         }
         time.clone()
     };
+    // Fit and draw with the same width so a tick cannot change neighbouring labels.
+    let activity_width = |time: &SharedString, fit: Fit| {
+        if let Some(elapsed) = time.strip_prefix("Working for ") {
+            let sample = timer_sample(elapsed);
+            let label = if fit.activity_words { format!("Working for {sample}") } else { sample };
+            measure(&label).ceil()
+        } else {
+            measure(&activity_time(time, fit)).ceil()
+        }
+    };
     let crew_words = |crew: &CrewAtWork, fit: Fit| -> String {
         let words = crew.words();
         if fit.crew_all { words } else { words.split(" · ").next().unwrap_or_default().to_string() }
@@ -798,7 +821,7 @@ fn tab(data: &ComposerData, running: usize, asking: bool, viewport: gpui::Size<P
     let width = |fit: Fit| -> f32 {
         let mut widths: Vec<f32> = Vec::new();
         if let Some(time) = &data.activity {
-            widths.push(PAD + 13. + GAP + measure(&activity_time(time, fit)));
+            widths.push(PAD + 13. + GAP + activity_width(time, fit));
         }
         if let Some(crew) = data.crew_at_work.filter(|_| fit.crew) {
             widths.push(PAD + 12. + GAP + measure(&crew_words(&crew, fit)));
@@ -860,7 +883,7 @@ fn tab(data: &ComposerData, running: usize, asking: bool, viewport: gpui::Size<P
         segments.push(
             segment("activity")
                 .child(icon)
-                .child(words(activity_time(&time, fit), colour))
+                .child(words(activity_time(&time, fit), colour).w(px(activity_width(&time, fit))).whitespace_nowrap())
                 .tag("activity")
                 .into_any_element(),
         );
@@ -3231,6 +3254,16 @@ pub fn keyframes(keys: &[(f32, f32)], t: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timer_reserves_the_same_space_across_ticks_and_whole_minutes() {
+        for seconds in 1..3600 {
+            let elapsed = crate::work::duration(seconds * 1000);
+            assert_eq!(timer_sample(&elapsed), if seconds < 60 { "00s" } else { "00m 00s" });
+        }
+        assert_eq!(timer_sample("1h"), timer_sample("11h 59m"));
+        assert_eq!(timer_sample("100h"), "000h 00m");
+    }
 
     #[test]
     fn a_model_name_is_cut_to_its_room_without_losing_its_punctuation() {

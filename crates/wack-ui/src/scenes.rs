@@ -1293,7 +1293,7 @@ pub fn all() -> Vec<Scene> {
         Scene {
             name: "composer-tab-crowded",
             description: "Everything on the composer's tab at once, in a wide and a narrow composer: the tab gives up words to stay inside the card.",
-            size: size(px(760.), px(520.)),
+            size: size(px(760.), px(720.)),
             build: |_, cx| {
                 let drawn = Input::Drawn { text: None, placeholder: crate::chat::FOLLOW_UP_PLACEHOLDER.into() };
                 let crowded = ComposerData {
@@ -1309,7 +1309,8 @@ pub fn all() -> Vec<Scene> {
                     waiting: Vec::new(),
                     ..fixtures::composer_working()
                 };
-                let rows = vec![("Wide", crowded.clone()), ("Narrow", crowded)];
+                let later = ComposerData { activity: Some("Working for 1m 58s".into()), ..crowded.clone() };
+                let rows = vec![("Wide", crowded.clone()), ("Wide with double-digit seconds", later), ("Narrow", crowded)];
                 cx.new(|_| ComposerSheet { rows }).into()
             },
         },

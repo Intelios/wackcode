@@ -3856,6 +3856,7 @@ mod tests {
             context_tokens: 31_400,
             activity: Some(wack_core::agents::Activity { tool: "read".into(), target: "/repo/src/theme.rs".into() }),
             tier: None,
+            todo_id: None,
             files: Vec::new(),
             changed: Vec::new(),
             spent: Default::default(),

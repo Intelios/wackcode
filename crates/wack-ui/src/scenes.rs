@@ -2967,7 +2967,7 @@ pub fn all() -> Vec<Scene> {
             },
         },
         Scene {
-            name: "swarm-board", description: "A public board with a correction from the verifier.", size: WINDOW,
+            name: "swarm-board", description: "Swarm constellation with a correction from the verifier to a worker.", size: WINDOW,
             build: |_,cx| swarm_scene("board",None,cx),
         },
         Scene {
@@ -2996,7 +2996,7 @@ pub fn all() -> Vec<Scene> {
         },
         Scene {
             name: "agents-pane",
-            description: "The Agents pane in the right dock, on an Explore agent at work.",
+            description: "The vertical worker rail and a selected Explore transcript.",
             size: size(px(1480.), px(940.)),
             build: |_, cx| agents_scene(None, cx),
         },
@@ -3188,9 +3188,15 @@ pub fn all() -> Vec<Scene> {
         },
         Scene {
             name: "agents-pane-team",
-            description: "The Agents pane's Team overview: lead and crew, what each spent, the plan and the request's workers.",
+            description: "Team delegation with workers attached to plan steps and model usage.",
             size: size(px(1480.), px(1000.)),
-            build: |_, cx| team_pane_scene(None, cx),
+            build: |_, cx| team_pane_scene(None, 560., cx),
+        },
+        Scene {
+            name: "agents-pane-team-narrow",
+            description: "Team plan and assignments in a narrow dock.",
+            size: WINDOW,
+            build: |_, cx| team_pane_scene(None, 320., cx),
         },
         Scene {
             name: "agents-pane-team-backdrop",
@@ -3198,7 +3204,7 @@ pub fn all() -> Vec<Scene> {
             size: size(px(1480.), px(1000.)),
             build: |_, cx| {
                 let picture = over(fixtures::backdrop(wack_core::Texture::None), cx);
-                team_pane_scene(Some(picture), cx)
+                team_pane_scene(Some(picture), 560., cx)
             },
         },
         Scene {
@@ -4109,11 +4115,11 @@ fn agents_scene(backdrop: Option<crate::backdrop::Picture>, cx: &mut App) -> Any
 }
 
 /// A Team chat with its Agents pane on the Team overview.
-fn team_pane_scene(backdrop: Option<crate::backdrop::Picture>, cx: &mut App) -> AnyView {
+fn team_pane_scene(backdrop: Option<crate::backdrop::Picture>, width: f32, cx: &mut App) -> AnyView {
     cx.new(|cx| {
         let mut layout = Layout::default();
         let id = layout.open(PaneKind::Agents);
-        layout.right_width = Some(560.);
+        layout.right_width = Some(width);
         let mut panes = ChatPanes::new(layout, "/Users/you/Documents/GitHub/wackcode".into());
         let source: crate::panes::agents::TeamSource = std::rc::Rc::new(|_: &App| Some(fixtures::team_view()));
         panes.insert(

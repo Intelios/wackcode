@@ -4222,6 +4222,7 @@ impl AppState {
             None => choice.model.as_deref().map(crate::shell::model_name).unwrap_or_else(|| "No model".into()),
         };
         Some(crate::panes::agents::TeamView {
+            title: chat.title.clone().into(),
             lead: name(&chat.choice).into(),
             crew: name(crew).into(),
             lead_tokens: session.lead_tokens(),

@@ -13,12 +13,14 @@
 //!   says one changed (`ChatPanes::refresh_agents`).
 //! - An agent started from a copy of the conversation shows from its directive on, not the
 //!   copied chat.
-//! - In a Team chat a Team pill leads the strip and is what the pane shows until an agent is
+//! - In a Team chat the pane shows the lead’s plan and assignments until an agent is
 //!   picked: the lead's and the crew's models, what each spent on the request, the lead's todo
 //!   list and the request's workers. Its chat side ([`TeamView`]) is read from the app as the pane
 //!   draws ([`TeamSource`]), so it is never stale and nothing pushes it.
 
+mod rail;
 mod swarm;
+mod team;
 pub use swarm::SwarmSummary;
 
 use std::{
@@ -27,7 +29,9 @@ use std::{
     rc::Rc,
 };
 
-use gpui::{AnyElement, App, Context, Entity, FocusHandle, Hsla, ScrollHandle, SharedString, Subscription, Window, div, prelude::*, px, relative};
+use gpui::{
+    AnyElement, App, Context, Entity, FocusHandle, Hsla, ScrollHandle, SharedString, Subscription, Window, div, prelude::*, px, relative,
+};
 use gpui_tokio::Tokio;
 use wack_core::{
     HistoryEntry, Message,
@@ -47,9 +51,6 @@ use crate::{
     work::{self, ReplyCache},
 };
 
-/// The strip of agents scrolls past this, so many agents never crowd out the work.
-const STRIP_HEIGHT: f32 = 96.;
-const PILL_WIDTH: f32 = 220.;
 /// The sentence that opens a copy's directive, where its own work starts.
 fn copy_mark() -> &'static str {
     COPY_DIRECTIVE.split_once(". ").map_or(COPY_DIRECTIVE, |(first, _)| first)
@@ -58,6 +59,7 @@ fn copy_mark() -> &'static str {
 /// What a Team overview shows of the chat beside its agents.
 #[derive(Clone, Debug, Default)]
 pub struct TeamView {
+    pub title: SharedString,
     /// The lead's model, and the crew's.
     pub lead: SharedString,
     pub crew: SharedString,
@@ -81,6 +83,12 @@ pub struct AgentsPane {
     /// The Team overview was picked over any agent.
     pub on_team: bool,
     team_scroll: ScrollHandle,
+    task_toggles: HashMap<u64, bool>,
+    task_folds: Rc<HashMap<String, transcript::Fold>>,
+    rail_scroll: ScrollHandle,
+    bead: Rc<std::cell::RefCell<crate::motion::Bead>>,
+    last_worker: Option<String>,
+    drafts: HashMap<String, String>,
     pub focus: FocusHandle,
     /// Each agent's work as last read, with what its file and status were then.
     read: HashMap<String, (Reading, Conversation)>,
@@ -117,6 +125,12 @@ impl AgentsPane {
             team: None,
             on_team: false,
             team_scroll: ScrollHandle::new(),
+            task_toggles: HashMap::new(),
+            task_folds: Default::default(),
+            rail_scroll: ScrollHandle::new(),
+            bead: Default::default(),
+            last_worker: None,
+            drafts: HashMap::new(),
             focus: cx.focus_handle(),
             read: HashMap::new(),
             reading: HashMap::new(),
@@ -174,20 +188,28 @@ impl AgentsPane {
     /// Sends the field's text to the agent picked.
     fn send(&mut self, cx: &mut Context<Self>) {
         let text = self.field.read(cx).text().trim().to_string();
-        let list = self.agents.list();
-        let Some(info) = self.picked(&list) else { return };
+        let Some(id) = self.last_worker.clone() else { return };
         if text.is_empty() {
             return;
         }
         let agents = self.agents.clone();
-        let id = info.id.clone();
+        let recipient = id.clone();
+        let draft = self.field.read(cx).text().to_owned();
         let work = Tokio::spawn(cx, async move { agents.message_from_user(&id, &text).await });
         cx.spawn(async move |pane, cx| {
             let result = work.await.unwrap_or_else(|_| Err("The message could not be sent.".into()));
             let _ = pane.update(cx, |pane, cx| {
+                if pane.last_worker.as_ref() != Some(&recipient) {
+                    if result.is_ok() && pane.drafts.get(&recipient) == Some(&draft) {
+                        pane.drafts.remove(&recipient);
+                    }
+                    return;
+                }
                 match result {
                     Ok(message) => {
-                        pane.field.update(cx, |field, cx| field.set_text("", cx));
+                        if pane.field.read(cx).text() == draft {
+                            pane.field.update(cx, |field, cx| field.set_text("", cx));
+                        }
                         pane.sent = Some((message.into(), false));
                     }
                     Err(message) => pane.sent = Some((message.into(), true)),
@@ -201,10 +223,7 @@ impl AgentsPane {
     /// The agent's work as transcript items: what was last read of its file, with a new reading
     /// started when the file has grown or the agent stopped working since.
     fn items(&mut self, info: &AgentInfo, cx: &mut Context<Self>) -> Vec<Item> {
-        let now = Reading {
-            size: std::fs::metadata(&info.session).map(|meta| meta.len()).unwrap_or(0),
-            active: info.status.active(),
-        };
+        let now = Reading { size: std::fs::metadata(&info.session).map(|meta| meta.len()).unwrap_or(0), active: info.status.active() };
         let stale = self.read.get(&info.id).is_none_or(|(read, _)| *read != now);
         if stale && self.reading.get(&info.id) != Some(&now) {
             self.reading.insert(info.id.clone(), now);
@@ -301,7 +320,9 @@ fn state(info: &AgentInfo) -> AgentState {
 }
 
 fn role(info: &AgentInfo) -> String {
-    if let Some(name) = info.role.strip_prefix(wack_core::agents::swarm::PREFIX) { return format!("@{name}"); }
+    if let Some(name) = info.role.strip_prefix(wack_core::agents::swarm::PREFIX) {
+        return format!("@{name}");
+    }
     let mut chars = info.role.chars();
     chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
@@ -319,7 +340,9 @@ impl Render for AgentsPane {
         // A Team shows its overview until an agent is picked.
         let board = self.agents.board(self.board.key.as_deref());
         let showing = board.as_ref().filter(|b| {
-            self.selected.is_none() && !self.on_team && (self.board.key.as_ref() == Some(&b.key) || b.phase == wack_core::agents::swarm::Phase::Live)
+            self.selected.is_none()
+                && !self.on_team
+                && (self.board.key.as_ref() == Some(&b.key) || b.phase == wack_core::agents::swarm::Phase::Live)
         });
         let overview = showing.is_none() && team.is_some() && (self.on_team || self.selected.is_none());
         let picked = if overview { None } else { self.picked(&list) };
@@ -346,115 +369,68 @@ impl Render for AgentsPane {
                 .into_any_element();
         }
 
-        // A strip of pills, one per agent in the order they started, so the work below keeps the
-        // pane's whole width. A Team's own pill leads it.
-        let mut rows = div().id("agents-list").flex_none().max_h(px(STRIP_HEIGHT)).overflow_y_scroll().px(px(10.)).py(px(8.)).border_b_1().border_color(theme.border).flex().flex_wrap().gap(px(6.));
-        if let Some(b) = &board {
-            let key = b.key.clone();
-            rows = rows.child(
-                div()
-                    .id("swarm-pill")
-                    .h(px(26.))
-                    .px(px(10.))
-                    .rounded_full()
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .border_1()
-                    .border_color(theme.border)
-                    .when(showing.is_some(), |d| d.bg(theme.accent_wash))
-                    .hover(|d| d.bg(theme.hover))
-                    .on_click(cx.listener(move |pane, _, _, cx| pane.select(key.clone(), cx)))
-                    .child(div().typography(Type::UiStrong).text_color(theme.accent_text).child("Swarm")),
-            );
-        }
-        if team.is_some() {
-            let pane = cx.entity();
-            let working = list.iter().any(|info| info.status == Status::Running);
-            rows = rows.child(
-                div()
-                    .id("team-pill")
-                    .h(px(26.))
-                    .px(px(10.))
-                    .rounded_full()
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .border_1()
-                    .border_color(if overview { theme.border_strong } else { theme.border })
-                    .when(overview, |pill| pill.bg(theme.hover))
-                    .hover(|pill| pill.bg(theme.hover))
-                    .tooltip(tip("The team: its plan, its workers and what each model spent"))
-                    .on_click(move |_, _, cx| pane.update(cx, |pane, cx| pane.select_team(cx)))
-                    .child(Icon::Duck.view(px(11.), if working { theme.accent_text } else { theme.text_dim }))
-                    .child(div().typography(Type::Small).text_color(if overview { theme.text } else { theme.text_soft }).child("Team"))
-                    .tag("team-pill"),
-            );
-        }
-        for info in &list {
-            if info.role.starts_with(wack_core::agents::swarm::PREFIX)
-                && !board.as_ref().is_some_and(|b| b.members.iter().any(|m| m.id.as_ref() == Some(&info.id)))
-            {
-                continue;
-            }
-            let picked = showing.is_none() && picked.as_ref().is_some_and(|picked| picked.id == info.id);
-            let (_, colour) = transcript::agent_state_word(state(info), &theme);
-            let id = info.id.clone();
-            let pane = cx.entity();
-            rows = rows.child(
-                div()
-                    .id(SharedString::from(format!("agent-row-{}", info.id)))
-                    .max_w(px(PILL_WIDTH))
-                    .h(px(26.))
-                    .px(px(10.))
-                    .rounded_full()
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .border_1()
-                    .border_color(if picked { theme.border_strong } else { theme.border })
-                    .when(picked, |pill| pill.bg(theme.hover))
-                    .hover(|pill| pill.bg(theme.hover))
-                    .tooltip(tip(format!("{} · {} · {}", info.id, role(info), info.description)))
-                    .on_click(move |_, _, cx| pane.update(cx, |pane, cx| pane.select(id.clone(), cx)))
-                    .child(div().flex_none().size(px(6.)).rounded_full().bg(colour))
-                    .child(div().flex_none().typography(Type::Small).text_color(if picked { theme.text } else { theme.text_soft }).child(role(info)))
-                    .when(!info.role.starts_with(wack_core::agents::swarm::PREFIX),|pill|pill.child(
-                        div().min_w_0().truncate().typography(Type::Small).text_color(theme.text_dim).child(info.description.clone())))
-                    .tag("agent-pill"),
-            );
-        }
-
-        if let Some(b) = showing {
-            return div()
-                .track_focus(&self.focus)
-                .size_full()
+        let workers: Vec<_> = list
+            .iter()
+            .filter(|info| {
+                !info.role.starts_with(wack_core::agents::swarm::PREFIX)
+                    || board.as_ref().is_some_and(|b| b.members.iter().any(|m| m.id.as_ref() == Some(&info.id)))
+            })
+            .collect();
+        let mut shell = div().track_focus(&self.focus).size_full().flex().flex_col();
+        let mut nav = div().flex_none().flex().items_center().gap(px(6.)).px(px(12.)).py(px(7.)).border_b_1().border_color(theme.border);
+        let link = |label: &'static str| {
+            div()
+                .id(label)
+                .rounded_full()
+                .px(px(10.))
+                .py(px(4.))
                 .flex()
-                .flex_col()
-                .child(rows)
-                .child(self.board_view(b, &list, &theme, cx))
-                .tag("agents-pane")
-                .into_any_element();
+                .items_center()
+                .gap(px(5.))
+                .bg(theme.accent_wash)
+                .hover(|d| d.bg(theme.hover))
+                .cursor_pointer()
+                .typography(Type::UiStrong)
+                .text_color(theme.accent_text)
+                .child(Icon::ArrowLeft.view(px(12.), theme.accent_text))
+                .child(label)
+        };
+        let mut links = false;
+        if let Some(b) = board.as_ref().filter(|_| showing.is_none()) {
+            let key = b.key.clone();
+            nav = nav.child(link("Swarm").on_click(cx.listener(move |pane, _, _, cx| pane.select(key.clone(), cx))).tag("swarm-pill"));
+            links = true;
+        }
+        if team.is_some() && !overview {
+            nav = nav.child(link("Team").on_click(cx.listener(|pane, _, _, cx| pane.select_team(cx))).tag("team-pill"));
+            links = true;
+        }
+        if showing.is_some()
+            && let Some(other) = workers.iter().rev().find(|a| !a.role.starts_with(wack_core::agents::swarm::PREFIX))
+        {
+            let id = other.id.clone();
+            nav = nav.child(link("Agents").on_click(cx.listener(move |pane, _, _, cx| pane.select(id.clone(), cx))));
+            links = true;
+        }
+        if links {
+            shell = shell.child(nav);
+        }
+        if let Some(b) = showing {
+            return shell.child(self.board_view(b, &list, &theme, cx)).tag("agents-pane").into_any_element();
         }
         let Some(selected) = picked else {
-            let team = team.unwrap_or_default();
             let this = self.agents.this_message();
-            return div()
-                .track_focus(&self.focus)
-                .size_full()
-                .flex()
-                .flex_col()
-                .child(rows)
-                .child(team_overview(&team, &list, &this, now, &self.team_scroll, &theme))
+            return shell
+                .child(self.team_overview(&team.unwrap_or_default(), &workers, &this, now, &theme, cx))
                 .tag("agents-pane")
                 .into_any_element();
         };
+        let rail = self.rail(&workers, &selected.id, &theme, cx);
         let member = selected.role.starts_with(wack_core::agents::swarm::PREFIX);
-        let writable = !member || board.as_ref().is_some_and(|b| {
-            b.phase == wack_core::agents::swarm::Phase::Live && b.members.iter().any(|m| !m.failed && m.id.as_ref() == Some(&selected.id))
-        });
+        let writable = !member
+            || board.as_ref().is_some_and(|b| {
+                b.phase == wack_core::agents::swarm::Phase::Live && b.members.iter().any(|m| !m.failed && m.id.as_ref() == Some(&selected.id))
+            });
         let working = selected.status.active();
         let running = selected.status == Status::Running;
         let (word, colour) = transcript::agent_state_word(state(&selected), &theme);
@@ -513,7 +489,7 @@ impl Render for AgentsPane {
                     }),
             )
             // The task wraps rather than cut off: it is what the agent was asked.
-            .child(div().typography(Type::Ui).text_color(theme.text_soft).child(selected.description.clone()))
+            .child(div().typography(Type::ChatTitle).text_color(theme.text).child(selected.description.clone()))
             .child(div().truncate().typography(Type::Small).text_color(theme.text_faint).child(format!(
                 "{} · {} · {} tool{} · {} · {}{}",
                 selected.id,
@@ -547,7 +523,11 @@ impl Render for AgentsPane {
         .with_selection(selection.clone(), crate::select::Scope::Agents);
         let mut work = div().px(px(16.)).py(px(14.)).flex().flex_col();
         if items.is_empty() {
-            work = work.child(div().typography(Type::Small).text_color(theme.text_faint).child(if working { "Starting…" } else { "Nothing was saved of its work." }));
+            work = work.child(div().typography(Type::Small).text_color(theme.text_faint).child(if working {
+                "Starting…"
+            } else {
+                "Nothing was saved of its work."
+            }));
         }
         for (index, item) in items.iter().enumerate() {
             let previous = index.checked_sub(1).and_then(|index| items.get(index));
@@ -577,27 +557,38 @@ impl Render for AgentsPane {
                     .border_color(theme.border)
                     .child(self.field.clone()),
             )
-            .child(div().px(px(6.)).typography(Type::Small).text_color(match &note {
-                Some((_, true)) => theme.danger,
-                _ => theme.text_faint,
-            }).child(match note {
-                Some((text, _)) => text,
-                None if member => "Posted publicly as @user on the swarm board.".into(),
-                None if working => "It reads your message before its next step.".into(),
-                None => "It works another round with what it learned; the chat hears its report.".into(),
-            }));
+            .child(
+                div()
+                    .px(px(6.))
+                    .typography(Type::Small)
+                    .text_color(match &note {
+                        Some((_, true)) => theme.danger,
+                        _ => theme.text_faint,
+                    })
+                    .child(match note {
+                        Some((text, _)) => text,
+                        None if member => "Posted publicly as @user on the swarm board.".into(),
+                        None if working => "It reads your message before its next step.".into(),
+                        None => "It works another round with what it learned; the chat hears its report.".into(),
+                    }),
+            );
 
         let detail = div()
             .flex_1()
             .min_h_0()
-            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .child(header)
             .child(div().id("agent-work").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll).child(work))
             .when(writable, |d| d.child(footer));
 
-        div().track_focus(&self.focus).size_full().flex().flex_col().child(rows).child(detail).tag("agents-pane").into_any_element()
+        let detail = if cx.reduce_motion() {
+            detail.into_any_element()
+        } else {
+            crate::motion::slide_in(SharedString::from(format!("worker-{}", selected.id)), detail, 10., 0.).into_any_element()
+        };
+        shell.child(div().flex_1().min_h_0().flex().overflow_hidden().child(rail).child(detail)).tag("agents-pane").into_any_element()
     }
 }
 
@@ -606,145 +597,6 @@ impl Render for AgentsPane {
 fn team_spend(team: &TeamView, this: &[AgentInfo]) -> (u64, u64) {
     let on = |lead: bool| this.iter().filter(|info| (info.tier == Some(Tier::Lead)) == lead).map(|info| work::spent(&info.spent)).sum::<u64>();
     (team.lead_tokens + on(true), on(false))
-}
-
-/// A Team at a glance: who leads and who types, what each spent, the plan, and the request's
-/// workers as the work log draws them.
-fn team_overview(team: &TeamView, list: &[AgentInfo], this: &[AgentInfo], now: u64, scroll: &ScrollHandle, theme: &Theme) -> AnyElement {
-    let queued = list.iter().filter(|info| info.status == Status::Queued).count();
-    let working = list.iter().filter(|info| info.status == Status::Running).count();
-    let done = this.iter().filter(|info| info.status == Status::Done).count();
-    let counts = crate::composer::CrewAtWork { working, queued, done }.words();
-    let head = div()
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .child(
-            div()
-                .flex_none()
-                .size(px(24.))
-                .rounded_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(if working > 0 { theme.accent_wash } else { theme.hover })
-                .child(if working > 0 {
-                    crate::motion::paddling(div().child(Icon::Duck.view(px(13.), theme.accent_text))).into_any_element()
-                } else {
-                    Icon::Duck.view(px(13.), theme.text_dim).into_any_element()
-                }),
-        )
-        .child(div().flex_1().typography(Type::UiStrong).text_color(theme.text).child("Team"))
-        .child(div().flex_none().typography(Type::Small).text_color(theme.text_dim).child(if counts.is_empty() { "No workers yet".to_string() } else { counts }));
-    let slot = |label: &'static str, model: SharedString| {
-        div()
-            .flex_1()
-            .min_w_0()
-            .px(px(12.))
-            .py(px(7.))
-            .rounded(px(12.))
-            .bg(theme.hover)
-            .flex()
-            .flex_col()
-            .child(div().typography(Type::Small).text_color(theme.text_faint).child(label))
-            .child(div().truncate().typography(Type::Ui).text_color(theme.text).child(model))
-    };
-    let models = div().flex().gap(px(8.)).child(slot("Lead", team.lead.clone())).child(slot("Crew", team.crew.clone())).tag("team-models");
-
-    let (lead, crew) = team_spend(team, this);
-    let spend = (lead + crew > 0).then(|| {
-        let share = lead as f32 / (lead + crew) as f32;
-        let key = |colour: Hsla, words: String| {
-            div().flex().items_center().gap(px(6.)).child(div().flex_none().size(px(7.)).rounded_full().bg(colour)).child(div().typography(Type::Small).text_color(theme.text_dim).child(words))
-        };
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .child(
-                div()
-                    .h(px(6.))
-                    .w_full()
-                    .rounded_full()
-                    .overflow_hidden()
-                    .flex()
-                    .gap(px(2.))
-                    .child(div().flex_none().h_full().w(relative(share)).bg(theme.text_soft))
-                    .child(div().flex_1().h_full().bg(theme.border_strong)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(14.))
-                    .child(key(theme.text_soft, format!("Lead's model {}", work::tokens(lead))))
-                    .child(key(theme.border_strong, format!("Crew {}", work::tokens(crew))))
-                    .child(div().flex_1())
-                    .child(div().typography(Type::Small).text_color(theme.text_faint).child("on this request")),
-            )
-            .tag("team-spend")
-    });
-
-    let section = |title: &'static str, count: Option<String>| {
-        div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .child(div().typography(Type::UiStrong).text_color(theme.text_soft).child(title))
-            .children(count.map(|count| div().typography(Type::Small).text_color(theme.text_faint).child(count)))
-    };
-    let plan = (!team.todos.is_empty()).then(|| {
-        let finished = team.todos.iter().filter(|task| task.status == wack_core::todo::Status::Completed).count();
-        let ids = team.todos.iter().any(|task| !task.blocked_by.is_empty());
-        div()
-            .px(px(14.))
-            .pt(px(14.))
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .child(section("Plan", Some(format!("{finished}/{}", team.todos.len()))))
-            .children(team.todos.iter().map(|task| crate::todo_panel::row(task, ids, theme)))
-            .tag("team-plan")
-    });
-
-    let earlier = list.len().saturating_sub(this.len());
-    let roster = div()
-        .px(px(8.))
-        .pt(px(14.))
-        .pb(px(14.))
-        .flex()
-        .flex_col()
-        .gap(px(2.))
-        .child(div().px(px(6.)).pb(px(4.)).child(section("On this request", (!this.is_empty()).then(|| this.len().to_string()))))
-        .when(this.is_empty(), |roster| {
-            roster.child(div().px(px(6.)).typography(Type::Small).text_color(theme.text_faint).child(
-                "No workers yet. The lead sizes the work first: a small change it makes itself, and wide reading or separable pieces go to the crew.",
-            ))
-        })
-        .children(this.iter().map(|info| {
-            let key = SharedString::from(format!("team-{}", info.id));
-            transcript::agent_row(&key, &work::agent_line(info, now), theme)
-        }))
-        .when(earlier > 0, |roster| {
-            roster.child(div().px(px(6.)).pt(px(6.)).typography(Type::Small).text_color(theme.text_faint).child(format!(
-                "{earlier} earlier {}, in the strip above.",
-                if earlier == 1 { "agent" } else { "agents" }
-            )))
-        })
-        .tag("team-roster");
-
-    div()
-        .id("team-overview")
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scroll()
-        .track_scroll(scroll)
-        .child(div().px(px(14.)).py(px(12.)).border_b_1().border_color(theme.border).flex().flex_col().gap(px(10.)).child(head).child(models).children(spend))
-        .children(plan)
-        .child(roster)
-        .tag("team-overview")
-        .into_any_element()
 }
 
 #[cfg(test)]

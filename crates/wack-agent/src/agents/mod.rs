@@ -226,6 +226,9 @@ pub struct AgentInfo {
     /// Which model it runs on; `None` for a child saved before tiers existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier: Option<Tier>,
+    /// Existing plan task the lead explicitly delegated to this worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub todo_id: Option<u64>,
     /// The files its brief gave it, relative to the project: what it owns, as the lead said.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
@@ -328,6 +331,7 @@ pub struct Child {
     pub model: String,
     pub edits: bool,
     pub tier: Option<Tier>,
+    pub todo_id: Option<u64>,
     pub files: Vec<String>,
     started: Instant,
     started_at: u64,
@@ -399,6 +403,7 @@ impl Child {
             context_tokens: live.context_tokens,
             activity: live.activity.clone(),
             tier: self.tier,
+            todo_id: self.todo_id,
             files: self.files.clone(),
             changed: live.changed.clone(),
             spent: live.spent,
@@ -721,7 +726,7 @@ impl Agents {
             .filter_map(|entry| entry.path().file_stem().and_then(|stem| number(&stem.to_string_lossy())));
         let next = known.chain(on_disk).max().unwrap_or(0) + 1;
         let id = format!("a{next}");
-        let Spec { role, description, call_id, model, edits, tier, files } = spec;
+        let Spec { role, description, call_id, model, edits, tier, todo_id, files } = spec;
         let child = Arc::new(Child {
             session: folder.join(format!("{id}.jsonl")),
             id,
@@ -733,6 +738,7 @@ impl Agents {
             model,
             edits,
             tier: Some(tier),
+            todo_id,
             files,
             started: Instant::now(),
             started_at: now_millis(),
@@ -784,6 +790,7 @@ impl Agents {
             model: model.to_string(),
             edits: old.edits,
             tier: old.tier,
+            todo_id: old.todo_id,
             files: old.files.clone(),
             started: Instant::now(),
             started_at: now_millis(),
@@ -825,6 +832,7 @@ impl Child {
             model: info.model,
             edits: info.edits,
             tier: info.tier,
+            todo_id: info.todo_id,
             files: info.files,
             started: Instant::now(),
             started_at: info.started_at,
@@ -853,6 +861,7 @@ pub(crate) struct Spec {
     pub model: String,
     pub edits: bool,
     pub tier: Tier,
+    pub todo_id: Option<u64>,
     pub files: Vec<String>,
 }
 
@@ -882,6 +891,7 @@ mod tests {
             model: "m".into(),
             edits: false,
             tier: Tier::Crew,
+            todo_id: None,
             files: Vec::new(),
         };
         agents.add(folder, spec, background, control)

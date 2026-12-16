@@ -1,6 +1,7 @@
 //! Reading a swarm. Navigation, search and scroll belong to the chat's Agents pane.
 //! No view launches a worker or edits a board directly.
 
+mod constellation;
 use super::*;
 use wack_core::agents::swarm::{Board, Member, Phase};
 
@@ -33,9 +34,16 @@ impl From<&Board> for SwarmSummary {
     fn from(b: &Board) -> Self {
         let (working, waiting) = b.counts();
         let live = b.phase == Phase::Live;
-        let detail = if live { format!("{working} working  ·  {waiting} waiting") } else { format!("{}  ·  {} members", b.phase.label(), b.members.len()) };
-        let latest =
-            b.posts.last().map(|p| format!("@{}   {}", p.from, p.text.lines().next().unwrap_or_default())).unwrap_or_else(|| "Dividing the work…".into());
+        let detail = if live {
+            format!("{working} working  ·  {waiting} waiting")
+        } else {
+            format!("{}  ·  {} members", b.phase.label(), b.members.len())
+        };
+        let latest = b
+            .posts
+            .last()
+            .map(|p| format!("@{}   {}", p.from, p.text.lines().next().unwrap_or_default()))
+            .unwrap_or_else(|| "Dividing the work…".into());
         Self { key: b.key.clone().into(), title: b.title.clone().into(), detail: detail.into(), latest: latest.into(), live }
     }
 }
@@ -80,6 +88,7 @@ pub(super) struct Reader {
     filter: Option<String>,
     search: Entity<TextField>,
     follow: bool,
+    collapsed: bool,
     posts: ScrollHandle,
     roster: ScrollHandle,
     _search: Subscription,
@@ -93,7 +102,17 @@ impl Reader {
                 cx.notify();
             }
         });
-        Self { key: None, members: false, filter: None, search, follow: true, posts: ScrollHandle::new(), roster: ScrollHandle::new(), _search: subscription }
+        Self {
+            key: None,
+            members: false,
+            filter: None,
+            search,
+            follow: true,
+            collapsed: false,
+            posts: ScrollHandle::new(),
+            roster: ScrollHandle::new(),
+            _search: subscription,
+        }
     }
 }
 
@@ -134,6 +153,9 @@ impl AgentsPane {
             );
         }
         let mut head = div()
+            .id("board-controls")
+            .max_h(relative(0.68))
+            .overflow_y_scroll()
             .flex_none()
             .flex()
             .flex_col()
@@ -147,11 +169,28 @@ impl AgentsPane {
                     .flex()
                     .items_center()
                     .gap(px(7.))
-                    .child(crate::flock::swarm_mark("swarm-header".into(), t.accent_text, !live || cx.reduce_motion()))
+                    .child(
+                        div()
+                            .id("toggle-map")
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .tooltip(tip("Show or hide the constellation"))
+                            .on_click(cx.listener(|pane, _, _, cx| {
+                                pane.board.collapsed = !pane.board.collapsed;
+                                cx.notify();
+                            }))
+                            .child(crate::flock::swarm_mark("swarm-header".into(), t.accent_text, !live || cx.reduce_motion()))
+                            .child(if self.board.collapsed { Icon::ChevronRight } else { Icon::ChevronDown }.view(px(12.), t.text_dim)),
+                    )
                     .child(div().flex_1().min_w_0().truncate().typography(Type::ChatTitle).text_color(t.text).child(b.title.clone()))
                     .child(div().typography(Type::Meta).text_color(if live { t.accent_text } else { t.text_dim }).child(b.phase.label())),
             )
-            .child(tabs.child(div().flex_1()).child(div().typography(Type::Small).text_color(t.text_dim).child(format!("{} posts", b.posts.len()))));
+            .when(!self.board.collapsed && !b.members.is_empty(), |d| d.child(constellation::map(b, list, t, cx)))
+            .child(
+                tabs.child(div().flex_1()).child(div().typography(Type::Small).text_color(t.text_dim).child(format!("{} posts", b.posts.len()))),
+            );
         let mut body = div().id("swarm-body").flex_1().min_h_0().overflow_y_scroll().px(px(16.)).pb(px(10.));
         if members {
             body = body.track_scroll(&self.board.roster);
@@ -185,7 +224,15 @@ impl AgentsPane {
                                 .items_center()
                                 .gap(px(7.))
                                 .child(div().size(px(6.)).rounded_full().bg(ink))
-                                .child(div().min_w_0().flex_1().truncate().typography(Type::StepStrong).text_color(t.text).child(format!("@{}", m.name)))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .truncate()
+                                        .typography(Type::StepStrong)
+                                        .text_color(t.text)
+                                        .child(format!("@{}", m.name)),
+                                )
                                 .child(div().typography(Type::Meta).text_color(ink).child(status)),
                         )
                         .child(div().typography(Type::Ui).text_color(t.text_soft).child(m.brief.clone()))
@@ -274,9 +321,14 @@ impl AgentsPane {
                         .flex()
                         .flex_col()
                         .gap(px(5.))
-                        .child(row.child(div().flex_1()).child(
-                            div().typography(Type::Small).text_color(t.text_faint).child(format!("#{}   {:02}:{:02}", p.number, time.hour, time.minute)),
-                        ))
+                        .child(
+                            row.child(div().flex_1()).child(
+                                div()
+                                    .typography(Type::Small)
+                                    .text_color(t.text_faint)
+                                    .child(format!("#{}   {:02}:{:02}", p.number, time.hour, time.minute)),
+                            ),
+                        )
                         .child(div().typography(Type::Step).text_color(t.text_body).child(p.text.clone())),
                 );
             }

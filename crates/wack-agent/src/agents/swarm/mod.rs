@@ -401,6 +401,7 @@ impl Director {
                 model: b.model.clone(),
                 edits: def.edits(),
                 tier: Tier::Lead,
+                todo_id: None,
                 files: m.files.clone(),
             };
             let child = agents.add(&children_folder(&self.path), spec, true, control.clone());

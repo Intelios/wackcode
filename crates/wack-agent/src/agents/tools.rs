@@ -236,6 +236,7 @@ impl Tool for AgentTool {
                     "description": { "type": "string", "description": "A short label for the task, three to five words, shown to the user." },
                     "prompt": { "type": "string", "description": "The complete brief: the goal, the context and paths it needs, and the report you want back. A fresh agent sees nothing else. With with_conversation, a directive: what to do now." },
                     "model": { "type": "string", "enum": ["lead", "crew"], "description": "Which model runs a role that edits files. lead: your own, for hard or judgment-heavy changes. crew: the cheaper model beside yours, for well-specified work. Roles that make no edits always run on their own model. Leave it out for the role's own." },
+                    "todo_id": { "type": "integer", "description": "In Team mode, the id of the existing todo this worker is assigned to. Omit for work outside the plan." },
                     "files": { "type": "array", "items": { "type": "string" }, "description": "The files (or folders) this agent owns: the ones it may change. Shown to the user and to agents working beside it. Give agents working at the same time separate files." },
                     "background": { "type": "boolean", "description": "Return at once and let the agent work while you do other things. Its report arrives as a message when it ends. Leave this out when your next step needs the report." },
                     "with_conversation": { "type": "boolean", "description": "Start the agent from a copy of this conversation instead of a fresh context: it runs on your model, at your cost, with your context. For a side task that needs what you already know and whose working you don't need to keep, not for searching or reading widely (send that to explore)." }
@@ -292,6 +293,8 @@ impl Tool for AgentTool {
             model: model.settings.model.clone(),
             edits: def.edits(),
             tier,
+            // Invalid or stale display metadata must never prevent delegation.
+            todo_id: input["todo_id"].as_u64().filter(|id| shared.setup.team() && shared.todo.list().visible().any(|task| task.id == *id)),
             files,
         };
         let child = shared.setup.agents.add(&folder, spec, background, control.clone());

@@ -1841,6 +1841,7 @@ fn agent_info(id: &str, role: &str, description: &str, call: &str, status: wack_
         tool_calls: tools,
         context_tokens: tokens,
         activity: activity.map(|(tool, target)| wack_core::agents::Activity { tool: tool.into(), target: target.into() }),
+        todo_id: None,
         tier: Some(if role == "general" { wack_core::agents::Tier::Lead } else { wack_core::agents::Tier::Crew }),
         files: Vec::new(),
         changed: Vec::new(),
@@ -2090,7 +2091,8 @@ pub fn agents_registry(folder: &Path) -> wack_core::agents::Agents {
 /// The Team's workers in a registry, as the Agents pane reads them.
 pub fn team_registry() -> wack_core::agents::Agents {
     let registry = wack_core::agents::Agents::new();
-    for info in team_agents(wack_core::tasks::now_millis(), false) {
+    for (task, mut info) in (1..).zip(team_agents(wack_core::tasks::now_millis(), false)) {
+        info.todo_id = Some(task);
         registry.insert_fixture(info);
     }
     registry
@@ -2108,6 +2110,7 @@ pub fn team_view() -> crate::panes::agents::TeamView {
         blocked_by,
     };
     crate::panes::agents::TeamView {
+        title: "Honour Retry-After".into(),
         lead: "GLM-5.3-Flash".into(),
         crew: "DeepSeek-V4.1-Flash-1017".into(),
         lead_tokens: 182_400,

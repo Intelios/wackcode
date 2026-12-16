@@ -548,6 +548,7 @@ async fn an_agent_whose_role_was_switched_off_cannot_work_another_round() {
         context_tokens: 0,
         activity: None,
         tier: None,
+        todo_id: None,
         files: Vec::new(),
         changed: Vec::new(),
         spent: Default::default(),
@@ -648,6 +649,7 @@ async fn an_agent_the_app_already_restored_is_still_announced_as_interrupted() {
         context_tokens: 0,
         activity: None,
         tier: None,
+        todo_id: None,
         files: Vec::new(),
         changed: Vec::new(),
         spent: Default::default(),
@@ -976,14 +978,17 @@ async fn a_team_worker_is_briefed_and_the_lead_is_told_the_contract_once() {
     let mut parent = team_parent(
         vec![
             call(&[("t1", crate::todo::TODO, json!({ "action": "create", "subject": "Parse the header" }))]),
-            task("p1", "general", json!({ "files": ["src/retry.rs"], "background": true })),
-            task("p2", "general", json!({ "files": ["src/parse.rs"] })),
+            task("p1", "general", json!({ "files": ["src/retry.rs"], "background": true, "todo_id": 1 })),
+            task("p2", "general", json!({ "files": ["src/parse.rs"], "todo_id": 99 })),
             say("Both started."),
         ],
         child.clone(),
         true,
     );
     parent.run("Honour Retry-After everywhere.", &Control::new()).await.unwrap();
+    let workers = parent.agents.list();
+    assert_eq!(workers[0].todo_id, Some(1));
+    assert_eq!(workers[1].todo_id, None);
     let briefs: Vec<String> = child.requests().iter().map(|request| request.messages[0].text()).collect();
     let second = briefs.iter().find(|text| text.contains("src/parse.rs\nStay within them.")).expect("the second worker's briefing");
     assert!(second.contains("## Working beside you\n- a1 (general · general task): src/retry.rs"), "{second}");

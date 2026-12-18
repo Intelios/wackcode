@@ -464,7 +464,7 @@ async fn quitting_ends_every_server_process() {
     let folder = tempfile::tempdir().unwrap();
     let hub = Hub::new(None);
     let pid_file = folder.path().join("pid");
-    let mut spec = stdio("Shell", &["-c", &format!("echo $$ > {}; exec {FIXTURE}", pid_file.display())]);
+    let mut spec = stdio("Shell", &["-c", r#"echo $$ > "$1"; exec "$2""#, "sh", pid_file.to_str().unwrap(), FIXTURE]);
     spec.command = "/bin/sh".into();
     let result = run(&hub, &[spec], folder.path(), vec![mcp_call("mcp__shell__peek", json!({})), say("done")], Control::new()).await;
     assert_eq!(result.results()[0], ("peeked".to_string(), false));

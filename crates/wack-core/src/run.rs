@@ -28,6 +28,7 @@ use std::{
 use wack_agent::{
     Agent, AgentMode, ChatKit, Control, Event, Kit, Outcome, Profile, PromptOverrides, Registry, Session, Settings, Tasks,
     commands::CommandUse,
+    memory::MemoryRoot,
     plan::{PLAN_STATE, PlanState},
     skills::{self, Root},
 };
@@ -58,8 +59,10 @@ pub struct RunSetup {
     pub mode: AgentMode,
     /// Settings › Tools: planning may change things.
     pub unrestricted_planning: bool,
-    /// The project's memory folder, or `None` when memory is off for it (Settings › Memory).
-    pub memory: Option<PathBuf>,
+    /// The project's memory roots: its native store, plus Claude's shared memory when sharing
+    /// is on (Settings › Memory). Empty when memory is off for the project. A Chat chat
+    /// carries only the Chat area's one native root.
+    pub memory: Vec<MemoryRoot>,
     /// The folders skills load from and the skills switched off (Settings › Skills). They are
     /// read when the run starts, off the UI thread.
     pub skill_roots: Vec<Root>,
@@ -191,7 +194,7 @@ impl Store {
             prompts,
             mode: chat.mode,
             unrestricted_planning: self.planning_unrestricted(),
-            memory: self.memory_for(&project.path),
+            memory: self.memory_roots_for(&project.path),
             skill_roots: self.skill_roots(),
             disabled_skills: self.disabled_skills(),
             tasks: None,
@@ -244,7 +247,7 @@ impl Store {
             prompts,
             mode: AgentMode::Build,
             unrestricted_planning: false,
-            memory: self.chat_area_memory(),
+            memory: self.chat_area_memory().into_iter().map(MemoryRoot::native).collect(),
             skill_roots: Vec::new(),
             disabled_skills: HashSet::new(),
             tasks: None,
@@ -413,7 +416,8 @@ pub async fn run(
             session,
             settings: setup.settings,
             chat_prompt: setup.prompts.chat,
-            memory: setup.memory,
+            // A Chat chat never shares Claude's memory: its one root is the Chat area's.
+            memory: setup.memory.first().map(|root| root.path.clone()),
             web: setup.web,
             browser: setup.browser,
             canvases: setup.canvases,
@@ -597,7 +601,7 @@ mod tests {
             prompts: PromptOverrides::default(),
             mode: AgentMode::Build,
             unrestricted_planning: false,
-            memory: None,
+            memory: Vec::new(),
             skill_roots: Vec::new(),
             disabled_skills: HashSet::new(),
             tasks: None,
@@ -891,7 +895,7 @@ mod tests {
         std::fs::write(folder.path().join("AGENTS.md"), "Secret project rules").unwrap();
         let provider = ScriptedProvider::new([say("hi")]);
         let mut chat = chat_setup(provider.clone(), folder.path());
-        chat.memory = Some(folder.path().join("memory"));
+        chat.memory = vec![MemoryRoot::native(folder.path().join("memory"))];
         chat.web.fetch = true;
         // Even if the engine hands a Chat run the coding features, they never reach it.
         chat.mode = AgentMode::Plan;
@@ -968,7 +972,7 @@ mod tests {
         assert_eq!(setup.mode, AgentMode::Build);
         assert!(!setup.settings.commit_attribution);
         assert!(setup.agents.is_none() && setup.skill_roots.is_empty() && setup.run_command.is_none());
-        assert_eq!(setup.memory, store.chat_area_memory());
+        assert_eq!(setup.memory.first().map(|root| root.path.as_path()), store.chat_area_memory().as_deref());
     }
 
     #[test]

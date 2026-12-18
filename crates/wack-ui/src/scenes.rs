@@ -2375,15 +2375,21 @@ pub fn all() -> Vec<Scene> {
         },
         Scene {
             name: "settings-memory",
-            description: "Settings › Memory: a project with notes of every kind, one switched off, and one waiting for a first note.",
-            size: size(px(1180.), px(1000.)),
+            description: "Settings › Memory sharing Claude Code's memory: a merged card with native and shared notes, a card Claude owns alone, one switched off, and one waiting for a first note.",
+            size: size(px(1180.), px(1800.)),
             build: |_, cx| memory_scene(MemoryScene::Notes, None, cx),
         },
         Scene {
             name: "settings-memory-backdrop",
             description: "Settings › Memory over a backdrop.",
-            size: size(px(1180.), px(1000.)),
+            size: size(px(1180.), px(1800.)),
             build: |_, cx| memory_scene(MemoryScene::Notes, Some(over(fixtures::backdrop(wack_core::Texture::None), cx)), cx),
+        },
+        Scene {
+            name: "settings-memory-claude-off",
+            description: "Settings › Memory with Claude Code sharing off: nothing of ~/.claude is read, so no badges or shared notes show.",
+            size: size(px(1180.), px(1000.)),
+            build: |_, cx| memory_scene(MemoryScene::ClaudeOff, None, cx),
         },
         Scene {
             name: "settings-memory-empty",
@@ -2394,18 +2400,18 @@ pub fn all() -> Vec<Scene> {
         Scene {
             name: "settings-memory-off",
             description: "Settings › Memory with the master switch off: every switch reads off and the page says the tools are withdrawn.",
-            size: size(px(1180.), px(1000.)),
+            size: size(px(1180.), px(1900.)),
             build: |_, cx| memory_scene(MemoryScene::Off, None, cx),
         },
         Scene {
             name: "settings-memory-confirm",
             description: "Settings › Memory asking before a note moves to the Trash.",
-            size: size(px(1180.), px(1000.)),
+            size: size(px(1180.), px(1900.)),
             build: |_, cx| memory_scene(MemoryScene::Confirm, None, cx),
         },
         Scene {
             name: "settings-memory-editor",
-            description: "The memory editor, writing a new note: its name follows the title.",
+            description: "The memory editor on a note shared with Claude Code: the head says so and the name keeps Claude's hyphenated shape.",
             size: size(px(1180.), px(1000.)),
             build: |_, cx| memory_scene(MemoryScene::Editor, None, cx),
         },
@@ -4363,6 +4369,7 @@ enum MemoryScene {
     Notes,
     Empty,
     Off,
+    ClaudeOff,
     Confirm,
     Editor,
 }
@@ -4382,7 +4389,15 @@ fn memory_scene(scene: MemoryScene, backdrop: Option<crate::backdrop::Picture>, 
         body: String::new(),
     };
     let today = wack_core::memory::now_iso();
-    let folder = |name: &str| std::path::PathBuf::from(format!("/Users/you/Library/Application Support/com.wackcode.desktop/v3/memory/{name}"));
+    // Real folders under the gallery's target: deleting a memory folder only shows for one
+    // that exists, and these fixture paths are imaginary otherwise.
+    let folder = |name: &str| {
+        let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().and_then(std::path::Path::parent).unwrap_or(std::path::Path::new("."));
+        let path = workspace.join(format!("target/gallery/memory/{name}"));
+        let _ = std::fs::create_dir_all(&path);
+        path
+    };
+    let claude_folder = |encoded: &str| std::path::PathBuf::from(format!("/Users/you/.claude/projects/{encoded}/memory"));
     let projects = vec![
         MemoryProject {
             key: "3f2a9c1b7e44".into(),
@@ -4396,6 +4411,12 @@ fn memory_scene(scene: MemoryScene, backdrop: Option<crate::backdrop::Picture>, 
                 note(Kind::Reference, "reference_testing-connection", "The Testing connection", "The only connection agents may use", "2026-10-21T08:00:00Z"),
             ],
             enabled: true,
+            claude_notes: vec![
+                note(Kind::Feedback, "feedback-never-push-without-asking", "Never push without asking", "Committing is fine, pushing is the owner's call", "2026-12-14T17:20:00Z"),
+                note(Kind::Project, "project-gpui-pin", "GPUI is pinned to one rev", "Every GPUI crate shares one rev; bumping is its own task", "2026-12-02T10:15:00Z"),
+            ],
+            claude_dir: Some(claude_folder("-Users-you-Code-wackcode")),
+            claude_only: false,
         },
         MemoryProject {
             key: "8b1d0e6f2a90".into(),
@@ -4404,6 +4425,9 @@ fn memory_scene(scene: MemoryScene, backdrop: Option<crate::backdrop::Picture>, 
             dir: folder("tokentrail-8b1d0e6f2a90"),
             notes: vec![note(Kind::Feedback, "feedback_ledger-is-append-only", "The usage ledger is append-only", "Never rewrite a line once written", "2026-11-14T18:40:00Z")],
             enabled: false,
+            claude_notes: Vec::new(),
+            claude_dir: None,
+            claude_only: false,
         },
         MemoryProject {
             key: "chat".into(),
@@ -4412,6 +4436,24 @@ fn memory_scene(scene: MemoryScene, backdrop: Option<crate::backdrop::Picture>, 
             dir: folder("chat-chat"),
             notes: vec![note(Kind::User, "user_vegetarian", "Cooks vegetarian", "Suggest meat-free recipes", "2026-11-20T19:05:00Z")],
             enabled: true,
+            claude_notes: Vec::new(),
+            claude_dir: None,
+            claude_only: false,
+        },
+        MemoryProject {
+            key: "claude--Users-you-Code-voyager".into(),
+            name: "voyager".into(),
+            path: "/Users/you/Code/voyager".into(),
+            dir: claude_folder("-Users-you-Code-voyager"),
+            notes: Vec::new(),
+            enabled: true,
+            claude_notes: vec![
+                note(Kind::User, "user-prefers-small-commits", "Prefers small commits", "One idea per commit, always", "2026-12-15T09:05:00Z"),
+                note(Kind::Project, "project-launch-checklist", "The launch checklist", "docs/launch.md is the list; keep it current", "2026-12-10T14:45:00Z"),
+                note(Kind::Reference, "reference-staging-server", "The staging server", "staging.voyager.example.com redeploys on merge", "2026-12-08T11:30:00Z"),
+            ],
+            claude_dir: Some(claude_folder("-Users-you-Code-voyager")),
+            claude_only: true,
         },
         MemoryProject {
             key: "c0ffee123456".into(),
@@ -4420,34 +4462,47 @@ fn memory_scene(scene: MemoryScene, backdrop: Option<crate::backdrop::Picture>, 
             dir: folder("scratch-c0ffee123456"),
             notes: Vec::new(),
             enabled: true,
+            claude_notes: Vec::new(),
+            claude_dir: None,
+            claude_only: false,
         },
     ];
     let mut state = MemoryState {
         overview: MemoryOverview { enabled: scene != MemoryScene::Off, projects },
+        claude: scene != MemoryScene::ClaudeOff,
         ..Default::default()
     };
+    // Sharing off looks exactly like never sharing: nothing of ~/.claude is even read.
+    if scene == MemoryScene::ClaudeOff {
+        state.overview.projects.retain(|project| !project.claude_only);
+        for project in &mut state.overview.projects {
+            project.claude_notes.clear();
+            project.claude_dir = None;
+        }
+    }
     match scene {
-        MemoryScene::Empty => state.overview.projects.retain(|project| project.notes.is_empty()),
+        MemoryScene::Empty => {
+            state.overview.projects.retain(|project| project.notes.is_empty() && project.claude_notes.is_empty() && !project.claude_only);
+        }
         MemoryScene::Confirm => {
             let project = &state.overview.projects[0];
             state.confirming = Some(MemoryConfirm::Note {
                 dir: project.dir.clone(),
                 name: project.notes[2].name.clone(),
                 title: project.notes[2].title.clone(),
+                claude: false,
             });
         }
         MemoryScene::Editor => {
-            let editor = MemoryEditor::new(&state.overview.projects[0], None, cx);
-            editor.title.update(cx, |field, cx| field.set_text("Run clippy before committing", cx));
-            editor.description.update(cx, |field, cx| field.set_text("Warnings fail review", cx));
-            let name = editor.suggested_name(cx);
-            editor.name.update(cx, |field, cx| field.set_text(&name, cx));
+            let project = &state.overview.projects[0];
+            let editor = MemoryEditor::new(project, Some(&project.claude_notes[1]), true, cx);
+            editor.description.update(cx, |field, cx| field.set_text("Every GPUI crate shares one rev; bumping is its own task", cx));
             editor.body.update(cx, |field, cx| {
-                field.set_text("cargo clippy --workspace must be clean before a commit.\nThe owner treats a new warning as a failed review.", cx)
+                field.set_text("All GPUI crates in Cargo.toml must share one `rev`.\nBumping GPUI or CEF is always its own task, never part of another change.", cx)
             });
             state.editor = Some(editor);
         }
-        MemoryScene::Notes | MemoryScene::Off => {}
+        MemoryScene::Notes | MemoryScene::Off | MemoryScene::ClaudeOff => {}
     }
     let form = ProviderForm::new(cx);
     let data = SettingsData {

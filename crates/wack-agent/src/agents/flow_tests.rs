@@ -88,7 +88,7 @@ fn parent(steps: Vec<Step>, child: ScriptedProvider, mode: AgentMode, recorder: 
         child_prompt: None,
         crew: None,
     };
-    let kit = Kit::new(&session, Some(mode), false, None).with_agents(&session, setup);
+    let kit = Kit::new(&session, Some(mode), false, Vec::new()).with_agents(&session, setup);
     let mut tools: Vec<Arc<dyn Tool>> = vec![Arc::new(Look)];
     tools.extend(kit.tools());
     tools.extend(kit.agent_tools(&tools));
@@ -204,7 +204,7 @@ async fn a_child_that_will_not_stop_is_held_to_its_steps() {
         crew: None,
     };
     let session = Session::open(&parent.folder.path().join("sessions/chat-1.jsonl")).unwrap();
-    let kit = Kit::new(&session, Some(AgentMode::Build), false, None).with_agents(&session, setup);
+    let kit = Kit::new(&session, Some(AgentMode::Build), false, Vec::new()).with_agents(&session, setup);
     let mut tools: Vec<Arc<dyn Tool>> = vec![Arc::new(Look)];
     tools.extend(kit.agent_tools(&tools));
     parent.agent = Agent::new(Arc::new(parent.provider.clone()), Arc::new(Registry::new(tools).unwrap()), session, &Profile::code(), settings("p"));
@@ -283,7 +283,7 @@ fn parent_with(steps: Vec<Step>, child: ScriptedProvider, extra: Vec<Arc<dyn Too
         crew: None,
     };
     let session = Session::open(&parent.folder.path().join("sessions/chat-1.jsonl")).unwrap();
-    let kit = Kit::new(&session, Some(AgentMode::Build), false, None).with_agents(&session, setup);
+    let kit = Kit::new(&session, Some(AgentMode::Build), false, Vec::new()).with_agents(&session, setup);
     let mut tools: Vec<Arc<dyn Tool>> = vec![Arc::new(Look)];
     tools.extend(extra);
     tools.extend(kit.agent_tools(&tools));
@@ -685,7 +685,7 @@ async fn fresh_subagents_omit_commit_attribution_while_conversation_copies_keep_
         child_prompt: None,
         crew: None,
     };
-    let kit = Kit::new(&session, Some(AgentMode::Build), false, None).with_agents(&session, setup);
+    let kit = Kit::new(&session, Some(AgentMode::Build), false, Vec::new()).with_agents(&session, setup);
     let mut tools: Vec<Arc<dyn Tool>> = vec![Arc::new(Look)];
     tools.extend(kit.tools());
     tools.extend(kit.agent_tools(&tools));
@@ -732,7 +732,7 @@ async fn session_id_is_inherited_by_conversation_copies_and_scoped_for_fresh_chi
         child_prompt: None,
         crew: None,
     };
-    let kit = Kit::new(&session, Some(AgentMode::Build), false, None).with_agents(&session, setup);
+    let kit = Kit::new(&session, Some(AgentMode::Build), false, Vec::new()).with_agents(&session, setup);
     let mut tools: Vec<Arc<dyn Tool>> = vec![Arc::new(Look)];
     tools.extend(kit.tools());
     tools.extend(kit.agent_tools(&tools));
@@ -780,7 +780,7 @@ async fn custom_child_prompt_reaches_fresh_children_while_conversation_copies_ke
         child_prompt: Some("Custom sub-agent core rules.".into()),
         crew: None,
     };
-    let kit = Kit::new(&session, Some(AgentMode::Build), false, None).with_agents(&session, setup);
+    let kit = Kit::new(&session, Some(AgentMode::Build), false, Vec::new()).with_agents(&session, setup);
     let mut tools: Vec<Arc<dyn Tool>> = vec![Arc::new(Look)];
     tools.extend(kit.tools());
     tools.extend(kit.agent_tools(&tools));
@@ -834,7 +834,7 @@ fn team_parent(steps: Vec<Step>, child: ScriptedProvider, team: bool) -> Parent 
         child_prompt: None,
         crew: team.then(|| model("crew-model")),
     };
-    let kit = Kit::new(&session, Some(AgentMode::Build), false, None).with_agents(&session, setup);
+    let kit = Kit::new(&session, Some(AgentMode::Build), false, Vec::new()).with_agents(&session, setup);
     let mut tools: Vec<Arc<dyn Tool>> = vec![Arc::new(Look), Arc::new(Write)];
     tools.extend(kit.tools());
     tools.extend(kit.agent_tools(&tools));
@@ -1046,7 +1046,7 @@ fn swarm_run(steps: Vec<Step>, children: ScriptedProvider, mode: AgentMode) -> P
         child_prompt: None,
         crew: Some(crew),
     };
-    let mut kit = Kit::new(&session, Some(mode), false, None).with_agents(&session, setup);
+    let mut kit = Kit::new(&session, Some(mode), false, Vec::new()).with_agents(&session, setup);
     let mut tools = kit.tools();
     tools.push(Arc::new(Look));
     let command = crate::CommandUse { kind: crate::commands::Kind::Builtin, name: "swarm".into(), args: "Investigate two packages".into() };

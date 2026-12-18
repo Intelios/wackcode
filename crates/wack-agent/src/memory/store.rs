@@ -324,7 +324,8 @@ pub fn now_iso() -> String {
 }
 
 /// Writes `text` to `file` through a dot-file in the same folder, so a reader never sees half.
-fn write_atomic(file: &Path, text: &str) -> Result<(), String> {
+/// `claude` shares it for its notes and MEMORY.md.
+pub(crate) fn write_atomic(file: &Path, text: &str) -> Result<(), String> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let folder = file.parent().ok_or("A memory needs a folder.")?;
     fs::create_dir_all(folder).map_err(|error| format!("Could not create the memory folder: {error}"))?;

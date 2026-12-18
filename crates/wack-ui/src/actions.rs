@@ -248,6 +248,8 @@ actions!(
         ShuffleBackdrop,
         /// Settings › Memory: the master switch.
         ToggleMemory,
+        /// Settings › Memory: shares Claude Code's own memory with every project.
+        ToggleClaudeMemory,
         /// Settings › Memory: saves the note the editor describes.
         SaveMemory,
         /// Settings › Memory: back to the list, forgetting the editor's changes.
@@ -542,19 +544,22 @@ pub struct SwitchProjectMemory {
     pub on: bool,
 }
 
-/// Settings › Memory: the editor, for a new note in this memory folder.
+/// Settings › Memory: the editor, for a new note in this memory folder. `claude` names
+/// the store: a Claude-shared note answers to the project's `claude_dir` instead of `dir`.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = wackcode, no_json)]
 pub struct NewMemory {
     pub dir: std::path::PathBuf,
+    pub claude: bool,
 }
 
-/// Settings › Memory: the editor, showing a saved note.
+/// Settings › Memory: the editor, showing a saved note, in the store `claude` names.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = wackcode, no_json)]
 pub struct EditMemory {
     pub dir: std::path::PathBuf,
     pub name: String,
+    pub claude: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Action)]
@@ -563,12 +568,13 @@ pub struct ChooseMemoryKind {
     pub kind: wack_core::memory::Kind,
 }
 
-/// Asks before a note moves to the Trash.
+/// Asks before a note moves to the Trash (or the shared folder's `.trash` when `claude`).
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = wackcode, no_json)]
 pub struct AskDeleteMemory {
     pub dir: std::path::PathBuf,
     pub name: String,
+    pub claude: bool,
 }
 
 /// Asks before a project's whole memory folder moves to the Trash.

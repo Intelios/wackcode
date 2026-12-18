@@ -3,11 +3,17 @@
 //!
 //! - The head's switch is the master switch; each project card has its own. Both apply from a
 //!   chat's next message, since a run reads memory when it starts.
+//! - A second switch shares Claude Code's own memory for the same projects: Claude's notes
+//!   then list, edit and delete beside the native ones, badged as shared, and new notes are
+//!   still written natively from here. Cards that exist only because Claude has memory for a
+//!   path (`claude_only`) carry no WackCode controls: no per-project switch, no new note, no
+//!   folder removal, since the folder IS Claude's.
 //! - A project with notes gets a card; projects still waiting for a first note share one.
 //! - A note opens in an editor in place of the list. Its name follows the title until the user
 //!   edits the name, as in version 2.
 //! - Deleting a note or a project's folder asks first, inside the page, and moves the files to
-//!   the macOS Trash, so it can be undone from Finder.
+//!   the macOS Trash, so it can be undone from Finder. A shared Claude note moves into its
+//!   memory folder's `.trash` instead, which also takes its line out of Claude's index.
 //!
 //! The overview is read from disk when the section opens and after every change, never while
 //! drawing. The editor's fields live in [`MemoryEditor`], owned by the app state.
@@ -15,12 +21,12 @@
 use std::path::PathBuf;
 
 use gpui::{AnyElement, App, AppContext, Entity, SharedString, div, prelude::*, px};
-use wack_core::memory::{Draft, Kind, MemoryOverview, MemoryProject, Note, draft_issue, note_name};
+use wack_core::memory::{Draft, Kind, MemoryOverview, MemoryProject, Note, claude, draft_issue, note_name};
 
 use crate::{
     actions::{
         AskDeleteMemory, AskRemoveMemoryFolder, CancelMemoryDelete, ChooseMemoryKind, CloseMemoryEditor, ConfirmMemoryDelete,
-        EditMemory, NewMemory, RevealMemory, SaveMemory, SwitchProjectMemory, ToggleMemory,
+        EditMemory, NewMemory, RevealMemory, SaveMemory, SwitchProjectMemory, ToggleClaudeMemory, ToggleMemory,
     },
     button::{Button, Kind as ButtonKind},
     icon::Icon,
@@ -53,18 +59,23 @@ const STEPS: [(&str, &str); 3] = [
     ("Later chats recall it", "Only when the note looks relevant to what you ask."),
 ];
 
-/// A delete waiting for the user to confirm it.
+/// A delete waiting for the user to confirm it. A note's `claude` picks the store exactly as
+/// the actions do: shared notes answer to the project's `claude_dir` and leave by `.trash`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MemoryConfirm {
-    Note { dir: PathBuf, name: String, title: String },
-    Folder { key: String, dir: PathBuf, name: String, notes: usize },
+    Note { dir: PathBuf, name: String, title: String, claude: bool },
+    Folder { key: String, dir: PathBuf, name: String, notes: usize, shared: bool },
 }
 
 /// The note being written or edited, kept while the user looks elsewhere.
 pub struct MemoryEditor {
+    /// The folder the note saves into: the native memory folder, or the shared Claude one.
     pub dir: PathBuf,
     /// The project's name, for the editor's head.
     pub project: SharedString,
+    /// The note lives in the Claude memory shared with the project: Claude filenames, Claude
+    /// frontmatter, and the shared index kept in step.
+    pub claude: bool,
     /// The note's name before this edit; `None` for a new note.
     pub previous: Option<String>,
     pub kind: Kind,
@@ -80,11 +91,12 @@ pub struct MemoryEditor {
 }
 
 impl MemoryEditor {
-    pub fn new(project: &MemoryProject, note: Option<&Note>, cx: &mut App) -> Self {
+    pub fn new(project: &MemoryProject, note: Option<&Note>, claude: bool, cx: &mut App) -> Self {
         let field = |placeholder: &'static str, cx: &mut App| cx.new(|cx| TextField::new(Type::Ui, placeholder, cx));
         let title = field("Run the tests after protocol changes", cx);
         let description = field("Protocol edits need cargo test before review", cx);
-        let name = cx.new(|cx| TextField::new(Type::Mono, "project_run-the-tests", cx));
+        let name_placeholder = if claude { "project-run-the-tests" } else { "project_run-the-tests" };
+        let name = cx.new(|cx| TextField::new(Type::Mono, name_placeholder, cx));
         let body = cx.new(|cx| {
             TextField::new(Type::Ui, "Any change to the protocol needs cargo test --workspace before review.", cx).multiline(12)
         });
@@ -94,9 +106,11 @@ impl MemoryEditor {
             name.update(cx, |field, cx| field.set_text(&note.name, cx));
             body.update(cx, |field, cx| field.set_text(&note.body, cx));
         }
+        let notes: &[Note] = if claude { &project.claude_notes } else { &project.notes };
         Self {
-            dir: project.dir.clone(),
+            dir: if claude { project.claude_dir.clone().unwrap_or_else(|| project.dir.clone()) } else { project.dir.clone() },
             project: project.name.clone().into(),
+            claude,
             previous: note.map(|note| note.name.clone()),
             kind: note.map_or(Kind::Project, |note| note.kind),
             title,
@@ -104,7 +118,7 @@ impl MemoryEditor {
             name,
             body,
             name_follows: note.is_none(),
-            taken: project.notes.iter().map(|note| note.name.clone()).collect(),
+            taken: notes.iter().map(|note| note.name.clone()).collect(),
             error: None,
         }
     }
@@ -113,9 +127,11 @@ impl MemoryEditor {
         [self.title.clone(), self.description.clone(), self.name.clone(), self.body.clone()]
     }
 
-    /// The name the title suggests, for a name that still follows it.
+    /// The name the title suggests, for a name that still follows it: hyphenated in the
+    /// shared Claude memory, underscored natively, as each store's convention runs.
     pub fn suggested_name(&self, cx: &App) -> String {
-        note_name(self.kind, self.title.read(cx).text())
+        let suggest = if self.claude { claude::note_name } else { note_name };
+        suggest(self.kind, self.title.read(cx).text())
     }
 
     pub fn draft(&self, cx: &App) -> Draft {
@@ -144,6 +160,7 @@ impl MemoryEditor {
         EditorData {
             project: self.project.clone(),
             new: self.previous.is_none(),
+            claude: self.claude,
             kind: self.kind,
             title: self.title.clone(),
             description: self.description.clone(),
@@ -159,6 +176,8 @@ impl MemoryEditor {
 pub struct EditorData {
     pub project: SharedString,
     pub new: bool,
+    /// The note lives in the shared Claude memory, so the head says so.
+    pub claude: bool,
     pub kind: Kind,
     pub title: Entity<TextField>,
     pub description: Entity<TextField>,
@@ -173,6 +192,8 @@ pub struct EditorData {
 #[derive(Clone, Default)]
 pub struct MemoryData {
     pub overview: MemoryOverview,
+    /// The Claude Code sharing switch, independent of the overview's contents.
+    pub claude: bool,
     pub editor: Option<EditorData>,
     pub confirming: Option<MemoryConfirm>,
     pub error: Option<SharedString>,
@@ -216,7 +237,7 @@ pub fn page(data: MemoryData, theme: &Theme) -> AnyElement {
     }
     let overview = &data.overview;
     let on = overview.enabled;
-    let total = overview.notes();
+    let total = overview.notes() + overview.projects.iter().map(|project| project.claude_notes.len()).sum::<usize>();
     let status = if !on { "Off".to_string() } else if total == 0 { "No notes yet".to_string() } else { count(total) };
     let master = div()
         .id("memory-master")
@@ -224,6 +245,35 @@ pub fn page(data: MemoryData, theme: &Theme) -> AnyElement {
         .on_click(dispatch(ToggleMemory))
         .child(switch(on, theme))
         .tag("memory-master");
+    let sharing = div()
+        .id("memory-claude")
+        .cursor_pointer()
+        .on_click(dispatch(ToggleClaudeMemory))
+        .child(switch(data.claude, theme))
+        .tag("memory-claude");
+    let mut claude_card = card(None, None, None, theme).child(
+        row(
+            "Claude Code memory",
+            Some(
+                "Reads and writes the memory Claude Code keeps in ~/.claude/projects, so both agents share what they learn. Applies from a chat’s next message.",
+            ),
+        )
+        .first()
+        .control(sharing)
+        .view(theme),
+    );
+    if !on {
+        claude_card = claude_card.child(
+            div()
+                .px(px(18.))
+                .py(px(10.))
+                .border_t_1()
+                .border_color(theme.border)
+                .typography(Type::Small)
+                .text_color(theme.text_dim)
+                .child("Memory is switched off above, so nothing is shared either."),
+        );
+    }
     let mut page = div()
         .flex()
         .flex_col()
@@ -241,7 +291,8 @@ pub fn page(data: MemoryData, theme: &Theme) -> AnyElement {
                     .control(div().flex().items_center().gap(px(12.)).child(badge(status, theme)).child(master))
                     .view(theme),
             ),
-        );
+        )
+        .child(claude_card);
     if let Some(error) = data.error {
         page = page.child(div().typography(Type::Ui).text_color(theme.danger).child(error));
     }
@@ -254,8 +305,12 @@ pub fn page(data: MemoryData, theme: &Theme) -> AnyElement {
         );
     }
     let confirming = data.confirming.as_ref();
-    let (with_notes, waiting): (Vec<&MemoryProject>, Vec<&MemoryProject>) =
-        overview.projects.iter().partition(|project| !project.notes.is_empty());
+    // Shared notes make a card a memory card even with no native ones, and a card Claude owns
+    // never waits for a first native note.
+    let (with_notes, waiting): (Vec<&MemoryProject>, Vec<&MemoryProject>) = overview
+        .projects
+        .iter()
+        .partition(|project| !project.notes.is_empty() || !project.claude_notes.is_empty() || project.claude_only);
     if with_notes.is_empty() {
         page = page.child(empty(theme));
     }
@@ -348,21 +403,28 @@ fn icon_button(
         .child(icon.view(px(14.), if danger { theme.text_soft } else { theme.text_dim }))
 }
 
-/// The in-page question before anything moves to the Trash.
+/// The in-page question before anything moves to the Trash, or to a shared folder's `.trash`.
 fn confirm_box(confirm: &MemoryConfirm, theme: &Theme) -> impl IntoElement {
     let (title, body) = match confirm {
-        MemoryConfirm::Note { title, .. } => (
+        MemoryConfirm::Note { title, claude, .. } => (
             format!("Delete “{title}”?"),
-            "Its file moves to the Trash, so chats stop recalling it. You can put it back from the Trash.".to_string(),
-        ),
-        MemoryConfirm::Folder { name, notes, .. } => (
-            format!("Delete “{name}”’s memory?"),
-            if *notes > 0 {
-                format!("Its {} to the Trash with the folder.", if *notes == 1 { "note moves".to_string() } else { format!("{notes} notes move") })
+            if *claude {
+                "Its file moves into the memory folder’s .trash and out of the index both agents read. You can put it back from there.".to_string()
             } else {
-                "The folder is removed. If this project is still added, a fresh empty folder appears the next time a chat starts in it.".to_string()
+                "Its file moves to the Trash, so chats stop recalling it. You can put it back from the Trash.".to_string()
             },
         ),
+        MemoryConfirm::Folder { name, notes, shared, .. } => {
+            let keeping = if *shared { " The notes shared with Claude Code stay where they are." } else { "" };
+            (
+                format!("Delete “{name}”’s memory?"),
+                if *notes > 0 {
+                    format!("Its {} to the Trash with the folder.{keeping}", if *notes == 1 { "note moves".to_string() } else { format!("{notes} notes move") })
+                } else {
+                    format!("The folder is removed. If this project is still added, a fresh empty folder appears the next time a chat starts in it.{keeping}")
+                },
+            )
+        },
     };
     div()
         .mx(px(18.))
@@ -388,26 +450,43 @@ fn confirm_box(confirm: &MemoryConfirm, theme: &Theme) -> impl IntoElement {
                 .flex()
                 .gap(px(8.))
                 .child(Button::new("memory-keep", "Keep", ButtonKind::Secondary).action(CancelMemoryDelete).tag("memory-keep"))
-                .child(Button::new("memory-trash", "Move to Trash", ButtonKind::Danger).action(ConfirmMemoryDelete).tag("memory-trash")),
+                .child(
+                    Button::new(
+                        "memory-trash",
+                        if matches!(confirm, MemoryConfirm::Note { claude: true, .. }) { "Move to .trash" } else { "Move to Trash" },
+                        ButtonKind::Danger,
+                    )
+                    .action(ConfirmMemoryDelete)
+                    .tag("memory-trash"),
+                ),
         )
+}
+
+/// The count half of a card's subtitle line: shared notes counted apart, since the badge,
+/// not the number, is what says a note answers to Claude.
+pub fn counts_line(native: usize, shared: usize) -> String {
+    match (native, shared) {
+        (_, 0) => count(native),
+        (0, shared) => format!("{} shared", count(shared)),
+        (native, shared) => format!("{} + {shared} shared", count(native)),
+    }
 }
 
 fn project_card(index: usize, project: &MemoryProject, master: bool, confirming: Option<&MemoryConfirm>, theme: &Theme) -> impl IntoElement {
     let live = master && project.enabled;
+    let notes = project.notes.iter().chain(project.claude_notes.iter());
     let kinds: Vec<String> = KINDS
         .iter()
         .filter_map(|(kind, word, _)| {
-            let notes = project.notes.iter().filter(|note| note.kind == *kind).count();
+            let notes = notes.clone().filter(|note| note.kind == *kind).count();
             (notes > 0).then(|| format!("{notes} {}", word.to_lowercase()))
         })
         .collect();
-    let toggle = div()
-        .id(("memory-project-switch", index))
-        .cursor_pointer()
-        .on_click(dispatch(SwitchProjectMemory { key: project.key.clone(), on: !project.enabled }))
-        .child(switch(live, theme))
-        .tag("memory-project-switch");
-    let header = div()
+    let shared = !project.claude_notes.is_empty() || project.claude_only;
+    // Claude's own cards carry no WackCode controls: the folder IS Claude's, so there is no
+    // per-project switch, nothing native to write into and no folder to remove.
+    let controls = !project.claude_only;
+    let mut header = div()
         .px(px(18.))
         .pt(px(16.))
         .pb(px(12.))
@@ -422,42 +501,82 @@ fn project_card(index: usize, project: &MemoryProject, master: bool, confirming:
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .child(div().typography(Type::UiStrong).text_color(theme.text).child(project.name.clone()))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().min_w_0().truncate().typography(Type::UiStrong).text_color(theme.text).child(project.name.clone()))
+                        .children(shared.then(|| badge("Claude", theme).into_any_element())),
+                )
                 .child(
                     div()
                         .typography(Type::Small)
                         .text_color(theme.text_faint)
                         .truncate()
-                        .child(format!("{} · {} · {}", shown_path(&project.path), count(project.notes.len()), kinds.join(", "))),
+                        .child(format!(
+                            "{} · {} · {}",
+                            shown_path(&project.path),
+                            counts_line(project.notes.len(), project.claude_notes.len()),
+                            kinds.join(", ")
+                        )),
                 ),
-        )
-        .child(
-            pill(("memory-new", index), "New memory", Some(Icon::Plus), false, theme)
-                .cursor_pointer().on_click(dispatch(NewMemory { dir: project.dir.clone() }))
-                .tag("memory-new"),
-        )
-        .child(
-            icon_button(("memory-reveal-folder", index), Icon::Folder, "Show the folder in Finder", false, RevealMemory { path: project.dir.clone() }, theme),
-        )
-        .child(
-            icon_button(("memory-remove-folder", index), Icon::Trash, "Delete this project's memory", true, AskRemoveMemoryFolder { key: project.key.clone() }, theme)
-                .tag("memory-remove-folder"),
-        )
-        .child(toggle);
-    let mut body = card(None, None, None, theme).when(!live, |card| card.opacity(0.7)).child(header);
+        );
+    if controls {
+        header = header
+            .child(
+                pill(("memory-new", index), "New memory", Some(Icon::Plus), false, theme)
+                    // New learnings belong in the shared memory, as the agent's saves do.
+                    .cursor_pointer().on_click(dispatch(NewMemory { dir: project.dir.clone(), claude: project.claude_dir.is_some() }))
+                    .tag("memory-new"),
+            )
+            .child(
+                icon_button(("memory-reveal-folder", index), Icon::Folder, "Show the folder in Finder", false, RevealMemory { path: project.dir.clone() }, theme),
+            )
+            // The button is a dead end without a folder to remove: merged cards can carry one
+            // that was never created, its notes all shared. One metadata check, never a scan.
+            .when(project.dir.is_dir(), |header| {
+                header.child(
+                    icon_button(("memory-remove-folder", index), Icon::Trash, "Delete this project's memory", true, AskRemoveMemoryFolder { key: project.key.clone() }, theme)
+                        .tag("memory-remove-folder"),
+                )
+            })
+            .child(
+                div()
+                    .id(("memory-project-switch", index))
+                    .cursor_pointer()
+                    .on_click(dispatch(SwitchProjectMemory { key: project.key.clone(), on: !project.enabled }))
+                    .child(switch(live, theme))
+                    .tag("memory-project-switch"),
+            );
+    } else {
+        header = header.child(icon_button(
+            ("memory-reveal-folder", index),
+            Icon::Folder,
+            "Show the shared folder in Finder",
+            false,
+            RevealMemory { path: project.dir.clone() },
+            theme,
+        ));
+    }
+    let mut body = card(None, None, None, theme).when(!live && controls, |card| card.opacity(0.7)).child(header);
     if let Some(confirm @ MemoryConfirm::Folder { key, .. }) = confirming
         && *key == project.key
     {
         body = body.child(confirm_box(confirm, theme));
     }
     let now = now();
-    for note in &project.notes {
-        body = body.child(note_row(project, note, now, theme));
-        if let Some(confirm @ MemoryConfirm::Note { dir, name, .. }) = confirming
-            && *dir == project.dir
-            && *name == note.name
-        {
-            body = body.child(confirm_box(confirm, theme));
+    for claude in [false, true] {
+        let notes = if claude { &project.claude_notes } else { &project.notes };
+        for note in notes {
+            body = body.child(note_row(project, note, claude, now, theme));
+            if let Some(confirm @ MemoryConfirm::Note { dir, name, claude: at, .. }) = confirming
+                && *at == claude
+                && *dir == project.dir
+                && *name == note.name
+            {
+                body = body.child(confirm_box(confirm, theme));
+            }
         }
     }
     body
@@ -485,8 +604,8 @@ fn shown_path(path: &str) -> String {
     }
 }
 
-fn note_row(project: &MemoryProject, note: &Note, now: u64, theme: &Theme) -> impl IntoElement {
-    let id = SharedString::from(format!("memory-note-{}-{}", project.key, note.name));
+fn note_row(project: &MemoryProject, note: &Note, claude: bool, now: u64, theme: &Theme) -> impl IntoElement {
+    let id = SharedString::from(format!("memory-note-{}-{}-{}", project.key, note.name, if claude { "shared" } else { "native" }));
     let description: AnyElement = if note.description.is_empty() {
         div()
             .typography(Type::Small)
@@ -498,7 +617,9 @@ fn note_row(project: &MemoryProject, note: &Note, now: u64, theme: &Theme) -> im
         div().typography(Type::Small).text_color(theme.text_dim).child(note.description.clone()).into_any_element()
     };
     let when = note.modified.as_deref().and_then(|modified| ago(modified, now));
-    let file = project.dir.join(format!("{}.md", note.name));
+    // A shared note's file answers to the project's Claude folder; the folder may not resolve
+    // at all, in which case there is nothing to reveal in Finder.
+    let folder = if claude { project.claude_dir.clone() } else { Some(project.dir.clone()) };
     div()
         .id(id.clone())
         .px(px(18.))
@@ -510,7 +631,7 @@ fn note_row(project: &MemoryProject, note: &Note, now: u64, theme: &Theme) -> im
         .gap(px(14.))
         .cursor_pointer()
         .hover(|row| row.bg(theme.hover))
-        .on_click(dispatch(EditMemory { dir: project.dir.clone(), name: note.name.clone() }))
+        .on_click(dispatch(EditMemory { dir: project.dir.clone(), name: note.name.clone(), claude }))
         .child(
             div()
                 .flex_1()
@@ -525,21 +646,29 @@ fn note_row(project: &MemoryProject, note: &Note, now: u64, theme: &Theme) -> im
                         .gap(px(8.))
                         .child(div().min_w_0().truncate().typography(Type::UiStrong).text_color(theme.text).child(note.title.clone()))
                         .child(badge(kind_word(note.kind), theme))
+                        .children(claude.then(|| badge("Claude", theme).into_any_element()))
                         .children(when.map(|when| div().flex_none().typography(Type::Small).text_color(theme.text_faint).child(when))),
                 )
                 .child(description)
                 .child(div().typography(Type::Mono).text_color(theme.text_faint).child(note.name.clone())),
         )
-        .child(
-            icon_button(SharedString::from(format!("{id}-find")), Icon::Search, "Show this note's file in Finder", false, RevealMemory { path: file }, theme),
-        )
+        .children(folder.map(|folder| {
+            icon_button(
+                SharedString::from(format!("{id}-find")),
+                Icon::Search,
+                "Show this note's file in Finder",
+                false,
+                RevealMemory { path: folder.join(format!("{}.md", note.name)) },
+                theme,
+            )
+        }))
         .child(
             icon_button(
                 SharedString::from(format!("{id}-delete")),
                 Icon::Trash,
                 "Delete this note",
                 true,
-                AskDeleteMemory { dir: project.dir.clone(), name: note.name.clone() },
+                AskDeleteMemory { dir: project.dir.clone(), name: note.name.clone(), claude },
                 theme,
             )
             .tag("memory-delete"),
@@ -573,7 +702,7 @@ fn waiting_card(projects: &[&MemoryProject], master: bool, confirming: Option<&M
                 )
                 .child(
                     pill(("memory-write-one", index), "Write one", None, false, theme)
-                        .on_click(dispatch(NewMemory { dir: project.dir.clone() }))
+                        .on_click(dispatch(NewMemory { dir: project.dir.clone(), claude: false }))
                         .tag("memory-write-one"),
                 )
                 .child(
@@ -645,8 +774,12 @@ fn editor_page(editor: &EditorData, theme: &Theme) -> impl IntoElement {
         .child(back)
         .child(head(
             if editor.new { "New memory" } else { "Edit memory" },
-            "A note the agent can recall in later chats in this project. Keep it as small as it can be and still be useful.",
-            None,
+            if editor.claude {
+                "A note in the memory this project shares with Claude Code: both agents read it, and either can rewrite it. Keep it as small as it can be and still be useful."
+            } else {
+                "A note the agent can recall in later chats in this project. Keep it as small as it can be and still be useful."
+            },
+            editor.claude.then(|| badge("Claude Code", theme).into_any_element()),
             theme,
         ))
         .child(
@@ -710,6 +843,8 @@ fn editor_page(editor: &EditorData, theme: &Theme) -> impl IntoElement {
 #[derive(Default)]
 pub struct MemoryState {
     pub overview: MemoryOverview,
+    /// The Claude Code sharing switch, refreshed from the store with the overview.
+    pub claude: bool,
     pub editor: Option<MemoryEditor>,
     pub confirming: Option<MemoryConfirm>,
     pub error: Option<SharedString>,
@@ -719,6 +854,7 @@ impl MemoryState {
     pub fn data(&self, cx: &App) -> MemoryData {
         MemoryData {
             overview: self.overview.clone(),
+            claude: self.claude,
             editor: self.editor.as_ref().map(|editor| editor.view(cx)),
             confirming: self.confirming.clone(),
             error: self.error.clone(),
@@ -743,6 +879,16 @@ pub fn reveal(path: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counts_line_parts_shared_notes_apart() {
+        assert_eq!(counts_line(0, 0), "0 notes");
+        assert_eq!(counts_line(1, 0), "1 note");
+        assert_eq!(counts_line(4, 0), "4 notes");
+        assert_eq!(counts_line(0, 2), "2 notes shared");
+        assert_eq!(counts_line(4, 1), "4 notes + 1 shared");
+        assert_eq!(counts_line(3, 2), "3 notes + 2 shared");
+    }
 
     #[test]
     fn ages_read_as_words() {

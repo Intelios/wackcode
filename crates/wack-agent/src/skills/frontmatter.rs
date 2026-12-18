@@ -78,6 +78,16 @@ impl Fields {
         Some(items.into_iter().map(|item| item.trim().to_string()).filter(|item| !item.is_empty()).collect())
     }
 
+    /// A string value one level down a nested map, like `metadata` → `type` in a Claude
+    /// memory note.
+    pub fn nested(&self, key: &str, inner: &str) -> Option<String> {
+        match &self.get(key)[inner] {
+            Yaml::String(value) | Yaml::Real(value) => Some(value.clone()),
+            Yaml::Integer(value) => Some(value.to_string()),
+            _ => None,
+        }
+    }
+
     /// `argument-hint`: an unquoted `[files]` parses as a YAML list, and is rebuilt as the
     /// `"[files]"` the writer meant.
     pub fn hint(&self, key: &str) -> Option<String> {
@@ -147,6 +157,13 @@ pub fn compose(original: Option<&str>, fields: &[(&str, Option<Value<'_>>)], bod
             Some(Value::Text(text)) => out.push_str(&format!("{key}: {}\n", yaml_scalar(text))),
             Some(Value::True) => out.push_str(&format!("{key}: true\n")),
             Some(Value::Raw(yaml)) => out.push_str(&format!("{key}: {yaml}\n")),
+            Some(Value::Block(lines)) => {
+                out.push_str(&format!("{key}:\n"));
+                out.push_str(lines);
+                if !lines.is_empty() && !lines.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
             None => {}
         }
     }
@@ -174,6 +191,10 @@ pub enum Value<'a> {
     True,
     /// YAML written as it is: a number, or a flow list the caller built.
     Raw(&'a str),
+    /// A nested block: `key:` alone on its line, then these already-indented lines verbatim,
+    /// newlines included. For a nested map the caller composes itself, like a memory note's
+    /// `metadata:` whose unowned keys survive an update.
+    Block(&'a str),
 }
 
 #[cfg(test)]

@@ -1313,7 +1313,8 @@ mod tests {
         store::write(&memory, "user_tabs", store::Kind::User, "Prefers tabs", "Indentation", "Tabs, width 4").unwrap();
         let session = Session::create(&folder.path().join("chat.jsonl"), folder.path()).unwrap();
         let build = |memory: Option<std::path::PathBuf>, ultra: bool| {
-            let kit = Kit::new(&session, None, false, memory);
+            let roots = memory.into_iter().map(crate::memory::MemoryRoot::native).collect();
+            let kit = Kit::new(&session, None, false, roots);
             let names: Vec<String> = kit.tools().iter().map(|tool| tool.spec().name).collect();
             let settings = Settings {
                 model: "m".into(),
@@ -2710,7 +2711,7 @@ mod tests {
 
         let alone = Arc::new(Alone::default());
         let build = |session: Session, provider: &ScriptedProvider, mode: AgentMode, alone: Arc<Alone>| {
-            let kit = Kit::new(&session, Some(mode), false, None);
+            let kit = Kit::new(&session, Some(mode), false, Vec::new());
             let mut tools: Vec<Arc<dyn Tool>> = vec![alone, Arc::new(Echo("echo", Loading::Always))];
             tools.extend(kit.tools());
             let settings = Settings {
@@ -2812,7 +2813,7 @@ mod tests {
         };
 
         let build = |session: Session, provider: &ScriptedProvider, mode: AgentMode, window: Option<u64>| {
-            let kit = Kit::new(&session, Some(mode), false, None);
+            let kit = Kit::new(&session, Some(mode), false, Vec::new());
             let mut tools: Vec<Arc<dyn Tool>> = vec![Arc::new(Echo("echo", Loading::Always))];
             tools.extend(kit.tools());
             let settings = Settings {
@@ -2917,7 +2918,7 @@ mod tests {
         };
 
         let build = |session: Session, provider: &ScriptedProvider, window: Option<u64>| {
-            let kit = Kit::new(&session, Some(AgentMode::Plan), false, None);
+            let kit = Kit::new(&session, Some(AgentMode::Plan), false, Vec::new());
             let mut tools: Vec<Arc<dyn Tool>> = vec![Arc::new(Echo("echo", Loading::Always))];
             tools.extend(kit.tools());
             let settings = Settings {

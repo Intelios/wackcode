@@ -45,7 +45,7 @@ use gpui::{AnimationExt as _,
 
 use crate::{
     actions::{
-        self, ActivatePane, AddFolder, Back, ChooseBackdrop, ChooseEffort, SlideEffort, ToggleTodos, PreviewCrop, CommitCrop, ChooseZoom, ResetCrop, ClearCommandOutput, CloseCommandEditor, CycleAgentMode, SetAgentMode, PickOption, ShowQuestion, NextQuestion, PreviousQuestion, SubmitAnswers, CancelQuestion, WrapUpQuestion, ShowDoneTodos, DiscardPlan, KeepPlan, ConfirmDiscardPlan, ApprovePlan, SavePlan, CopyPlan, ToggleUnrestrictedPlanning, ToggleWebFetch, ToggleWebSearch, ToggleRouteFetch, CloseSearchEditor, SaveSearchProvider, TestSearchProvider, AskDeleteSearchProvider, ConfirmDeleteSearchProvider, CancelDeleteSearchProvider, ResetWebUsage, ChooseSearchProvider, AddSearchProvider, EditSearchProvider, ChooseSearchKey, ChooseSearchMethod, AddMcpServer, EditMcpServer, ToggleMcpServer, ToggleMcpTool, ExpandMcpServer, TestMcpServer, AskDeleteMcpServer, RemoveMcpEntry, ChooseMcpTransport, ChooseMcpArea, ChooseMcpProjectFilter, ToggleMcpProject, CloseMcpEditor, SaveMcpServer, TestMcpDraft, AddMcpEntry, ConfirmDeleteMcpServer, CancelDeleteMcpServer, ConfirmUnrestrictedPlanning, CancelUnrestrictedPlanning, ToggleMemory, SwitchProjectMemory, NewMemory, EditMemory, ChooseMemoryKind, SaveMemory, CloseMemoryEditor, AskDeleteMemory, AskRemoveMemoryFolder, ConfirmMemoryDelete, CancelMemoryDelete, RevealMemory, ToggleCommitAttribution, ToggleUsageRecording, RevealUsageFolder,
+        self, ActivatePane, AddFolder, Back, ChooseBackdrop, ChooseEffort, SlideEffort, ToggleTodos, PreviewCrop, CommitCrop, ChooseZoom, ResetCrop, ClearCommandOutput, CloseCommandEditor, CycleAgentMode, SetAgentMode, PickOption, ShowQuestion, NextQuestion, PreviousQuestion, SubmitAnswers, CancelQuestion, WrapUpQuestion, ShowDoneTodos, DiscardPlan, KeepPlan, ConfirmDiscardPlan, ApprovePlan, SavePlan, CopyPlan, ToggleUnrestrictedPlanning, ToggleWebFetch, ToggleWebSearch, ToggleRouteFetch, CloseSearchEditor, SaveSearchProvider, TestSearchProvider, AskDeleteSearchProvider, ConfirmDeleteSearchProvider, CancelDeleteSearchProvider, ResetWebUsage, ChooseSearchProvider, AddSearchProvider, EditSearchProvider, ChooseSearchKey, ChooseSearchMethod, AddMcpServer, EditMcpServer, ToggleMcpServer, ToggleMcpTool, ExpandMcpServer, TestMcpServer, AskDeleteMcpServer, RemoveMcpEntry, ChooseMcpTransport, ChooseMcpArea, ChooseMcpProjectFilter, ToggleMcpProject, CloseMcpEditor, SaveMcpServer, TestMcpDraft, AddMcpEntry, ConfirmDeleteMcpServer, CancelDeleteMcpServer, ConfirmUnrestrictedPlanning, CancelUnrestrictedPlanning, ToggleMemory, ToggleClaudeMemory, SwitchProjectMemory, NewMemory, EditMemory, ChooseMemoryKind, SaveMemory, CloseMemoryEditor, AskDeleteMemory, AskRemoveMemoryFolder, ConfirmMemoryDelete, CancelMemoryDelete, RevealMemory, ToggleCommitAttribution, ToggleUsageRecording, RevealUsageFolder,
         CancelChatGpt, ChatGptUsage, ConnectChatGpt, EnableChatGpt, ReconnectChatGpt, RefreshChatGpt, SignOutChatGpt,
         ChooseBlur, ChooseDim, ChooseFormat, OpenCommandEditor, OpenConnectionForm, CloseConnectionForm, SwitchConnection, ChooseMode, ChooseModel, ChooseTexture, ChooseTheme, CloseChatTab, CloseMenu, ClosePane,
         ClosePaneId, CloseSettings, CloseTab, Compact, DeleteChat, DiscardConnection, EditConnection, ToggleConnectionKey, EqualizeSplit, FocusNext, FocusPrevious, MovePane, AddModelRow, RemoveModelRow, SaveCommandEditor, SaveConnection,
@@ -1020,11 +1020,11 @@ impl Shell {
     }
 
     /// Opens Settings › Memory's editor and puts the caret in its title.
-    fn open_memory_editor(&mut self, dir: &std::path::Path, name: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_memory_editor(&mut self, dir: &std::path::Path, name: Option<&str>, claude: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(app) = self.app() else {
             return;
         };
-        let title = app.update(cx, |app, cx| app.open_memory_editor(dir, name, cx));
+        let title = app.update(cx, |app, cx| app.open_memory_editor(dir, name, claude, cx));
         if let Some(title) = title {
             let handle = title.read(cx).focus_handle(cx);
             window.defer(cx, move |window, cx| window.focus(&handle, cx));
@@ -1983,6 +1983,7 @@ impl Render for Shell {
                     })
                 }))
                 .on_action(cx.listener(|shell, _: &ToggleMemory, _, cx| shell.with_app(cx, |app, cx| app.toggle_memory(cx))))
+                .on_action(cx.listener(|shell, _: &ToggleClaudeMemory, _, cx| shell.with_app(cx, |app, cx| app.toggle_claude_memory(cx))))
                 .on_action(cx.listener(|shell, _: &ToggleAutoTitles, _, cx| shell.with_app(cx, |app, cx| app.toggle_auto_titles(cx))))
                 .on_action(cx.listener(|shell, _: &ToggleTitleModels, _, cx| shell.with_app(cx, |app, cx| app.toggle_title_models(cx))))
                 .on_action(cx.listener(|shell, action: &ChooseTitleModel, _, cx| {
@@ -2008,12 +2009,12 @@ impl Render for Shell {
                     shell.with_app(cx, |app, cx| app.switch_project_memory(&key, on, cx));
                 }))
                 .on_action(cx.listener(|shell, action: &NewMemory, window, cx| {
-                    let dir = action.dir.clone();
-                    shell.open_memory_editor(&dir, None, window, cx);
+                    let (dir, claude) = (action.dir.clone(), action.claude);
+                    shell.open_memory_editor(&dir, None, claude, window, cx);
                 }))
                 .on_action(cx.listener(|shell, action: &EditMemory, window, cx| {
-                    let (dir, name) = (action.dir.clone(), action.name.clone());
-                    shell.open_memory_editor(&dir, Some(&name), window, cx);
+                    let (dir, name, claude) = (action.dir.clone(), action.name.clone(), action.claude);
+                    shell.open_memory_editor(&dir, Some(&name), claude, window, cx);
                 }))
                 .on_action(cx.listener(|shell, action: &ChooseMemoryKind, _, cx| {
                     let kind = action.kind;
@@ -2028,8 +2029,8 @@ impl Render for Shell {
                     shell.refocus_if_closed(window, cx);
                 }))
                 .on_action(cx.listener(|shell, action: &AskDeleteMemory, _, cx| {
-                    let (dir, name) = (action.dir.clone(), action.name.clone());
-                    shell.with_app(cx, |app, cx| app.ask_delete_memory(&dir, &name, cx));
+                    let (dir, name, claude) = (action.dir.clone(), action.name.clone(), action.claude);
+                    shell.with_app(cx, |app, cx| app.ask_delete_memory(&dir, &name, claude, cx));
                 }))
                 .on_action(cx.listener(|shell, action: &AskRemoveMemoryFolder, _, cx| {
                     let key = action.key.clone();

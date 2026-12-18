@@ -14,7 +14,7 @@ use crate::{
     agent::{Agent, Feature},
     agents::{AgentTool, AgentsFeature, AgentsSetup, Delegation, TeamFeature},
     ask::AskUserQuestion,
-    memory::Memory,
+    memory::{Memory, MemoryRoot},
     plan::{AgentMode, Plan},
     session::Session,
     skills::{self, Catalog},
@@ -49,10 +49,10 @@ pub struct Kit {
 impl Kit {
     /// `mode` is the chat's mode as its owner has it; `None` keeps the mode the session last
     /// saved. `unrestricted` lifts planning's read-only policy. `memory` is the project's memory
-    /// folder, or `None` when memory is off for it.
-    pub fn new(session: &Session, mode: Option<AgentMode>, unrestricted: bool, memory: Option<PathBuf>) -> Self {
-        let memory = memory.map(|root| {
-            let memory = Memory::new(root);
+    /// roots — its native store, plus Claude's when sharing is on — or empty when memory is off.
+    pub fn new(session: &Session, mode: Option<AgentMode>, unrestricted: bool, memory: Vec<MemoryRoot>) -> Self {
+        let memory = (!memory.is_empty()).then(|| {
+            let memory = Memory::new(memory);
             let index = memory.index();
             (memory, index)
         });

@@ -3379,6 +3379,7 @@ impl AppState {
 
     fn refresh_memory(&mut self) {
         self.memory.overview = self.store.memory_overview();
+        self.memory.claude = self.store.claude_memory_enabled();
     }
 
     fn memory_result(&mut self, result: Result<(), String>, cx: &mut Context<Self>) {
@@ -3394,20 +3395,34 @@ impl AppState {
         self.memory_result(result, cx);
     }
 
+    /// Settings › Memory's Claude Code sharing switch.
+    pub fn toggle_claude_memory(&mut self, cx: &mut Context<Self>) {
+        let on = !self.store.claude_memory_enabled();
+        let result = self.store.set_claude_memory_enabled(on);
+        self.memory_result(result, cx);
+    }
+
     pub fn switch_project_memory(&mut self, key: &str, on: bool, cx: &mut Context<Self>) {
         let result = self.store.set_project_memory_enabled(key, on);
         self.memory_result(result, cx);
     }
 
-    /// The editor for a new note in `dir`, or for its note `name`. Returns the title field.
-    pub fn open_memory_editor(&mut self, dir: &Path, name: Option<&str>, cx: &mut Context<Self>) -> Option<Entity<TextField>> {
+    /// The editor for a new note in `dir`'s project, or for its note `name`, in the store
+    /// `claude` picks: a shared note answers to the project's Claude folder. Returns the title field.
+    pub fn open_memory_editor(&mut self, dir: &Path, name: Option<&str>, claude: bool, cx: &mut Context<Self>) -> Option<Entity<TextField>> {
         self.refresh_memory();
         let project = self.memory.overview.projects.iter().find(|project| project.dir == dir)?.clone();
+        let notes = if claude { &project.claude_notes } else { &project.notes };
         let note = match name {
-            Some(name) => Some(project.notes.iter().find(|note| note.name == name)?.clone()),
+            Some(name) => Some(notes.iter().find(|note| note.name == name)?.clone()),
             None => None,
         };
-        let editor = MemoryEditor::new(&project, note.as_ref(), cx);
+        // A shared note can't exist without its folder (the overview only scans one it found);
+        // if the two ever disagree, opening the editor would write into the wrong store.
+        if claude && project.claude_dir.is_none() {
+            return None;
+        }
+        let editor = MemoryEditor::new(&project, note.as_ref(), claude, cx);
         let title = editor.title.clone();
         self.memory.editor = Some(editor);
         self.memory.confirming = None;
@@ -3463,7 +3478,8 @@ impl AppState {
             return;
         }
         let draft = editor.draft(cx);
-        match wack_core::memory::save_draft(&editor.dir, editor.previous.as_deref(), &draft) {
+        let save = if editor.claude { wack_core::memory::claude::save_draft } else { wack_core::memory::save_draft };
+        match save(&editor.dir, editor.previous.as_deref(), &draft) {
             Ok(_) => self.close_memory_editor(cx),
             Err(message) => {
                 editor.error = Some(message.into());
@@ -3520,17 +3536,20 @@ impl AppState {
         }));
     }
 
-    pub fn ask_delete_memory(&mut self, dir: &Path, name: &str, cx: &mut Context<Self>) {
+    pub fn ask_delete_memory(&mut self, dir: &Path, name: &str, claude: bool, cx: &mut Context<Self>) {
         let title = self
             .memory
             .overview
             .projects
             .iter()
             .find(|project| project.dir == dir)
-            .and_then(|project| project.notes.iter().find(|note| note.name == name))
+            .and_then(|project| {
+                let notes = if claude { &project.claude_notes } else { &project.notes };
+                notes.iter().find(|note| note.name == name)
+            })
             .map(|note| note.title.clone())
             .unwrap_or_else(|| name.to_string());
-        self.memory.confirming = Some(MemoryConfirm::Note { dir: dir.to_path_buf(), name: name.to_string(), title });
+        self.memory.confirming = Some(MemoryConfirm::Note { dir: dir.to_path_buf(), name: name.to_string(), title, claude });
         cx.notify();
     }
 
@@ -3543,6 +3562,7 @@ impl AppState {
             dir: project.dir.clone(),
             name: project.name.clone(),
             notes: project.notes.len(),
+            shared: !project.claude_notes.is_empty(),
         });
         cx.notify();
     }
@@ -3560,8 +3580,24 @@ impl AppState {
         };
         let listed = |dir: &Path| self.memory.overview.projects.iter().any(|project| project.dir == dir);
         let result = match confirm {
-            MemoryConfirm::Note { dir, name, .. } => {
-                if listed(&dir) && wack_core::memory::read(&dir, &name).is_some() {
+            MemoryConfirm::Note { dir, name, claude, .. } => {
+                if claude {
+                    // A shared note leaves through its own store: `.trash` inside the memory
+                    // folder, its line taken out of the MEMORY.md both agents read. The folder
+                    // it answers to is the project's Claude one, not the native dir it was
+                    // addressed by.
+                    let target = self
+                        .memory
+                        .overview
+                        .projects
+                        .iter()
+                        .find(|project| project.dir == dir)
+                        .and_then(|project| project.claude_dir.clone());
+                    match target {
+                        Some(target) if wack_core::memory::claude::read(&target, &name).is_some() => wack_core::memory::claude::trash(&target, &name),
+                        _ => Err("That memory is gone.".into()),
+                    }
+                } else if listed(&dir) && wack_core::memory::read(&dir, &name).is_some() {
                     crate::memory_page::move_to_trash(&dir.join(format!("{name}.md")))
                 } else {
                     Err("That memory is gone.".into())

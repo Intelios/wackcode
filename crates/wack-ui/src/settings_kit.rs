@@ -139,6 +139,7 @@ fn mark(label: &str) -> Option<Icon> {
         "Blur" | "Dim" => Icon::Sliders,
         "Keep in view" => Icon::Pin,
         "Use memory" | "Memory" => Icon::Brain,
+        "Claude Code memory" => Icon::Bookmark,
         "Delegation" | "In a Team" | "Default crew" => Icon::Duck,
         "Helper model" | "Title model" | "Summary model" | "Model" => Icon::Spark,
         "Automatic titles" => Icon::Pencil,

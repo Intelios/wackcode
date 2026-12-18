@@ -577,7 +577,7 @@ async fn agent(args: &mut Args, folder: &Path) -> Result<ExitCode, String> {
     let tasks_folder = store.sessions_folder().parent().map(|data| data.join("tasks").join(format!("cli-{stem}"))).unwrap_or_else(|| std::env::temp_dir().join(&stem));
     let tasks = Tasks::new(tasks_folder);
     let prompts = store.prompts().agent_overrides();
-    let mut kit = Kit::new(&session, mode, store.planning_unrestricted(), store.memory_for(session.cwd()))
+    let mut kit = Kit::new(&session, mode, store.planning_unrestricted(), store.memory_roots_for(session.cwd()))
         .with_prompts(&prompts)
         .with_skills(&store.skill_catalog())
         .with_tasks(&session, tasks.clone());

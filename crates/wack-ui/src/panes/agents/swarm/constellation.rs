@@ -5,15 +5,15 @@ use gpui::{Animation, AnimationExt, Bounds, point, size};
 
 type Slot = (f32, f32);
 const HUB: Slot = (0.5, 0.5);
-const HEIGHT: f32 = 218.;
-const SLOTS: [Slot; 8] = [(0.17, 0.19), (0.83, 0.19), (0.17, 0.81), (0.83, 0.81), (0.5, 0.14), (0.5, 0.86), (0.17, 0.5), (0.83, 0.5)];
+const HEIGHT: f32 = 232.;
+const SLOTS: [Slot; 8] = [(0.17, 0.19), (0.83, 0.19), (0.17, 0.81), (0.83, 0.81), (0.5, 0.14), (0.5, 0.81), (0.17, 0.5), (0.83, 0.5)];
 
 fn position(i: usize, n: usize) -> Slot {
     match (n, i) {
         (1, _) => (0.83, 0.5),
         (2, 0) => (0.17, 0.5),
         (2, _) => (0.83, 0.5),
-        (3, 2) => (0.5, 0.86),
+        (3, 2) => (0.5, 0.81),
         _ => SLOTS[i],
     }
 }
@@ -123,38 +123,44 @@ pub(super) fn map(b: &Board, list: &[AgentInfo], t: &Theme, cx: &mut Context<Age
         let info = list.iter().find(|a| Some(&a.id) == member.id.as_ref());
         let (status, failed) = member_status(&b.phase, member, info.map(|a| &a.status));
         let active = live && member.working && !failed && !matches!(info.map(|a| &a.status), Some(Status::Queued | Status::Stopped { .. }));
-        let colour = if failed {
+        let idn = identity(b, &name, t);
+        let label_colour = if failed {
             t.danger
-        } else if active || hub {
-            light
+        } else if active {
+            if hub { t.accent_text } else { idn.ink }
         } else {
-            t.text_dim
-        };
-        let glyph = match name.as_str() {
-            "coordinator" => Icon::Duck,
-            "verifier" => Icon::Eye,
-            _ => [Icon::Code, Icon::Terminal, Icon::Search, Icon::Hammer, Icon::Book, Icon::Branch, Icon::File]
-                [peers.iter().position(|m| m.name == name).unwrap_or_default() % 7],
+            t.text
         };
         let label = if hub { "Coordinator".to_string() } else { format!("@{name}") };
         let id = info.map(|a| a.id.clone());
-        let face = div()
-            .relative()
-            .size(px(40.))
-            .rounded_full()
-            .border_1()
-            .border_color(if active || hub { light } else { t.border_strong })
-            .bg(if hub { t.accent_fill() } else { t.surface.into() })
+        let mut face = div().relative().size(px(40.)).rounded_full().border_1().flex().items_center().justify_center();
+        let glyph_ink = if hub {
+            face = face.bg(t.accent_fill()).border_color(if active { t.accent_text } else { t.accent_line });
+            t.on_accent
+        } else if failed {
+            face = face.bg(Hsla { a: 0.12, ..t.danger }).border_color(Hsla { a: 0.44, ..t.danger });
+            t.danger
+        } else if active {
+            face = face.bg(idn.wash).border_color(idn.edge);
+            idn.ink
+        } else {
+            face = face.bg(t.surface).border_color(t.border_strong);
+            idn.ink
+        };
+        let face = face.child(idn.glyph.view(px(if hub { 23. } else { 18. }), glyph_ink));
+        let label_row = div()
             .flex()
             .items_center()
             .justify_center()
-            .child(glyph.view(px(if hub { 23. } else { 18. }), if hub { t.on_accent } else { colour }))
+            .gap(px(4.))
+            .max_w_full()
+            .child(div().min_w_0().truncate().typography(Type::Small).text_color(label_colour).child(label))
             .when(active, |d| {
-                d.child(div().absolute().bottom(px(-4.)).right(px(-5.)).rounded_full().bg(t.surface).child(crate::flock::mark(
-                    format!("node-{name}").into(),
-                    light,
+                d.child(crate::motion::breathing(
+                    SharedString::from(format!("node-live-{name}")),
+                    div().flex_none().size(px(6.)).rounded_full().bg(if hub { t.accent_text } else { idn.ink }),
                     still,
-                )))
+                ))
             });
         sky = sky.child(
             slot(pos)
@@ -173,7 +179,7 @@ pub(super) fn map(b: &Board, list: &[AgentInfo], t: &Theme, cx: &mut Context<Age
                     }
                 }))
                 .child(face)
-                .child(div().max_w_full().truncate().typography(Type::Small).text_color(if active { light } else { t.text }).child(label))
+                .child(label_row)
                 .tag("swarm-node"),
         );
     }

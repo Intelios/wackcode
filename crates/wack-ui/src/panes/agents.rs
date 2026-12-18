@@ -24,13 +24,15 @@ mod team;
 pub use swarm::SwarmSummary;
 
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet},
     path::PathBuf,
     rc::Rc,
 };
 
 use gpui::{
-    AnyElement, App, Context, Entity, FocusHandle, Hsla, ScrollHandle, SharedString, Subscription, Window, div, prelude::*, px, relative,
+    AnyElement, App, Context, Entity, FocusHandle, Hsla, ScrollHandle, ScrollWheelEvent, SharedString, Subscription, Window, div, prelude::*, px,
+    relative,
 };
 use gpui_tokio::Tokio;
 use wack_core::{
@@ -104,6 +106,9 @@ pub struct AgentsPane {
     /// The work's scroll: it follows new steps while the reader is at the bottom, and starts at
     /// the bottom (the latest step, or the report) when an agent is picked.
     scroll: ScrollHandle,
+    /// Whether new steps keep the work scrolled to its end; scrolling up stops it until the
+    /// reader returns to the bottom.
+    follow_work: Rc<Cell<bool>>,
     /// Where each opened thought is scrolled, and whether it follows its newest words.
     follows: crate::transcript::Follows,
     _field: Subscription,
@@ -140,6 +145,7 @@ impl AgentsPane {
             field,
             sent: None,
             scroll: ScrollHandle::new(),
+            follow_work: Rc::new(Cell::new(true)),
             follows: Default::default(),
             _field: subscription,
         }
@@ -153,6 +159,7 @@ impl AgentsPane {
         }
         if self.selected.as_ref() != Some(&id) || self.on_team {
             self.sent = None;
+            self.follow_work.set(true);
             self.scroll.scroll_to_bottom();
         }
         self.selected = Some(id);
@@ -235,10 +242,13 @@ impl AgentsPane {
                     if pane.reading.get(&id) == Some(&now) {
                         pane.reading.remove(&id);
                     }
+                    let current = pane.selected.as_deref() == Some(id.as_str());
                     // Near the bottom (or nothing to scroll yet): keep up with what it does next.
-                    let (offset, max) = (pane.scroll.offset().y, pane.scroll.max_offset().y);
-                    if max - (-offset) < px(48.) {
-                        pane.scroll.scroll_to_bottom();
+                    if current && pane.follow_work.get() {
+                        let (offset, max) = (pane.scroll.offset().y, pane.scroll.max_offset().y);
+                        if max - (-offset) < px(48.) {
+                            pane.scroll.scroll_to_bottom();
+                        }
                     }
                     pane.read.insert(id, (now, conversation));
                     cx.notify();
@@ -270,6 +280,34 @@ impl AgentsPane {
             self.open.insert(key);
         }
         cx.notify();
+    }
+
+    fn scroll_work(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let dy = f32::from(event.delta.pixel_delta(px(18.)).y);
+        if dy == 0. {
+            return;
+        }
+        let next = follow_after_work_wheel(dy, f32::from(self.scroll.max_offset().y), f32::from(self.scroll.offset().y), self.follow_work.get());
+        if self.follow_work.get() != next {
+            self.follow_work.set(next);
+            cx.notify();
+        }
+    }
+}
+
+/// Whether the worker transcript keeps following new steps after a wheel of `dy` (positive
+/// scrolls up) at `offset` within `max` scroll distance.
+fn follow_after_work_wheel(dy: f32, max: f32, offset: f32, follow: bool) -> bool {
+    if dy == 0. {
+        return follow;
+    }
+    if max <= 0.5 {
+        return true;
+    }
+    if dy > 0. {
+        false
+    } else {
+        max - (-offset) < 32.
     }
 }
 
@@ -425,7 +463,7 @@ impl Render for AgentsPane {
                 .tag("agents-pane")
                 .into_any_element();
         };
-        let rail = self.rail(&workers, &selected.id, &theme, cx);
+        let rail = self.rail(&workers, &selected.id, board.as_ref(), &theme, cx);
         let member = selected.role.starts_with(wack_core::agents::swarm::PREFIX);
         let writable = !member
             || board.as_ref().is_some_and(|b| {
@@ -573,14 +611,21 @@ impl Render for AgentsPane {
                     }),
             );
 
-        let detail = div()
+        let work_area = div()
+            .id("agent-work")
             .flex_1()
             .min_h_0()
-            .min_w_0()
+            .w_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .on_scroll_wheel(cx.listener(Self::scroll_work))
+            .child(work);
+        let detail = div()
+            .size_full()
             .flex()
             .flex_col()
             .child(header)
-            .child(div().id("agent-work").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll).child(work))
+            .child(work_area)
             .when(writable, |d| d.child(footer));
 
         let detail = if cx.reduce_motion() {
@@ -588,7 +633,8 @@ impl Render for AgentsPane {
         } else {
             crate::motion::slide_in(SharedString::from(format!("worker-{}", selected.id)), detail, 10., 0.).into_any_element()
         };
-        shell.child(div().flex_1().min_h_0().flex().overflow_hidden().child(rail).child(detail)).tag("agents-pane").into_any_element()
+        let column = div().flex_1().min_h_0().min_w_0().h_full().overflow_hidden().child(detail);
+        shell.child(div().flex_1().min_h_0().flex().overflow_hidden().child(rail).child(column)).tag("agents-pane").into_any_element()
     }
 }
 
@@ -614,6 +660,15 @@ mod tests {
         let team = TeamView { lead_tokens: 1_000, ..TeamView::default() };
         let this = [worker(Some(Tier::Lead), 90), worker(Some(Tier::Crew), 490), worker(None, 190)];
         assert_eq!(team_spend(&team, &this), (1_100, 700), "a worker saved before tiers counts as crew");
+    }
+
+    #[test]
+    fn scrolling_up_releases_worker_follow_until_the_bottom_is_reached() {
+        assert!(!follow_after_work_wheel(10., 400., -400., true), "up from the bottom stops following");
+        assert!(!follow_after_work_wheel(-10., 400., -200., false), "down but still away stays released");
+        assert!(follow_after_work_wheel(-10., 400., -380., false), "down near the bottom resumes");
+        assert!(follow_after_work_wheel(10., 0., 0., false), "nothing to scroll stays following");
+        assert!(follow_after_work_wheel(0., 400., -200., true));
     }
 
     #[test]

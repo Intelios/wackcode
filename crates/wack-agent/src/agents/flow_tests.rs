@@ -1135,3 +1135,40 @@ async fn swarm_rejects_unverified_completion_and_limits_stall_recovery() {
     assert!(p.results()[0].1);
     assert_eq!(p.agents.board(None).unwrap().phase, swarm::Phase::Incomplete);
 }
+
+#[tokio::test]
+async fn swarm_keeps_long_worker_reports_intact() {
+    let long = format!("{} tail-marker", "R".repeat(12_000));
+    let children = ScriptedProvider::new([say(&long), say("Right"), verdict(true)]);
+    let mut p =
+        swarm_run(vec![assign_pair(), call(&[("done", "swarm_finish", json!({"complete":true}))]), say("Verified both.")], children.clone(), AgentMode::Build);
+    let result = tokio::time::timeout(Duration::from_secs(5), p.run("Investigate", &Control::new())).await;
+    assert_eq!(result.unwrap(), Ok(Outcome::Done));
+    let board = p.agents.board(None).unwrap();
+    assert_eq!(board.phase, swarm::Phase::Verified);
+    assert_eq!(board.reviews, 1);
+    let report = board.posts.iter().find(|post| post.from == "left" && post.to.iter().any(|to| to == "verifier")).expect("left's report reached the verifier");
+    assert_eq!(report.text, long);
+    assert!(report.text.contains("tail-marker"));
+}
+
+#[tokio::test]
+async fn swarm_does_not_reverify_after_passing_when_coordinator_posts_to_verifier() {
+    let children = ScriptedProvider::new([say("Left"), say("Right"), verdict(true), say("No further changes.")]);
+    let mut p = swarm_run(
+        vec![
+            assign_pair(),
+            call(&[("ping", "swarm_post", json!({"to":["verifier"],"message":"Thanks @verifier, closing out."}))]),
+            call(&[("done", "swarm_finish", json!({"complete":true}))]),
+            say("Verified both."),
+        ],
+        children.clone(),
+        AgentMode::Build,
+    );
+    let result = tokio::time::timeout(Duration::from_secs(5), p.run("Investigate", &Control::new())).await;
+    assert_eq!(result.unwrap(), Ok(Outcome::Done));
+    let board = p.agents.board(None).unwrap();
+    assert_eq!(board.phase, swarm::Phase::Verified, "{board:?}");
+    assert_eq!(board.reviews, 1, "a post-verdict note to the verifier must not launch another review");
+    assert_eq!(children.requests().len(), 3, "workers and one verification run only");
+}

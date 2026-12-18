@@ -3398,13 +3398,14 @@ pub fn swarm(phase: wack_core::agents::swarm::Phase) -> (Vec<Item>, wack_core::a
         ("coordinator", "parser", "Handle both forms of Retry-After. Own the date parser and its unit tests."),
         ("coordinator", "backoff", "Check every caller and cap server delays consistently. Keep the existing jitter for local retries."),
         ("parser", "backoff", "The parser returns a duration for either format. Can you apply the ceiling after parsing?"),
-        ("backoff", "parser", "Yes. Keep the raw value in the parser so other callers can inspect it."),
-        ("parser", "verifier", "Added coverage for dates in the past and invalid headers. All six parser tests pass."),
+        ("parser", "backoff", "Keep the raw value inspectable so other callers can clamp it too, @backoff."),
+        ("backoff", "parser", "Yes. Please make sure @coordinator knows the title request still skips the cap."),
+        ("parser", "verifier", "@verifier added coverage for dates in the past and invalid headers. All six parser tests pass."),
         ("verifier", "backoff", "The title request still skips the 60-second cap. Please add a regression test for that caller."),
     ] {
         board.posts.push(Post {
             number: board.posts.len() + 1,
-            time: now - 120000 + board.posts.len() as u64 * 20000,
+            time: now - 120000 + board.posts.len() as u64 * 15000,
             from: from.into(),
             to: vec![to.into()],
             text: text.into(),
@@ -3420,11 +3421,15 @@ pub fn swarm(phase: wack_core::agents::swarm::Phase) -> (Vec<Item>, wack_core::a
     if !live {
         let passed = board.phase == Phase::Verified;
         board.posts.push(Post {
-            number: 7,
+            number: board.posts.len() + 1,
             time: now,
             from: "verifier".into(),
             to: vec!["coordinator".into()],
-            text: if passed { "All retry tests pass, including the title request." } else { "Review interrupted before sign-off." }.into(),
+            text: if passed {
+                "Verified: All retry tests pass, including the title request.".into()
+            } else {
+                "Review interrupted before sign-off.".into()
+            },
         });
         chat.finish(&Ok(if passed { Outcome::Done } else { Outcome::Stopped }), now);
     }

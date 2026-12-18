@@ -1,6 +1,7 @@
 //! Transcript navigation. The chat owns every worker, including earlier requests.
 //! Only show swarm workers belonging to the board we can return to.
 use super::*;
+use wack_core::agents::swarm::Board;
 
 pub(super) fn glyph(info: &AgentInfo) -> Icon {
     match info.role.as_str() {
@@ -13,7 +14,7 @@ pub(super) fn glyph(info: &AgentInfo) -> Icon {
 }
 
 impl AgentsPane {
-    pub(super) fn rail(&mut self, workers: &[&AgentInfo], selected: &str, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn rail(&mut self, workers: &[&AgentInfo], selected: &str, board: Option<&Board>, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let mut rail = div()
             .id("agents-list")
             .flex_none()
@@ -36,6 +37,7 @@ impl AgentsPane {
             // Reset undo and IME state as well as the visible text when changing recipients.
             self.field.update(cx, |field, cx| field.set_text(&draft, cx));
             self.sent = None;
+            self.follow_work.set(true);
             self.scroll.scroll_to_bottom();
         }
         for (index, info) in workers.iter().enumerate() {
@@ -45,6 +47,9 @@ impl AgentsPane {
             }
             let id = info.id.clone();
             let (word, ink) = transcript::agent_state_word(state(info), t);
+            let swarm_name = info.role.strip_prefix(wack_core::agents::swarm::PREFIX);
+            let idn = board.zip(swarm_name).map(|(b, name)| swarm::identity(b, name, t));
+            let icon = idn.as_ref().map_or_else(|| glyph(info), |idn| idn.glyph);
             let mark = match info.status {
                 Status::Running => crate::flock::mark(format!("rail-live-{id}").into(), ink, cx.reduce_motion()),
                 Status::Done => Icon::Check.view(px(12.), ink).into_any_element(),
@@ -52,28 +57,42 @@ impl AgentsPane {
                 Status::Stopped { .. } => Icon::Stop.view(px(10.), ink).into_any_element(),
                 Status::Queued => div().size(px(7.)).rounded_full().border_1().border_color(ink).into_any_element(),
             };
-            let face = div()
+            let mut face = div()
                 .relative()
                 .size(px(36.))
                 .rounded_full()
-                .bg(if active { t.accent_fill() } else { t.hover.into() })
+                .border_1()
+                .border_color(idn.as_ref().map_or(t.border, |idn| if active { idn.edge } else { t.border }))
                 .flex()
                 .items_center()
-                .justify_center()
-                .child(glyph(info).view(px(17.), if active { t.on_accent } else { t.text_soft }))
-                .child(
-                    div()
-                        .absolute()
-                        .bottom(px(-3.))
-                        .right(px(-5.))
-                        .size(px(17.))
-                        .rounded_full()
-                        .bg(t.surface)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(mark),
-                );
+                .justify_center();
+            let icon_ink = match (&idn, active) {
+                (Some(idn), _) => idn.ink,
+                (None, true) => t.on_accent,
+                (None, false) => t.text_soft,
+            };
+            face = if let Some(idn) = &idn {
+                face.bg(if active { idn.wash } else { t.hover })
+            } else if active {
+                face.bg(t.accent_fill())
+            } else {
+                face.bg(t.hover)
+            };
+            let face = face.child(icon.view(px(17.), icon_ink)).child(
+                div()
+                    .absolute()
+                    .bottom(px(-3.))
+                    .right(px(-5.))
+                    .size(px(20.))
+                    .rounded_full()
+                    .bg(t.surface)
+                    .border_2()
+                    .border_color(t.window)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(mark),
+            );
             let bead = self.bead.clone();
             let still = cx.reduce_motion();
             let ink = t.accent;

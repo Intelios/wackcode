@@ -72,9 +72,16 @@ fn strings(v: &Value) -> Vec<String> {
 impl BoardTool {
     fn execute(&self, b: &mut Board, input: Value) -> Result<String, String> {
         if self.name == "swarm_read" {
-            let after = input["after"].as_u64().unwrap_or_else(|| b.posts.len().saturating_sub(8) as u64);
-            let posts = b.posts.iter().skip(after as usize).take(8).map(Post::line).collect::<Vec<_>>();
-            return Ok(format!("{} · {} posts\n{}\n{}", b.title, b.posts.len(), b.roster(), posts.join("\n")));
+            let limit = input["limit"].as_u64().unwrap_or(16).clamp(1, 50) as usize;
+            let after = input["after"].as_u64().map(|n| n as usize).unwrap_or_else(|| b.posts.len().saturating_sub(limit));
+            let start = after.min(b.posts.len());
+            let posts = b.posts.iter().skip(start).take(limit).map(Post::line).collect::<Vec<_>>();
+            let end = start + posts.len();
+            let mut out = format!("{} · {} posts\n{}\n{}", b.title, b.posts.len(), b.roster(), posts.join("\n"));
+            if end < b.posts.len() {
+                out.push_str(&format!("\nShowing posts {}–{} of {}; pass after={} for more.", start + 1, end, b.posts.len(), end));
+            }
+            return Ok(out);
         }
         if b.phase != Phase::Live {
             return Err("This swarm has ended. Report the outcome to the user.".into());
@@ -89,7 +96,7 @@ impl BoardTool {
                 if b.verdict_sent {
                     return Err("This review already has a verdict.".into());
                 }
-                if b.review_due || b.pending(1) || b.members[2..].iter().enumerate().any(|(j, m)| m.working || b.pending(j + 2)) {
+                if b.review_due || b.members[2..].iter().enumerate().any(|(j, m)| m.working || b.pending(j + 2)) {
                     return Err("Work changed during review. End this round so it can be reviewed again.".into());
                 }
                 let passed = input["passed"].as_bool().ok_or("Specify whether the work passed.")?;
@@ -99,24 +106,39 @@ impl BoardTool {
                     to.push(LEAD.into());
                 }
                 let label = if passed { "Verified" } else { "Changes requested" };
-                b.post(REVIEW, &to, &format!("{label}: {evidence}"))?;
+                let prefix = format!("{label}: ");
+                let budget = MAX_POST_CHARS.saturating_sub(prefix.chars().count());
+                let evidence = cap_report(evidence, budget, "[Evidence truncated.]");
+                b.post(REVIEW, &to, &format!("{prefix}{evidence}"))?;
                 b.verdict_sent = true;
                 b.passed = passed;
                 b.stalls = 0;
+                if passed {
+                    b.review_due = false;
+                    if let Some(verifier) = b.members.get_mut(1) {
+                        verifier.cursor = b.posts.len();
+                    }
+                }
                 Ok("Verdict published.".into())
             }
             "swarm_finish" => {
                 let complete = input["complete"].as_bool().ok_or("Specify complete.")?;
-                if b.members.iter().enumerate().skip(1).any(|(i, m)| m.working || b.pending(i)) {
+                let workers_busy = b.members.iter().enumerate().skip(2).any(|(i, m)| m.working || b.pending(i));
+                let verifier_busy = b.members.get(1).is_some_and(|m| m.working);
+                if workers_busy || verifier_busy {
                     return Err("Wait for outstanding work and verification.".into());
                 }
-                if complete && (!b.passed || b.review_due || b.pending(0)) {
+                if complete && (!b.passed || b.review_due) {
                     return Err("A current passing swarm_verify verdict is required.".into());
                 }
                 b.close(
                     if complete { Phase::Verified } else { Phase::Incomplete },
                     if complete { "Verification passed." } else { "Swarm closed with unresolved work." },
                 );
+                let end = b.posts.len();
+                for member in &mut b.members {
+                    member.cursor = end;
+                }
                 Ok("Swarm closed. Give the user your final report or submit the plan.".into())
             }
             _ => unreachable!(),
@@ -138,7 +160,11 @@ impl Tool for BoardTool {
             "swarm_post" => {
                 ("Publish to named members or all. Addressed members wake automatically.", json!({"to":list,"message":string}), vec!["to", "message"])
             }
-            "swarm_read" => ("Read roster and latest eight posts, or eight after a post number.", json!({"after":{"type":"integer"}}), vec![]),
+            "swarm_read" => (
+                "Read roster and recent posts, or posts after a post number.",
+                json!({"after":{"type":"integer"},"limit":{"type":"integer"}}),
+                vec![],
+            ),
             "swarm_verify" => (
                 "End review with checks and evidence. If failed, name workers in to for corrections.",
                 json!({"passed":{"type":"boolean"},"evidence":string,"to":list}),
@@ -234,5 +260,123 @@ mod tests {
         let mut b = swarm.snapshot();
         assert_eq!(b.drain(2).matches("Report").count(), 12);
         assert!(b.posts.iter().enumerate().all(|(i, post)| post.number == i + 1));
+    }
+
+    #[test]
+    fn long_posts_are_accepted_up_to_the_subagent_report_limit() {
+        let mut b = board();
+        let long = "x".repeat(12_000);
+        b.post("one", &["two".into()], &long).unwrap();
+        assert_eq!(b.posts.last().unwrap().text, long);
+        let at_limit = "y".repeat(MAX_POST_CHARS);
+        b.post("one", &["two".into()], &at_limit).unwrap();
+        assert_eq!(b.posts.last().unwrap().text.chars().count(), MAX_POST_CHARS);
+        let over = "z".repeat(MAX_POST_CHARS + 1);
+        assert!(b.post("one", &["two".into()], &over).is_err());
+    }
+
+    #[test]
+    fn cap_report_marks_only_reports_past_the_limit() {
+        let long = "a".repeat(12_000);
+        assert_eq!(cap_report(&long, MAX_POST_CHARS, "[cut]"), long);
+        let over = "b".repeat(MAX_POST_CHARS + 500);
+        let capped = cap_report(&over, MAX_POST_CHARS, "[cut]");
+        assert_eq!(capped.chars().count(), MAX_POST_CHARS);
+        assert!(capped.ends_with("\n\n[cut]"));
+    }
+
+    #[test]
+    fn swarm_read_pages_with_a_limit_and_a_footer() {
+        let mut b = board();
+        for i in 0..20 {
+            b.post("one", &["two".into()], &format!("board-post-{i}")).unwrap();
+        }
+        let swarm = Swarm::new(b);
+        let tool = BoardTool { name: "swarm_read", who: "coordinator".into(), swarm: swarm.clone() };
+        let mut b = swarm.board.lock().unwrap();
+        let latest = tool.execute(&mut b, json!({})).unwrap();
+        assert!(latest.contains("board-post-19"));
+        assert!(!latest.contains("board-post-3\n"));
+        let page = tool.execute(&mut b, json!({"after": 2, "limit": 5})).unwrap();
+        assert!(page.contains("board-post-0"));
+        assert!(page.contains("board-post-4"));
+        assert!(!page.contains("board-post-5"));
+        assert!(page.contains("Showing posts 3–7 of 22; pass after=7 for more."), "{page}");
+        let one = tool.execute(&mut b, json!({"after": 20, "limit": 0})).unwrap();
+        assert!(one.contains("Showing posts 21–21 of 22; pass after=21 for more."), "{one}");
+    }
+
+    #[test]
+    fn passing_verdict_is_not_invalidated_by_chatter_or_blocks_finish() {
+        let swarm = Swarm::new(board());
+        let tool = |name, who: &str| BoardTool { name, who: who.into(), swarm: swarm.clone() };
+        let mut b = swarm.board.lock().unwrap();
+        b.drain(2);
+        b.drain(3);
+        tool("swarm_verify", REVIEW).execute(&mut b, json!({"passed": true, "evidence": "Tests pass"})).unwrap();
+        assert!(b.passed && !b.review_due && !b.pending(1));
+        b.post("user", &[REVIEW.into()], "Thanks @verifier").unwrap();
+        b.post("one", &[LEAD.into()], "All done @coordinator").unwrap();
+        assert!(b.passed && !b.review_due);
+        assert!(b.pending(1) && b.pending(0));
+        assert!(tool("swarm_finish", LEAD).execute(&mut b, json!({"complete": true})).is_ok());
+        assert_eq!(b.phase, Phase::Verified);
+    }
+
+    #[test]
+    fn addressing_all_after_passing_is_refused_and_worker_follow_up_reopens_verification() {
+        let swarm = Swarm::new(board());
+        let tool = |name, who: &str| BoardTool { name, who: who.into(), swarm: swarm.clone() };
+        let mut b = swarm.board.lock().unwrap();
+        b.drain(2);
+        b.drain(3);
+        tool("swarm_verify", REVIEW).execute(&mut b, json!({"passed": true, "evidence": "Tests pass"})).unwrap();
+        let err = b.post(LEAD, &["all".into()], "Thanks everyone").unwrap_err();
+        assert!(err.contains("Verification already passed"), "{err}");
+        assert!(b.passed && !b.review_due);
+        tool("swarm_post", LEAD).execute(&mut b, json!({"to": ["one"], "message": "One more fix please"})).unwrap();
+        assert!(!b.passed && b.review_due);
+        assert!(tool("swarm_finish", LEAD).execute(&mut b, json!({"complete": true})).is_err());
+    }
+
+    #[test]
+    fn verifier_pinged_during_review_can_still_pass_and_drains_its_cursor() {
+        let swarm = Swarm::new(board());
+        let tool = |name, who: &str| BoardTool { name, who: who.into(), swarm: swarm.clone() };
+        let mut b = swarm.board.lock().unwrap();
+        b.drain(2);
+        b.drain(3);
+        b.members[1].cursor = b.posts.len();
+        b.review_due = false;
+        b.post(LEAD, &[REVIEW.into()], "Please also check the title request.").unwrap();
+        assert!(b.pending(1));
+        tool("swarm_verify", REVIEW).execute(&mut b, json!({"passed": true, "evidence": "Checked all callers"})).unwrap();
+        assert!(b.passed && !b.review_due);
+        assert!(!b.pending(1));
+        assert_eq!(b.members[1].cursor, b.posts.len());
+    }
+
+    #[test]
+    fn long_verifier_evidence_stays_intact_and_caps_to_the_post_limit() {
+        let evidence = "e".repeat(40_000);
+        let swarm = Swarm::new(board());
+        let tool = |name, who: &str| BoardTool { name, who: who.into(), swarm: swarm.clone() };
+        let mut b = swarm.board.lock().unwrap();
+        b.drain(2);
+        b.drain(3);
+        tool("swarm_verify", REVIEW).execute(&mut b, json!({"passed": true, "evidence": evidence})).unwrap();
+        assert_eq!(b.posts.last().unwrap().text, format!("Verified: {evidence}"));
+
+        let too_long = "e".repeat(MAX_POST_CHARS + 1_000);
+        let swarm = Swarm::new(board());
+        let tool = |name, who: &str| BoardTool { name, who: who.into(), swarm: swarm.clone() };
+        let mut b = swarm.board.lock().unwrap();
+        b.drain(2);
+        b.drain(3);
+        tool("swarm_verify", REVIEW).execute(&mut b, json!({"passed": true, "evidence": too_long})).unwrap();
+        let text = &b.posts.last().unwrap().text;
+        assert_eq!(text.chars().count(), MAX_POST_CHARS);
+        assert!(text.starts_with("Verified: "));
+        assert!(text.ends_with("[Evidence truncated.]"));
     }
 }

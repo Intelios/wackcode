@@ -7423,6 +7423,7 @@ dependencies = [
 [[package]]
 name = "wackcore-agent"
 version = "0.1.0"
+source = "git+https://github.com/Intelios/WackCore?rev=938e4b703db7615cc064f9512cfc1f2fcb0e0571#938e4b703db7615cc064f9512cfc1f2fcb0e0571"
 dependencies = [
  "wackcore-providers",
 ]
@@ -7430,6 +7431,7 @@ dependencies = [
 [[package]]
 name = "wackcore-catalog"
 version = "0.1.0"
+source = "git+https://github.com/Intelios/WackCore?rev=938e4b703db7615cc064f9512cfc1f2fcb0e0571#938e4b703db7615cc064f9512cfc1f2fcb0e0571"
 dependencies = [
  "reqwest",
  "serde",
@@ -7441,10 +7443,12 @@ dependencies = [
 [[package]]
 name = "wackcore-identity"
 version = "0.1.0"
+source = "git+https://github.com/Intelios/WackCore?rev=938e4b703db7615cc064f9512cfc1f2fcb0e0571#938e4b703db7615cc064f9512cfc1f2fcb0e0571"
 
 [[package]]
 name = "wackcore-providers"
 version = "0.1.0"
+source = "git+https://github.com/Intelios/WackCore?rev=938e4b703db7615cc064f9512cfc1f2fcb0e0571#938e4b703db7615cc064f9512cfc1f2fcb0e0571"
 dependencies = [
  "async-trait",
  "futures",

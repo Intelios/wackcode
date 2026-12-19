@@ -4,12 +4,20 @@
 //! code: the user's own messages, quoted, and the lists of files read and changed. The summary
 //! sits in a user-role message, so its opening line says who wrote it and which parts are the
 //! user's words; without that, text a tool or file returned could later read as an instruction.
+//!
+//! When to compact, where to cut and the conversation as text are WackCore's (`wackcore-agent`),
+//! shared with other apps. What a coding summary holds is all here.
 
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use wack_llm::{Block, Message, Request, Role, SystemPart};
+use wackcore_agent::compaction::{TRANSCRIPT_USER_CHARS, Transcript};
+pub use wackcore_agent::compaction::{
+    KEEP_TOKENS, compact_reserve, compact_threshold, context_tokens, cut_index, cut_index_with_notes, estimate_tokens, is_mid_turn_cut,
+};
+pub(crate) use wackcore_agent::compaction::{IMAGE_CHARS, shorten};
 
 /// One quoted message: enough for a long instruction, not for a pasted log.
 const MAX_USER_MESSAGE_CHARS: usize = 3_000;
@@ -17,28 +25,6 @@ const MAX_USER_MESSAGE_CHARS: usize = 3_000;
 const MAX_USER_MESSAGES_CHARS: usize = 20_000;
 const MAX_FILES: usize = 200;
 const MAX_SKILLS: usize = 50;
-/// Cap on a single user message inside the summariser transcript so one giant attached log does
-/// not crowd out later turns under `budget_chars`.
-const MAX_TRANSCRIPT_USER_CHARS: usize = 12_000;
-/// How much recent conversation stays word for word after a compaction.
-pub const KEEP_TOKENS: u64 = 20_000;
-/// Floor and ceiling on the auto-compaction headroom kept clear of a model's context window.
-const RESERVE_MIN: u64 = 16_384;
-const RESERVE_MAX: u64 = 32_768;
-/// Never reserve more than this share of a small window (32k → 65% threshold / 11.5k reserve).
-const MAX_RESERVE_PERCENT: u64 = 35;
-
-/// Tokens kept clear of `window` before auto-compaction runs: 20% of the window, clamped to
-/// `[16_384, 32_768]`, and capped at 35% for small windows.
-pub fn compact_reserve(window: u64) -> u64 {
-    (window / 5).clamp(RESERVE_MIN, RESERVE_MAX).min(window.saturating_mul(MAX_RESERVE_PERCENT) / 100)
-}
-
-/// Context size at which auto-compaction fires for a model with a `window`-token context window.
-pub fn compact_threshold(window: u64) -> u64 {
-    window.saturating_sub(compact_reserve(window))
-}
-
 /// A skill used in compacted turns, carried forward so the model knows where to re-read it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillRef {
@@ -413,86 +399,8 @@ fn keep_user_messages(all: Vec<String>, omitted: usize) -> (Vec<String>, usize) 
     (messages, omitted + rest.len() - kept)
 }
 
-/// Keeps the start and end of a long text and says how much was dropped between them.
-pub(crate) fn shorten(text: &str, max: usize) -> String {
-    let count = text.chars().count();
-    if count <= max {
-        return text.to_string();
-    }
-    let head = max * 7 / 10;
-    let tail = max - head;
-    let start: String = text.chars().take(head).collect();
-    let end: String = text.chars().skip(count - tail).collect();
-    format!("{start}\n[… {} characters left out …]\n{end}", count - max)
-}
-
-/// What one picture counts as in [`estimate_tokens`]: about 1,500 tokens, a screenshot's size.
-/// Every picture in the session counts, including ones a request elides, so the estimate errs
-/// high; once the provider has answered, its own count (which reflects the elision) takes over.
-pub(crate) const IMAGE_CHARS: usize = 6_000;
-
 /// How a summary's text begins, so it can be told from a message the user wrote.
 pub(crate) const SUMMARY_HEADING: &str = "Written by the assistant when the conversation was compacted.";
-
-/// A rough token count: the provider's real count is used wherever one is known.
-pub fn estimate_tokens(messages: &[Message]) -> u64 {
-    let mut characters = 0usize;
-    for message in messages {
-        for block in &message.content {
-            characters += match block {
-                Block::Text { text } | Block::Thinking { text, .. } => text.len(),
-                Block::ToolUse { name, input, .. } => name.len() + input.to_string().len(),
-                Block::ToolResult { content, images, .. } => content.len() + images.len() * IMAGE_CHARS,
-                Block::Image { .. } => IMAGE_CHARS,
-                Block::Opaque { value, .. } => value.to_string().len(),
-            };
-        }
-    }
-    (characters / 4) as u64
-}
-
-/// A user message that begins a turn, as opposed to one that returns tool results.
-fn starts_turn(message: &Message) -> bool {
-    message.role == Role::User && !message.content.iter().any(|block| matches!(block, Block::ToolResult { .. }))
-}
-
-/// Where to cut: messages from the returned index on stay word for word.
-///
-/// Prefers a real user turn boundary (`Role::User` without tool results, and never a hidden app
-/// note) so an earlier finished turn is never split when a recent turn fits. When the active turn
-/// itself exceeds `keep_tokens`, falls back to the earliest `Role::Assistant` boundary that fits,
-/// keeping recent tool call/result pairs verbatim without ever orphaning a tool result. Returns
-/// `messages.len()` only when even the latest step exceeds `keep_tokens`.
-pub fn cut_index(messages: &[Message], start: usize, keep_tokens: u64) -> usize {
-    cut_index_with_notes(messages, &[], start, keep_tokens)
-}
-
-/// [`cut_index`] with per-message app-note tags (aligned with `messages`, from `Session::notes`)
-/// so hidden app notes (`task:*`, `agent:*`, `contract:*`, `team:*`, …) are never mistaken for
-/// user turn boundaries.
-pub fn cut_index_with_notes(messages: &[Message], notes: &[Option<String>], start: usize, keep_tokens: u64) -> usize {
-    let mut turn_cut = None;
-    let mut mid_turn_cut = None;
-    let mut tail = 0;
-    for index in (start..messages.len()).rev() {
-        tail += estimate_tokens(&messages[index..=index]);
-        if tail > keep_tokens {
-            break;
-        }
-        let is_note = notes.get(index).is_some_and(Option::is_some);
-        if !is_note && starts_turn(&messages[index]) {
-            turn_cut = Some(index);
-        } else if messages[index].role == Role::Assistant {
-            mid_turn_cut = Some(index);
-        }
-    }
-    turn_cut.or(mid_turn_cut).unwrap_or(messages.len())
-}
-
-/// True when `cut` splits an active turn rather than falling on a user turn start.
-pub fn is_mid_turn_cut(messages: &[Message], cut: usize) -> bool {
-    messages.get(cut).is_some_and(|message| message.role == Role::Assistant)
-}
 
 const SUMMARY_SYSTEM: &str = "You write the summary that replaces the older part of a coding conversation, so the same assistant can carry on the work without it. Do not call tools, write tool-call syntax, solve the task or continue the work. Reply with the summary and nothing else.";
 
@@ -567,49 +475,17 @@ pub fn request_with(
     }
 }
 
-/// The conversation as plain text for the summariser. Tool output is shortened first, since it is
-/// the bulk and the least needed; expanded `<skill>` bodies collapse to a marker (their paths are
-/// carried under `## Skills in use`); if the whole is still over budget the middle is dropped.
+/// The conversation as plain text for the summariser. Expanded `<skill>` bodies collapse to a
+/// marker, since their paths are carried under `## Skills in use`.
 fn transcript(messages: &[Message], budget_chars: usize) -> String {
-    let mut parts = Vec::new();
-    for message in messages {
-        for block in &message.content {
-            match (block, message.role) {
-                (Block::Text { text }, Role::User) if !text.trim().is_empty() => {
-                    let body = match parse_skill_block(text.trim()) {
-                        Some((skill, after)) if after.trim().is_empty() => format!("[skill: {} ({})]", skill.name, skill.path),
-                        Some((skill, after)) => format!(
-                            "[skill: {} ({})]\n\n{}",
-                            skill.name,
-                            skill.path,
-                            shorten(after.trim(), MAX_TRANSCRIPT_USER_CHARS)
-                        ),
-                        None => shorten(text, MAX_TRANSCRIPT_USER_CHARS),
-                    };
-                    parts.push(format!("[user]\n{body}"));
-                }
-                (Block::Text { text }, Role::Assistant) if !text.trim().is_empty() => {
-                    parts.push(format!("[assistant]\n{text}"));
-                }
-                (Block::ToolUse { name, input, .. }, _) => {
-                    parts.push(format!("[assistant called {name}]\n{}", shorten(&input.to_string(), 1_000)));
-                }
-                (Block::ToolResult { content, is_error, images, .. }, _) => {
-                    let label = if *is_error { "tool error" } else { "tool result" };
-                    let mut part = format!("[{label}]\n{}", shorten(content, 2_000));
-                    // The summariser is never sent the pictures, only told they were there.
-                    if !images.is_empty() {
-                        let noun = if images.len() == 1 { "image" } else { "images" };
-                        part.push_str(&format!("\n[{} {noun}]", images.len()));
-                    }
-                    parts.push(part);
-                }
-                (Block::Image { .. }, _) => parts.push("[image]".to_string()),
-                _ => {}
-            }
+    let user_text = |text: &str| match parse_skill_block(text.trim()) {
+        Some((skill, after)) if after.trim().is_empty() => format!("[skill: {} ({})]", skill.name, skill.path),
+        Some((skill, after)) => {
+            format!("[skill: {} ({})]\n\n{}", skill.name, skill.path, shorten(after.trim(), TRANSCRIPT_USER_CHARS))
         }
-    }
-    shorten(&parts.join("\n\n"), budget_chars)
+        None => shorten(text, TRANSCRIPT_USER_CHARS),
+    };
+    Transcript { user_text: &user_text, ..Transcript::default() }.write(messages, budget_chars)
 }
 
 #[cfg(test)]
@@ -631,95 +507,6 @@ mod tests {
             role: Role::User,
             content: vec![Block::ToolResult { tool_use_id: "t".into(), content: text.into(), is_error: false, images: Vec::new() }],
         }
-    }
-
-    #[test]
-    fn the_cut_prefers_a_turn_boundary_and_falls_back_to_mid_turn_assistant() {
-        let big = "x".repeat(40_000);
-        let messages = vec![
-            Message::user("first"),
-            assistant(vec![call("read", "a.rs")]),
-            results(&big),
-            assistant(vec![Block::Text { text: "done".into() }]),
-            Message::user("second"),
-            assistant(vec![call("read", "b.rs")]),
-            results("small"),
-        ];
-        // Clean turn boundary fits: Turn 1 is not split to keep its trailing reply.
-        assert_eq!(cut_index(&messages, 0, 5_000), 4);
-        assert!(!is_mid_turn_cut(&messages, 4));
-        // Active turn exceeds `keep_tokens`: falls back to the trailing assistant message.
-        assert_eq!(cut_index(&messages[..4], 0, 5_000), 3);
-        assert!(is_mid_turn_cut(&messages[..4], 3));
-        // Even the final tool result alone exceeds `keep_tokens`: summarize everything.
-        assert_eq!(cut_index(&messages[..3], 0, 5_000), 3);
-        // Everything fits: there is nothing to summarise.
-        assert_eq!(cut_index(&messages, 0, 1_000_000), 0);
-    }
-
-    #[test]
-    fn mid_turn_cut_keeps_recent_tool_pairs_without_orphaning_results() {
-        let chunk = "x".repeat(16_000); // ~4,000 tokens
-        let messages = vec![
-            Message::user("Investigate the flaky tests"),
-            assistant(vec![call("read", "a.rs")]),
-            results(&chunk),
-            assistant(vec![call("read", "b.rs")]),
-            results(&chunk),
-            assistant(vec![call("read", "c.rs")]),
-            results(&chunk),
-            assistant(vec![call("read", "d.rs")]),
-            results(&chunk),
-        ];
-        // 10k budget fits the last two assistant+result pairs (~8k), not the third (~12k).
-        let cut = cut_index(&messages, 0, 10_000);
-        assert_eq!(cut, 5);
-        assert!(is_mid_turn_cut(&messages, cut));
-        assert_eq!(messages[cut].role, Role::Assistant);
-
-        // After compacting [0..5], a second mid-turn compaction starts at index 1 (past Summary).
-        let mut after = vec![Message::user("summary")];
-        after.extend_from_slice(&messages[cut..]);
-        after.push(assistant(vec![call("read", "e.rs")]));
-        after.push(results(&chunk));
-        after.push(assistant(vec![call("read", "f.rs")]));
-        after.push(results(&chunk));
-        let cut2 = cut_index(&after, 1, 10_000);
-        assert_eq!(cut2, 5);
-        assert_eq!(after[cut2].role, Role::Assistant);
-    }
-
-    #[test]
-    fn mid_turn_app_notes_do_not_hijack_turn_cut_over_recent_tool_steps() {
-        let big = "x".repeat(40_000); // ~10,000 tokens
-        let step = "y".repeat(4_000); // ~1,000 tokens
-        let messages = vec![
-            Message::user("Refactor the engine"),
-            assistant(vec![call("read", "old.rs")]),
-            results(&big),
-            assistant(vec![call("read", "recent1.rs")]),
-            results(&step),
-            Message::user("Background task #1 finished."), // index 5: hidden app note
-            assistant(vec![call("read", "recent2.rs")]),
-            results(&step),
-        ];
-        let notes = vec![None, None, None, None, None, Some("task:1".into()), None, None];
-        // Both recent1 and recent2 (~2k + note) fit comfortably inside the 5k keep budget; the app
-        // note at index 5 must not steal the cut away from index 3.
-        let cut = cut_index_with_notes(&messages, &notes, 0, 5_000);
-        assert_eq!(cut, 3);
-        assert!(is_mid_turn_cut(&messages, cut));
-    }
-
-    #[test]
-    fn adaptive_compaction_threshold_scales_across_window_sizes() {
-        assert_eq!(compact_threshold(1_000), 650);
-        assert_eq!(compact_threshold(32_768), 32_768 - (32_768 * 35 / 100));
-        assert_eq!(compact_threshold(65_536), 65_536 - 16_384);
-        assert_eq!(compact_threshold(128_000), 102_400);
-        assert_eq!(compact_threshold(200_000), 200_000 - 32_768);
-        assert_eq!(compact_threshold(1_000_000), 1_000_000 - 32_768);
-        assert_eq!(compact_threshold(0), 0);
     }
 
     #[test]
@@ -840,14 +627,6 @@ mod tests {
         assert_eq!(user_words(&message).unwrap(), "Match this\n[Attached pictures: img:3f2a9c01b4d7, img:0123456789ab]");
         let only = Message { role: Role::User, content: vec![picture("3f2a9c01b4d7e5f6")] };
         assert_eq!(user_words(&only).unwrap(), "[Attached pictures: img:3f2a9c01b4d7]");
-    }
-
-    #[test]
-    fn shortening_keeps_both_ends_and_respects_characters() {
-        let text = format!("{}{}", "é".repeat(50), "z".repeat(50));
-        let short = shorten(&text, 10);
-        assert!(short.starts_with("ééééééé\n[… 90 characters left out …]\nzzz"));
-        assert_eq!(shorten("short", 10), "short");
     }
 
     #[test]

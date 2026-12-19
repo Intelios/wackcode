@@ -152,7 +152,7 @@ impl Store {
         {
             return Err("Choose a model offered by this ChatGPT connection.".into());
         }
-        Ok(HttpProvider::chatgpt(std::sync::Arc::new(handle)))
+        Ok(HttpProvider::chatgpt(crate::identity::app(), std::sync::Arc::new(handle)))
     }
 
     pub fn save_chatgpt_models(&mut self, id: &str, catalogue: Catalogue) -> Result<(), String> {

@@ -7206,7 +7206,8 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
- "wack-llm",
+ "wackcore-agent",
+ "wackcore-providers",
  "yaml-rust2",
 ]
 
@@ -7227,8 +7228,8 @@ dependencies = [
  "tokio",
  "url",
  "wack-agent",
- "wack-llm",
  "wack-web",
+ "wackcore-providers",
 ]
 
 [[package]]
@@ -7246,18 +7247,7 @@ dependencies = [
  "tokio",
  "wack-agent",
  "wack-browser",
- "wack-llm",
-]
-
-[[package]]
-name = "wack-catalog"
-version = "3.3.0"
-dependencies = [
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "url",
+ "wackcore-providers",
 ]
 
 [[package]]
@@ -7269,10 +7259,10 @@ dependencies = [
  "tokio",
  "wack-agent",
  "wack-core",
- "wack-llm",
  "wack-mcp",
  "wack-tools",
  "wack-web",
+ "wackcore-providers",
 ]
 
 [[package]]
@@ -7297,7 +7287,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "wack-agent",
- "wack-llm",
+ "wackcore-providers",
 ]
 
 [[package]]
@@ -7320,24 +7310,12 @@ dependencies = [
  "wack-agent",
  "wack-browser",
  "wack-canvas",
- "wack-catalog",
  "wack-computer",
- "wack-llm",
  "wack-mcp",
  "wack-tools",
  "wack-web",
-]
-
-[[package]]
-name = "wack-llm"
-version = "3.3.0"
-dependencies = [
- "async-trait",
- "futures",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
+ "wackcore-catalog",
+ "wackcore-providers",
 ]
 
 [[package]]
@@ -7356,7 +7334,7 @@ dependencies = [
  "tokio-util",
  "url",
  "wack-agent",
- "wack-llm",
+ "wackcore-providers",
 ]
 
 [[package]]
@@ -7375,7 +7353,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "wack-agent",
- "wack-llm",
+ "wackcore-providers",
 ]
 
 [[package]]
@@ -7440,6 +7418,45 @@ name = "wackcode-helper"
 version = "3.3.0"
 dependencies = [
  "cef",
+]
+
+[[package]]
+name = "wackcore-agent"
+version = "0.1.0"
+source = "git+https://github.com/Intelios/WackCore?rev=938e4b703db7615cc064f9512cfc1f2fcb0e0571#938e4b703db7615cc064f9512cfc1f2fcb0e0571"
+dependencies = [
+ "wackcore-providers",
+]
+
+[[package]]
+name = "wackcore-catalog"
+version = "0.1.0"
+source = "git+https://github.com/Intelios/WackCore?rev=938e4b703db7615cc064f9512cfc1f2fcb0e0571#938e4b703db7615cc064f9512cfc1f2fcb0e0571"
+dependencies = [
+ "reqwest",
+ "serde",
+ "serde_json",
+ "url",
+ "wackcore-identity",
+]
+
+[[package]]
+name = "wackcore-identity"
+version = "0.1.0"
+source = "git+https://github.com/Intelios/WackCore?rev=938e4b703db7615cc064f9512cfc1f2fcb0e0571#938e4b703db7615cc064f9512cfc1f2fcb0e0571"
+
+[[package]]
+name = "wackcore-providers"
+version = "0.1.0"
+source = "git+https://github.com/Intelios/WackCore?rev=938e4b703db7615cc064f9512cfc1f2fcb0e0571#938e4b703db7615cc064f9512cfc1f2fcb0e0571"
+dependencies = [
+ "async-trait",
+ "futures",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "wackcore-identity",
 ]
 
 [[package]]
@@ -8344,6 +8361,7 @@ version = "3.3.0"
 dependencies = [
  "cef-dll-sys",
  "tempfile",
+ "wackcore-catalog",
 ]
 
 [[package]]

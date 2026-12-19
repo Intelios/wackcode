@@ -17,11 +17,10 @@ WackCode is a native macOS coding agent built in Rust and drawn with GPUI, with 
 - **`crates/wack-ui/`**: views, pane tree and layout solver, theme, typography. The only crate below `apps/` that may depend on GPUI.
 - **`crates/wack-core/`**: engine: projects, chats, settings, secrets, checkpoints, Git, PTYs, events.
 - **`crates/wack-agent/`**: turn loop, features (plan, questions, todos, sub-agents, team, suggestions, memory, skills), sessions, compaction.
-- **`crates/wack-llm/`**: provider wire formats, streaming events, usage, retries.
 - **`crates/wack-tools/`**: core file and shell tools.
 - **`crates/wack-web/`**, **`wack-browser/`**, **`wack-canvas/`**, **`wack-computer/`**, **`wack-mcp/`**: web fetch/search and public-address guard; CEF browser and browser tools; offline HTML canvases; macOS Accessibility computer use; MCP client.
-- **`crates/wack-catalog/`**: bundled and refreshable model metadata from models.dev (`cargo catalog`).
 - **`crates/wack-cli/`**: `wack`, the headless CLI (`cargo wack`).
+- **[WackCore](https://github.com/Intelios/WackCore)** (its own repository, pinned in `Cargo.toml`): `wack_llm` (provider wire formats, streaming events, usage, retries), `wack_catalog` (model metadata from models.dev) and `wackcore_agent` (when to compact, where to cut). Other apps use it too: change it there, then bump it here as its own task.
 
 | Touching… | Read first |
 |---|---|

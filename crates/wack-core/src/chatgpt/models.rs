@@ -112,7 +112,7 @@ impl AccountHandle {
         }
         let (status, value) = json_reply(reply).await.map_err(|e| e.message)?;
         if status != 200 {
-            return Err(wack_llm::plan_error(status, &value["error"]).message);
+            return Err(wack_llm::plan_error(crate::identity::app(), status, &value["error"]).message);
         }
         let catalog = catalog::load(&self.folder.join(catalog::FILE));
         parse(&value, &catalog, self.generation)

@@ -7,6 +7,8 @@ publish.workspace = true
 
 [dependencies]
 wack-llm.workspace = true
+# When to compact and where to cut; what a coding summary holds is ours (compaction.rs).
+wackcore-agent.workspace = true
 async-trait.workspace = true
 # Pictures: decoding, viewing copies, the base64 the providers take and the hash that names a saved original.
 base64 = "0.22"

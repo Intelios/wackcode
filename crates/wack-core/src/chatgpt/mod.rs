@@ -242,7 +242,7 @@ impl AccountHandle {
                         "ChatGPT did not recognize this registration. Reconnect it in Settings › Providers.".into(),
                     ));
                 }
-                _ => return Err(wack_llm::plan_error(status, &value["error"])),
+                _ => return Err(wack_llm::plan_error(crate::identity::app(), status, &value["error"])),
             }
         }
         let tokens = serde_json::from_value(value).map_err(|_| auth(SIGN_IN.into()))?;

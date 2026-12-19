@@ -8,7 +8,6 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
-wack-llm = { path = "crates/wack-llm" }
 wack-agent = { path = "crates/wack-agent" }
 wack-tools = { path = "crates/wack-tools" }
 wack-core = { path = "crates/wack-core" }
@@ -18,7 +17,14 @@ wack-mcp = { path = "crates/wack-mcp" }
 wack-browser = { path = "crates/wack-browser" }
 wack-canvas = { path = "crates/wack-canvas" }
 wack-computer = { path = "crates/wack-computer" }
-wack-catalog = { path = "crates/wack-catalog" }
+
+# The model engine and catalogue, shared with other apps (https://github.com/Intelios/WackCore).
+# They began here as crates/wack-llm and crates/wack-catalog and keep those names in the code.
+# Like GPUI, a change there reaches this app only when this is bumped, as its own task: the
+# recordings in WackCore hold what each request looks like, so read their diff first.
+wack-llm = { package = "wackcore-providers", path = "../WackCore/crates/wackcore-providers" }
+wack-catalog = { package = "wackcore-catalog", path = "../WackCore/crates/wackcore-catalog" }
+wackcore-agent = { path = "../WackCore/crates/wackcore-agent" }
 
 # GPUI comes from one pinned revision of zeronsh/zui, a standalone extraction of Zed's GPUI that
 # adds backdrop blur, edge fade and transparent-window support. All three crates must share the

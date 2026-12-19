@@ -26,6 +26,7 @@ pub mod computer;
 pub mod diagnostics;
 pub mod files;
 pub mod git;
+mod identity;
 pub mod mcp;
 pub mod memory;
 pub mod preview;

@@ -65,7 +65,7 @@ fn sources(profile_dir: &Path, flavour: Flavour) -> Result<Sources, String> {
         .ok_or("The CEF distribution was not found. Build once with `cargo build` so it downloads, and check CEF_PATH in .cargo/config.toml.")?;
     let mut notices = vec![
         // The model catalogue's snapshot is models.dev's data (MIT).
-        Notice::File { from: workspace_root().join("crates/wack-catalog/data/LICENSE.models.dev"), name: "LICENSE.models.dev" },
+        Notice::Text { name: "LICENSE.models.dev", contents: wack_catalog::DATA_LICENSE.into() },
     ];
     notices.extend(cef_notices(&cef, flavour)?);
     Ok(Sources {

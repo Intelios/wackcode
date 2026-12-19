@@ -39,7 +39,7 @@ use wack_llm::{Block, Message, Role, Usage};
 
 use crate::{
     commands::CommandUse,
-    compaction::{Summary, estimate_tokens},
+    compaction::{self, Summary, estimate_tokens},
 };
 
 const VERSION: u32 = 1;
@@ -640,12 +640,7 @@ impl Session {
     /// How much of the model's context the next request will use: the provider's last count plus
     /// an estimate of what was added since.
     pub fn context_tokens(&self) -> u64 {
-        match self.usage {
-            Some((usage, covered)) => {
-                usage.context_tokens() + usage.output + estimate_tokens(&self.messages[covered.min(self.messages.len())..])
-            }
-            None => estimate_tokens(&self.messages),
-        }
+        compaction::context_tokens(self.usage, &self.messages)
     }
 }
 

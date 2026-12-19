@@ -2319,7 +2319,7 @@ impl Store {
                 ));
             }
         };
-        HttpProvider::new(format, &base_url, key)
+        HttpProvider::new(crate::identity::app(), format, &base_url, key)
     }
 
     /// Where the refreshed model catalogue is kept (`catalog`).
@@ -2349,14 +2349,14 @@ impl Store {
             .filter(|address| matches!(address.scheme(), "http" | "https") && address.host_str().is_some())
             .ok_or("Enter the address of the API first, starting with https:// or http://.")?;
         if let Some(key) = typed_key.map(str::trim).filter(|key| !key.is_empty()) {
-            return HttpProvider::new(format, &base_url, key);
+            return HttpProvider::new(crate::identity::app(), format, &base_url, key);
         }
         let Some(saved) = editing.and_then(|id| self.state.connections.iter().find(|connection| connection.id == id)) else {
-            return HttpProvider::new(format, &base_url, "");
+            return HttpProvider::new(crate::identity::app(), format, &base_url, "");
         };
         if saved.chatgpt.is_some() { return Err("Use Refresh models on the ChatGPT connection.".into()); }
         if !self.has_key(&saved.id) && wack_llm::url::is_local_url(&base_url) {
-            return HttpProvider::new(format, &base_url, "");
+            return HttpProvider::new(crate::identity::app(), format, &base_url, "");
         }
         if !url::Url::parse(&saved.base_url).is_ok_and(|saved| saved.origin() == address.origin()) {
             return Err("Type the API key to fetch models from a new address, or save the connection first.".to_string());

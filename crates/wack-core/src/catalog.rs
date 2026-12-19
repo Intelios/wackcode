@@ -75,9 +75,9 @@ pub async fn refresh(path: PathBuf, current: Arc<Catalog>) -> Result<Refreshed, 
 /// [`refresh`] from another address, for tests.
 pub async fn refresh_from(url: &str, limits: Limits, path: PathBuf, current: Arc<Catalog>) -> Result<Refreshed, String> {
     let kept = |error: String| format!("{error} The catalogue from {} is still in use.", date(current.captured));
-    let body = wack_catalog::download(url, limits).await.map_err(kept)?;
+    let body = wack_catalog::download(crate::identity::app(), url, limits).await.map_err(kept)?;
     let captured = SystemTime::now().duration_since(UNIX_EPOCH).map(|since| since.as_millis() as u64).unwrap_or(0);
-    let catalog = wack_catalog::import(&body, captured).map_err(kept)?.catalog;
+    let catalog = wack_catalog::import(crate::identity::app(), &body, captured).map_err(kept)?.catalog;
     let temporary = path.with_extension("json.tmp");
     let failed = |error: std::io::Error| kept(format!("Could not save the new catalogue: {error}."));
     let started = std::time::Instant::now();

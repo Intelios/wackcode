@@ -48,10 +48,12 @@
 //!   how many characters have come: a count reads as work the model is doing.
 //! - Diffs, output and code are sheets: rounded, a hairline round the code's own ground. A
 //!   reply's code adds a head naming its language, with a copy button.
-//! - The reply is running text in the UI face, with code in mono.
+//! - The reply is running text in the UI face, with inline code in mono: identifiers and
+//!   expressions in the syntax keyword ink, source references (`file:line`) in the cooler title
+//!   ink at base weight.
 //!
-//! Everything sits on the stage's glass, so grounds are the theme's washes (`hover`, `border`),
-//! never solid fills that would cut a hole in the picture.
+//! Everything sits on the stage's glass; running text is ink alone, and the few grounds are the
+//! theme's washes, never solid fills that would cut a hole in the picture.
 //!
 //! Draws [`Item`]s, one at a time, so the chat can hand them to GPUI's virtual list. Building
 //! items from a conversation is `work.rs`; parsing replies is `markdown.rs`.
@@ -2269,42 +2271,61 @@ fn block_view(
     }
 }
 
+/// Whether an inline code span names a source location (`file:line` or `:line`): a colon followed
+/// directly by a digit, not part of a `::` path or a numeric pair like `12:30`.
+fn is_code_ref(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    for (index, &byte) in bytes.iter().enumerate() {
+        if byte != b':' {
+            continue;
+        }
+        let Some(&next) = bytes.get(index + 1) else { continue };
+        if !next.is_ascii_digit() {
+            continue;
+        }
+        let clean_prefix = index == 0 || (bytes[index - 1] != b':' && !bytes[index - 1].is_ascii_digit());
+        if clean_prefix {
+            return true;
+        }
+    }
+    false
+}
+
 /// Running text with bold, italic, inline code and links, wrapped as one run of text, in `kind`
-/// (the type of the block it is in) and `prose`'s inks. Inline code sits on a soft ground of its
-/// own (`grounds`). `fresh`: its tail is a streaming reply's newest words.
+/// (the type of the block it is in) and `prose`'s inks. Inline code has two inks: identifiers and
+/// expressions carry [`Theme::inline_code_ink`] at medium weight, while source references
+/// (`file:line`, `:line`) take the quieter [`Theme::inline_code_ref_ink`] at base weight. Neither
+/// sits on a ground. `fresh`: its tail is a streaming reply's newest words.
 #[allow(clippy::too_many_arguments)]
 fn rich(spans: &[Span], fresh: f32, kind: Type, prose: Prose, join: Join, theme: &Theme, handlers: &Handlers) -> AnyElement {
     let mut text = String::new();
     let mut runs = Vec::new();
     let mut links = Vec::new();
-    let mut code = Vec::new();
     let base = kind.style().weight;
     for span in spans {
         let start = text.len();
-        let grounded = span.code && !span.text.trim().is_empty();
-        // A thin space inside each end of a code span is its ground's padding.
-        if grounded {
-            text.push_str(crate::grounds::PAD);
-            text.push_str(&span.text);
-            text.push_str(crate::grounds::PAD);
-        } else {
-            text.push_str(&span.text);
-        }
+        text.push_str(&span.text);
+        let is_ref = span.code && is_code_ref(&span.text);
         let mut face = font(if span.code { MONO_FONT } else { kind.style().family });
-        face.weight = if span.bold { FontWeight(FontWeight::SEMIBOLD.0.max(base.0)) } else { base };
+        face.weight = if span.bold {
+            FontWeight(FontWeight::SEMIBOLD.0.max(base.0))
+        } else if span.code && !is_ref {
+            FontWeight(base.0.max(FontWeight::MEDIUM.0))
+        } else {
+            base
+        };
         if span.italic {
             face.style = FontStyle::Italic;
         }
         let colour: Hsla = if span.link.is_some() {
             theme.accent_text
-        } else if span.code || span.bold {
+        } else if span.code {
+            if is_ref { theme.inline_code_ref_ink } else { theme.inline_code_ink }
+        } else if span.bold {
             prose.strong
         } else {
             prose.ink
         };
-        if grounded {
-            code.push(crate::grounds::Ground { range: start..text.len(), colour: theme.hover, edge: Some(theme.border) });
-        }
         runs.push(TextRun {
             len: text.len() - start,
             font: face,
@@ -2323,7 +2344,6 @@ fn rich(spans: &[Span], fresh: f32, kind: Type, prose: Prose, join: Join, theme:
     let runs = if fresh > 0. { freshen(&text, runs, theme.accent_text, fresh) } else { runs };
     let shown = SharedString::from(text);
     let styled = StyledText::new(shown.clone()).with_runs(runs);
-    let size = kind.style().size;
     let mut selectable = SelectableText::styled(
         handlers.next_block(),
         handlers.scope,
@@ -2332,8 +2352,7 @@ fn rich(spans: &[Span], fresh: f32, kind: Type, prose: Prose, join: Join, theme:
         styled,
         join,
         theme.selection,
-    )
-    .with_grounds(code, size);
+    );
     if !links.is_empty() {
         selectable = selectable.with_links(links, handlers.open_link.clone());
     }
@@ -2348,14 +2367,17 @@ struct TableLayout {
     min_width: f32,
 }
 
+/// Estimated mono advance of inline code at `Type::Step` (14pt), with no pill padding.
+const CODE_CELL_ADVANCE: f32 = 8.4;
+
 /// Estimated single-line pixel width of a table cell's spans at `Type::Step` (14pt): monospace
-/// inline code is wider per glyph and carries pill padding.
+/// inline code is wider per glyph.
 fn cell_visual_width(spans: &[Span]) -> f32 {
     let mut width = 0.0_f32;
     for span in spans {
         let len = span.text.chars().count() as f32;
-        if span.code && !span.text.trim().is_empty() {
-            width += len * 9.2 + 20.0;
+        if span.code {
+            width += len * CODE_CELL_ADVANCE;
         } else if span.bold {
             width += len * 8.0;
         } else {
@@ -2370,11 +2392,9 @@ fn cell_visual_width(spans: &[Span]) -> f32 {
 fn cell_token_width(spans: &[Span]) -> f32 {
     let mut longest = 0.0_f32;
     for span in spans {
-        let grounded = span.code && !span.text.trim().is_empty();
-        let char_w = if grounded { 9.2 } else { 7.4 };
-        let pad = if grounded { 20.0 } else { 0.0 };
+        let char_w = if span.code { CODE_CELL_ADVANCE } else { 7.4 };
         for token in span.text.split_whitespace() {
-            let w = token.chars().count() as f32 * char_w + pad;
+            let w = token.chars().count() as f32 * char_w;
             longest = longest.max(w);
         }
     }
@@ -2678,6 +2698,16 @@ mod tests {
         assert_eq!(single_line(&plain), plain);
         let multiline: SharedString = "(async () => {\n  const seq = [];\r\n  window.addEventListener(\"…".into();
         assert_eq!(single_line(&multiline).as_ref(), "(async () => { const seq = []; window.addEventListener(\"…");
+    }
+
+    #[test]
+    fn source_refs_are_colon_numbered_code_spans() {
+        for text in ["human/turn.rs:212–220", "sword.rs:920", ":781", "emplacement.rs:1394,1399", "items/explosive.rs:9,1354–1356"] {
+            assert!(is_code_ref(text), "{text} is a source reference");
+        }
+        for text in ["World::can_turn", "std::mem::take", "LimbLife.bone: &'static str", "ignore: Option<BodyHandle>", "12:30", "{\"code\": 504}", "error.rs"] {
+            assert!(!is_code_ref(text), "{text} is not a source reference");
+        }
     }
 
     #[test]

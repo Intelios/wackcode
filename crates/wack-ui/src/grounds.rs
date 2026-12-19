@@ -1,7 +1,6 @@
-//! Rounded grounds under stretches of running text: inline code in a reply, an `@` mention in a
-//! message. GPUI's own run background is a hard rectangle the full height of the line; these are
-//! a soft pill a little taller than the letters, a little wider than the word, broken where the
-//! text wraps.
+//! Rounded grounds under an `@` mention in a message or the composer. GPUI's own run background
+//! is a hard rectangle the full height of the line; these are a soft pill a little taller than
+//! the letters, a little wider than the word, broken where the text wraps.
 //!
 //! The grounds are painted by a canvas laid under the text, after the text has been laid out, from
 //! the text's own layout ([`StyledText::layout`]), so they follow wrapping exactly. Pure geometry

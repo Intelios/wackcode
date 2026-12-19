@@ -683,6 +683,27 @@ pub fn finished_turn() -> Vec<Item> {
     items(&conversation, &["turn-1-fold", "turn-1", "edit-1"], START + 30_000)
 }
 
+/// A dense technical reply: identifiers, expressions and source references in inline code.
+const INLINE_CODE_REPLY: &str = r#"## `sg_world`
+
+- `World::can_turn` (`human/turn.rs:212–220`) — zero callers; `turn_round` / `turn_round_about` check inline.
+- `def::Side` + `PartDef.side` (`human/def.rs:68–74, 92, 112, 127`) — passed by every `HUMAN` row, never read anywhere (the `Side` in `sword.rs:920` and the HUD is unrelated). Delete enum, field, parameter, and the 9th data column.
+- `LimbLife.bone: &'static str` (`human/life.rs:199, 215, 222, 243–256`) — 14 bone-name strings threaded through `life()` and never read.
+- Sword clash dead logic (`human/fight/sword.rs:933–949, 970–1050, 1133–1147`) — `Outcome::Mutual` only occurs when `mutual` is true, so `if mutual` and `if mutual || def_sword` are always true; `(None, None)` arm unreachable; two identical `(Some(k), …)` arms collapsible. `aim_for` (`sword.rs:404`) ignores its `_facing` parameter (caller at `:781`).
+- Orphaned `pub` methods: `World::stimuli` (`stimuli.rs:65`), `PixelBody::stamped` (`pixels.rs:431`), `Stab::blade_body` (`items/stab.rs:173–176`), `World::rocket` (`items/rocket.rs:41–43`), `World::projectile` (`items/projectile.rs:75–77`), `Grid::chunk_colours` (`sg_grid/src/grid.rs:505–515`), `Grid::paint_disc` (`grid.rs:701–726`).
+- `Emplacement.wheel_joint` (`items/emplacement.rs:121–122`) — written, never read. `emplacement.rs:1394,1399` computes `sentry.overvolt` into a tuple then discards it.
+- `items/explosive.rs:9,1354–1356` — `#[allow(dead_code)] fn _remote_spec_used(_: RemoteSpec) {}` and its import exist only to silence a warning.
+- `blast.rs:116` `ignore: Option<BodyHandle>` is `None` at all three call sites, so the `Some` branch in `bullet.rs:234–244` is unreachable — delete the parameter/Option wrapper."#;
+
+pub fn inline_code_turn() -> Vec<Item> {
+    let mut conversation = Conversation::default();
+    conversation.send("Audit sg_world for dead code and unused fields.", START);
+    conversation.apply(&Event::Text(INLINE_CODE_REPLY.into()), START + 4_000);
+    conversation.apply(&Event::Reply { usage: None }, START + 6_000);
+    conversation.finish(&Ok(Outcome::Done), START + 8_000);
+    items(&conversation, &[], START + 9_000)
+}
+
 /// A live turn paused on an automatic retry after a gateway timeout: shows the prior read step,
 /// the inline retry banner (countdown, attempt count, progress hairline, Retry now), and the
 /// compact retry status on the composer tab.
@@ -718,8 +739,8 @@ pub fn failed_turn() -> Vec<Item> {
     items(&conversation, &[], START + 56_000)
 }
 
-/// A finished turn paired with a cross-block text selection spanning prose (including an inline
-/// code pill) into a syntax-highlighted code block, showing the highlight and floating Copy pill.
+/// A finished turn paired with a cross-block text selection spanning prose (including inline
+/// code) into a syntax-highlighted code block, showing the highlight and floating Copy pill.
 pub fn selection_turn() -> (Vec<Item>, crate::select::Selection) {
     let mut conversation = Conversation::default();
     conversation.send("Why did the retry loop stall after a 504 gateway timeout?", START);
@@ -742,8 +763,7 @@ pub fn selection_turn() -> (Vec<Item>, crate::select::Selection) {
 
     let rendered = items(&conversation, &[], START + 15_000);
     let reply_index = rendered.iter().position(|item| matches!(item, Item::Reply { .. })).unwrap_or(2);
-    let pad = crate::grounds::PAD;
-    let first_para_shown = format!("The stream parser checked {pad}err.type{pad} as a string, so OpenRouter's numeric {pad}{{\"code\": 504}}{pad} fell through to a fatal error instead of retrying:");
+    let first_para_shown = "The stream parser checked err.type as a string, so OpenRouter's numeric {\"code\": 504} fell through to a fatal error instead of retrying:";
     let start_offset = first_para_shown.find("OpenRouter's").unwrap_or(0);
     let end_offset = code.find("n.to_string()))").map(|i| i + "n.to_string()))".len()).unwrap_or(code.len());
     let selection = crate::select::Selection::fixture(

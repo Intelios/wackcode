@@ -202,6 +202,12 @@ pub struct Theme {
     pub code_title: Hsla,
     pub code_meta: Hsla,
     pub code_comment: Hsla,
+    /// Inline code signals (identifiers and expressions): the syntax keyword ink, or `text` on
+    /// Mono where the keyword has no hue and would sit below body ink.
+    pub inline_code_ink: Hsla,
+    /// Inline code source references (`file:line`, `:line`): the syntax title ink, moved if needed
+    /// so it reads on the window, cards and the chat bubble.
+    pub inline_code_ref_ink: Hsla,
 
     // Docks and the terminal.
     /// Behind the panes beside and below the transcript: a step back, like the sidebar, so the
@@ -429,6 +435,16 @@ impl Theme {
         } else {
             readable_on(Lch::new(0.42, text_chroma, accent.h), window, 4.5)
         };
+        let code_title = syntax(226., 0.06);
+        let code_grounds = [text_ground, window, surface(&ramp.surface).to_srgb(), surface(&ramp.hover).to_srgb()];
+        let readable_code = |mut colour: Lch| {
+            for ground in code_grounds {
+                colour = readable_on(colour, ground, 4.5);
+            }
+            colour
+        };
+        let inline_code_ink = if grey_accent { text_step(&ramp.text) } else { readable_code(code_keyword) };
+        let inline_code_ref_ink = readable_code(code_title);
 
         let hsla = |colour: Lch| to_hsla(colour.to_srgb());
         let fixed = meaning(dark);
@@ -524,9 +540,11 @@ impl Theme {
             code_keyword: hsla(code_keyword),
             code_string: hsla(syntax(64., 0.07)),
             code_number: hsla(syntax(320., 0.08)),
-            code_title: hsla(syntax(226., 0.06)),
+            code_title: hsla(code_title),
             code_meta: hsla(syntax(180., 0.05)),
             code_comment: hsla(neutral(&ramp.text_dim)),
+            inline_code_ink: hsla(inline_code_ink),
+            inline_code_ref_ink: hsla(inline_code_ref_ink),
             dock: hsla(surface(&ramp.sidebar)),
             terminal_text: hsla(neutral(&ramp.text_body)),
             ansi,
@@ -915,6 +933,27 @@ mod tests {
             }
             let on_accent = contrast(srgb(theme.on_accent), srgb(theme.accent));
             assert!(on_accent >= 4.5, "on_accent is {on_accent:.2} in {label}");
+        }
+    }
+
+    /// Inline code's two inks read on the window, cards and the chat bubble in every theme.
+    #[test]
+    fn inline_code_inks_read_on_every_ground() {
+        for theme in themes() {
+            for (name, ink) in [("signal", theme.inline_code_ink), ("ref", theme.inline_code_ref_ink)] {
+                for (ground_name, ground) in [("window", theme.window), ("surface", theme.surface), ("bubble", theme.hover)] {
+                    let ratio = contrast(srgb(ink), srgb(ground));
+                    assert!(ratio >= 4.5, "{name} inline code on {ground_name} is {ratio:.2} in {:?}", theme.input);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inline_code_signals_fall_back_to_text_on_mono() {
+        for appearance in [Appearance::Light, Appearance::Dark] {
+            let mono = Theme::derive(ThemeInput { appearance, theme: ThemeName::Mono, ground: None });
+            assert_eq!(mono.inline_code_ink, mono.text, "{appearance:?}");
         }
     }
 

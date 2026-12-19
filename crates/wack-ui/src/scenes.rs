@@ -537,6 +537,39 @@ pub fn all() -> Vec<Scene> {
             },
         },
         Scene {
+            name: "chat-inline-code",
+            description: "Dense inline code in a technical reply: identifiers and expressions in the theme's keyword ink, file:line references in the quieter title ink.",
+            size: size(px(1180.), px(1080.)),
+            build: |_, cx| chat_scene(fixtures::inline_code_turn(), cx),
+        },
+        Scene {
+            name: "chat-inline-code-backdrop",
+            description: "The dense two-ink inline code reply over a backdrop picture.",
+            size: size(px(1180.), px(1080.)),
+            build: |_, cx| {
+                let picture = over(fixtures::backdrop(wack_core::Texture::None), cx);
+                let items = fixtures::inline_code_turn();
+                let composer = fixtures::composer_after_turn(crate::composer::Input::Drawn {
+                    text: None,
+                    placeholder: crate::chat::FOLLOW_UP_PLACEHOLDER.into(),
+                });
+                cx.new(|_| {
+                    Shell::showing_tabs(
+                        fixtures::sidebar(Selected::Working),
+                        Screen::Chat {
+                            title: fixtures::WORKING_TITLE.into(),
+                            project: fixtures::project(),
+                            body: Body::Items(items),
+                            composer,
+                        },
+                        fixtures::strip(Some(fixtures::WORKING_TITLE)),
+                    )
+                    .with_backdrop(picture)
+                })
+                .into()
+            },
+        },
+        Scene {
             name: "chat-groups",
             description: "A finished turn as it reads: its work folded behind \"Worked for\" over the answer and its changes.",
             size: WINDOW,

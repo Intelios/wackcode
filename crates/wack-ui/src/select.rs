@@ -638,7 +638,7 @@ impl SelectableText {
         }
     }
 
-    /// Rounded pills painted beneath stretches of text (inline code, `@` mentions).
+    /// Rounded pills painted beneath stretches of text (`@` mentions).
     pub fn with_grounds(mut self, grounds: Vec<Ground>, font_size: f32) -> Self {
         self.grounds = grounds;
         self.font_size = font_size;
@@ -751,7 +751,7 @@ impl Element for SelectableText {
             );
         }
 
-        // 2. Inline code / @mention grounds beneath selection & text.
+        // 2. `@` mention grounds beneath selection & text.
         if !self.grounds.is_empty() {
             let line_height = f32::from(layout.line_height());
             let left = f32::from(layout.bounds().left());

@@ -1227,6 +1227,47 @@ pub fn all() -> Vec<Scene> {
             build: |_, cx| command_scene(true, cx),
         },
         Scene {
+            name: "composer-autocomplete",
+            description: "Suggested follow-up, partially typed, accepted and dismissed.",
+            size: size(px(680.), px(710.)),
+            build: |_, cx| {
+                let suggestion = "Let's run the tests";
+                let mut composer = |draft: &'static str, visible: bool| {
+                    let field = cx.new(|cx| {
+                        let mut field = TextField::new(Type::Body, crate::chat::FOLLOW_UP_PLACEHOLDER, cx).multiline(10);
+                        field.set_text(draft, cx);
+                        if visible {
+                            field.suggest(suggestion.into(), cx);
+                        }
+                        field
+                    });
+                    fixtures::composer_after_turn(Input::Field(field))
+                };
+                let rows = vec![
+                    ("Suggested follow-up", composer("", true)),
+                    ("Matching prefix", composer("Let", true)),
+                    ("Accepted draft", composer(suggestion, false)),
+                    ("Dismissed", composer("", false)),
+                ];
+                cx.new(|_| ComposerSheet { rows }).into()
+            },
+        },
+        Scene {
+            name: "composer-autocomplete-backdrop",
+            description: "A matching follow-up wraps over an image backdrop.",
+            size: WINDOW,
+            build: |_, cx| {
+                let field = cx.new(|cx| {
+                    let mut field = TextField::new(Type::Body, crate::chat::FOLLOW_UP_PLACEHOLDER, cx).multiline(10);
+                    field.set_text("Let's", cx);
+                    field.suggest("Let's run the tests and double-check the timeout behavior when two requests finish at the same time.".into(), cx);
+                    field
+                });
+                let picture = over(fixtures::backdrop(wack_core::Texture::None), cx);
+                working_scene(fixtures::finished_turn(), fixtures::composer_after_turn(Input::Field(field)), Some(picture), cx)
+            },
+        },
+        Scene {
             name: "composer-modes",
             description: "The composer in Build, Plan and Ultra Plan, with Ultra effort, and locked by a run.",
             size: size(px(760.), px(700.)),
@@ -1806,8 +1847,8 @@ pub fn all() -> Vec<Scene> {
         },
         Scene {
             name: "settings-subagents-helpers",
-            description: "Settings › Sub-agents, whole: Automatic titles on, and Step summaries off with its model list open.",
-            size: size(px(1180.), px(2300.)),
+            description: "Settings › Sub-agents, whole: Automatic titles and personalized autocomplete on. Step summaries off with its model list open.",
+            size: size(px(1180.), px(2070.)),
             build: |_, cx| subagents_scene(SubagentsScene::Helpers, None, cx),
         },
         Scene {
@@ -4243,6 +4284,9 @@ fn subagents_scene(scene: SubagentsScene, backdrop: Option<crate::backdrop::Pict
     };
     let chosen = wack_core::AutoTitleConfig { enabled: true, connection: Some(connections[0].id.clone()), model: connections[0].models.last().map(|model| model.id.clone()) };
     let titles = crate::titles_card::TitlesData::new(crate::titles_card::Helper::Titles, &chosen, &connections, true, false, None);
+    let autocomplete = crate::titles_card::TitlesData::new(
+        crate::titles_card::Helper::Autocomplete { personalize: true }, &chosen, &connections, true, false, None,
+    );
     let summaries = crate::titles_card::TitlesData::new(crate::titles_card::Helper::Summaries, &wack_core::AutoTitleConfig { enabled: false, ..chosen }, &connections, true, scene == SubagentsScene::Helpers, None);
     let form = ProviderForm::new(cx);
     let data = SettingsData {
@@ -4254,7 +4298,7 @@ fn subagents_scene(scene: SubagentsScene, backdrop: Option<crate::backdrop::Pict
         memory: Default::default(),
         skills: Default::default(),
         commands: Default::default(),
-        subagents: state.data(&config, &connections, true, (titles, summaries), cx),
+        subagents: state.data(&config, &connections, true, (titles, summaries, autocomplete), cx),
         git: Default::default(),
         integrations: Default::default(),
         web: Default::default(),

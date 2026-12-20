@@ -41,8 +41,8 @@ const MAX_COUNT: u64 = 9_007_199_254_740_991;
 
 /// Every purpose the contract names. A record with any other is dropped, so each
 /// `wack_agent::Purpose` must be here (a test checks).
-const PURPOSES: [&str; 8] =
-    ["chat", "subagent", "title", "compaction", "branch_summary", "goal_verification", "commit_message", "step_summary"];
+const PURPOSES: [&str; 10] =
+    ["chat", "subagent", "title", "compaction", "branch_summary", "goal_verification", "commit_message", "step_summary", "autocomplete", "autocomplete_profile"];
 const OUTCOMES: [&str; 3] = ["completed", "failed", "cancelled"];
 const MODES: [&str; 2] = ["code", "chat"];
 

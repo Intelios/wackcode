@@ -636,6 +636,26 @@ impl Conversation {
         })
     }
 
+    /// Only prompt/turn pairs carry a user's intent. Wakes, work and app notes are separate.
+    pub fn autocomplete_context(&self) -> Option<wack_core::autocomplete::Context> {
+        let mut context = wack_core::autocomplete::Context::default();
+        let mut latest = true;
+        for pair in self.entries.windows(2).rev() {
+            let [Entry::Prompt { text, command, .. }, Entry::Turn(turn)] = pair else { continue };
+            let complete = matches!(turn.end, Some(TurnEnd::Done)) && !turn.live;
+            let reply = if complete { turn.reply.trim() } else { "" };
+            if latest && reply.is_empty() {
+                return None;
+            }
+            latest = false;
+            let typed = command.as_ref().map(CommandUse::line);
+            if !context.push(typed.as_deref().unwrap_or(text), reply) {
+                break;
+            }
+        }
+        (!latest).then_some(context)
+    }
+
     /// The transcript of a saved chat.
     pub fn from_history(history: &[HistoryEntry]) -> Self {
         let mut conversation = Self::default();
@@ -1594,6 +1614,9 @@ mod tests {
         assert_eq!(turn.reply, "Done.");
         assert_eq!((turn.started, turn.ended), (Some(1_000), Some(9_000)));
         assert_eq!(turn.usage.output, 10);
+        let request = conversation.autocomplete_context().unwrap().request(&wack_core::Model::new("test", None), None);
+        let data: Value = serde_json::from_str(&request.model_request.messages[0].text()).unwrap();
+        assert_eq!(data["exchanges"], json!([{"user": "fix it", "reply": "Done."}]));
         assert_eq!(turn.end, Some(TurnEnd::Done));
         assert!(!turn.live);
     }
@@ -1720,6 +1743,9 @@ mod tests {
             HistoryEntry::Compacted { summary: summary.clone(), tokens_before: Some(14_000), tokens_after: Some(4_000) },
         ];
         let replayed = Conversation::from_history(&history);
+        let request = replayed.autocomplete_context().unwrap().request(&wack_core::Model::new("test", None), None);
+        let data: Value = serde_json::from_str(&request.model_request.messages[0].text()).unwrap();
+        assert_eq!(data["exchanges"], json!([{"user": "Fix it", "reply": "Fixed the retry loop."}]));
 
         let mut live = Conversation::default();
         live.send("Fix it", 1_000);
@@ -1778,8 +1804,14 @@ mod tests {
     fn a_command_replays_as_typed() {
         let command = CommandUse { name: "pdf".into(), args: "form.pdf".into(), kind: wack_core::skills::Kind::Skill };
         let history = vec![HistoryEntry::Message { message: Message::user("<skill name=\"pdf\">…</skill>\n\nform.pdf"), usage: None, at: Some(1), command: Some(command.clone()), thought_ms: None }];
-        let conversation = Conversation::from_history(&history);
+        let mut conversation = Conversation::from_history(&history);
         assert!(matches!(&conversation.entries[0], Entry::Prompt { text, command: Some(used), .. } if text.starts_with("<skill") && *used == command));
+        conversation.send("Continue", 2);
+        conversation.apply(&Event::Text("Ready".into()), 3);
+        conversation.finish(&Ok(Outcome::Done), 4);
+        let request = conversation.autocomplete_context().unwrap().request(&wack_core::Model::new("test", None), None);
+        let data = request.model_request.messages[0].text();
+        assert!(data.contains("/pdf form.pdf") && !data.contains("<skill"));
     }
 
     fn noted(tag: &str, text: &str) -> HistoryEntry {
@@ -1895,6 +1927,22 @@ mod tests {
         live.apply(&Event::Noted { tag: "mcp:mcp-1:0000000000000003".into(), text: failed.into() }, 3);
         live.apply(&Event::Text("Again.".into()), 4);
         assert_eq!(live.last_turn().unwrap().notices, [failed]);
+    }
+
+    #[test]
+    fn autocomplete_excludes_attachments_and_incomplete_turns() {
+        let files = vec![crate::attachments::FileAttachment::file("notes.md", "private text")];
+        let mut conversation = Conversation::default();
+        conversation.send(&crate::attachments::compose("Check this", &files), 1);
+        conversation.apply(&Event::Text("All done".into()), 2);
+        assert!(conversation.autocomplete_context().is_none());
+        conversation.finish(&Ok(Outcome::Done), 3);
+        let request = conversation.autocomplete_context().unwrap().request(&wack_core::Model::new("test", None), None);
+        assert!(!request.model_request.messages[0].text().contains("private"));
+        conversation.send("keep going", 4);
+        conversation.apply(&Event::Text("Partial".into()), 5);
+        conversation.finish(&Ok(Outcome::Stopped), 6);
+        assert!(conversation.autocomplete_context().is_none());
     }
 
     #[test]

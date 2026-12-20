@@ -209,8 +209,8 @@ pub struct SubagentsState {
 }
 
 impl SubagentsState {
-    pub fn data(&self, config: &AgentsConfig, connections: &[Connection], show_logos: bool, helpers: (TitlesData, TitlesData), cx: &App) -> SubagentsData {
-        let (titles, summaries) = helpers;
+    pub fn data(&self, config: &AgentsConfig, connections: &[Connection], show_logos: bool, helpers: (TitlesData, TitlesData, TitlesData), cx: &App) -> SubagentsData {
+        let (titles, summaries, autocomplete) = helpers;
         let models: Vec<TitleModel> = connections
             .iter()
             .filter(|connection| connection.usable())
@@ -252,6 +252,7 @@ impl SubagentsState {
             helper_open: self.helper_open,
             titles,
             summaries,
+            autocomplete,
             entries: self.entries.clone(),
             problems: self.problems.clone(),
             folder: self.folder.clone(),
@@ -282,6 +283,7 @@ pub struct SubagentsData {
     pub team_open: bool,
     pub titles: TitlesData,
     pub summaries: TitlesData,
+    pub autocomplete: TitlesData,
     pub entries: Vec<AgentEntry>,
     pub problems: Vec<Problem>,
     pub folder: PathBuf,
@@ -311,6 +313,7 @@ pub fn page(data: SubagentsData, theme: &Theme) -> AnyElement {
         .child(folders_card(&data, theme))
         .child(crate::titles_card::card_view(data.titles, theme))
         .child(crate::titles_card::card_view(data.summaries, theme))
+        .child(crate::titles_card::card_view(data.autocomplete, theme))
         .into_any_element()
 }
 

@@ -1801,7 +1801,7 @@ fn chatgpt_card(editor: &ProviderEditor, plan: &wack_core::chatgpt::Config, them
             }
             Status::Connected => "Eligible requests use your ChatGPT plan or credits. Manage your limits in ChatGPT settings.",
             Status::Confirm => {
-                "Enable your ChatGPT plan or credits for WackCode, including background tasks. When selected, this connection can run agents, generate titles and step summaries, and resume chats when tasks finish. You can switch it off at any time."
+                "Enable your ChatGPT plan or credits for WackCode, including background tasks. When selected, this connection can run agents, generate titles, step summaries, autocomplete suggestions and writing profiles from earlier messages, and resume chats when tasks finish. You can switch it off at any time."
             }
             Status::Permission => "You’re signed in. Allow plan usage in ChatGPT to use models, or choose a separate API key connection.",
             Status::SignedOut => "Sign in again to use this account. Your chats and model preferences are saved.",

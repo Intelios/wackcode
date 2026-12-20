@@ -13,6 +13,7 @@
 //!   last one was left. The sidebar's side and the project last worked in are saved, and a
 //!   chat's pane layout shortly after it changes (a drag changes it on every frame).
 
+mod autocomplete;
 mod chatgpt;
 
 use std::{
@@ -307,6 +308,9 @@ pub struct AppState {
     /// Settings › Sub-agents › Step summaries: the model list is open, and what went wrong.
     pub summary_models_open: bool,
     pub summary_error: Option<SharedString>,
+    pub autocomplete_models_open: bool,
+    pub autocomplete_error: Option<SharedString>,
+    profiles: autocomplete::Profiles,
     /// Chats already told this session that step summaries' model can't be used: told once.
     summary_warned: HashSet<String>,
     /// The chat being renamed in place, if any.
@@ -557,6 +561,7 @@ impl AppState {
         // On the main thread: it reads the keyboard layout.
         let computer = wack_computer::computer::Computer::native(store.computer_config().settings());
         let mut app = Self {
+            profiles: autocomplete::Profiles::load(&store),
             store,
             before_settings: selection.clone(),
             selection: Selection::Welcome,
@@ -642,6 +647,8 @@ impl AppState {
             title_models_open: false,
             title_error: None,
             summary_models_open: false,
+            autocomplete_models_open: false,
+            autocomplete_error: None,
             summary_error: None,
             summary_warned: HashSet::new(),
             renaming: None,
@@ -2252,6 +2259,7 @@ impl AppState {
             self.workspace_files.remove(&path);
         }
         for chat in chats {
+            self.forget_profile_source(&chat, cx);
             self.drop_session(&chat);
         }
         self.open_projects.remove(id);
@@ -2270,6 +2278,7 @@ impl AppState {
     pub fn delete_chat(&mut self, id: &str, cx: &mut Context<Self>) {
         let project = self.store.chat(id).and_then(|chat| chat.project.clone());
         let chat_area = self.store.chat(id).is_some_and(Chat::is_chat_area);
+        self.forget_profile_source(id, cx);
         self.drop_session(id);
         if let Err(message) = self.store.delete_chat(id) {
             self.notice = Some(message.into());
@@ -2354,6 +2363,7 @@ impl AppState {
             cx.notify();
             return;
         }
+        self.forget_profile_source(id, cx);
         self.stop(id, cx);
         if let Some(tasks) = self.chat_tasks.get(id).cloned() {
             std::thread::spawn(move || tasks.terminate_all());
@@ -2768,6 +2778,7 @@ impl AppState {
             Some(chat) => {
                 if let Some(session) = self.sessions.get(chat) {
                     session.update(cx, |session, cx| {
+                        session.composer.update(cx, TextField::invalidate_suggestion);
                         session.attachments = attachments;
                         cx.notify();
                     });
@@ -2856,6 +2867,7 @@ impl AppState {
             Some(chat) => {
                 if let Some(session) = self.sessions.get(chat) {
                     session.update(cx, |session, cx| {
+                        session.composer.update(cx, TextField::invalidate_suggestion);
                         session.files = files;
                         cx.notify();
                     });
@@ -3905,6 +3917,9 @@ impl AppState {
 
     /// Brings every open chat's suggestion cards in line with the store's connections and models.
     fn sync_suggestion_views(&self, cx: &mut Context<Self>) {
+        if self.store.autocomplete().helper.enabled {
+            self.clear_completions(cx);
+        }
         for (id, session) in &self.sessions {
             if let Some(chat) = self.store.chat(id) {
                 let view = self.suggestion_view(chat);
@@ -4348,7 +4363,12 @@ impl AppState {
             cx.subscribe(&session, {
                 let id = id.clone();
                 move |app, _, event: &ChatEvent, cx| match event {
-                    ChatEvent::Finished(result) => app.finished(&id, result, cx),
+                    ChatEvent::Finished(result, prompts) => {
+                        app.finished(&id, result, cx);
+                        if *prompts > 0 {
+                            app.after_prompt(&id, *prompts, matches!(result, Ok(Outcome::Done)), cx);
+                        }
+                    }
                     ChatEvent::LayoutChanged => app.layout_changed(&id, cx),
                     ChatEvent::ModeChanged(mode) => app.set_chat_mode(&id, *mode, cx),
                     ChatEvent::TasksNews | ChatEvent::AgentsNews => app.wake(&id, cx),
@@ -5900,6 +5920,7 @@ impl AppState {
                 card.working = true;
                 card.error = None;
             }
+            session.composer.update(cx, TextField::invalidate_suggestion);
             session.rewinding = true;
             cx.notify();
         });
@@ -5935,6 +5956,7 @@ impl AppState {
                 return;
             }
         };
+        self.forget_profile_source(chat, cx);
         // The message as it was, read before the conversation is read again without it.
         let prompt = session.read(cx).sent_prompt(number);
         let job = session.update(cx, |session, cx| {
@@ -6029,6 +6051,7 @@ impl AppState {
             return;
         }
         session.update(cx, |session, cx| {
+            session.composer.update(cx, TextField::invalidate_suggestion);
             session.rewinding = true;
             cx.notify();
         });

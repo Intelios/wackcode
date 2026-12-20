@@ -308,6 +308,9 @@ actions!(
         ToggleStepSummaries,
         /// Settings › Sub-agents › Step summaries: opens or closes the model list.
         ToggleSummaryModels,
+        ToggleAutocomplete,
+        ToggleAutocompleteModels,
+        TogglePersonalization,
         /// Settings › Prompts: saves the prompt in the editor.
         SavePrompt,
         /// Settings › Prompts: back to the prompts list, forgetting unsaved edits.
@@ -394,6 +397,13 @@ pub struct ChooseTitleModel {
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = wackcode, no_json)]
 pub struct ChooseSummaryModel {
+    pub connection: String,
+    pub model: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = wackcode, no_json)]
+pub struct ChooseAutocompleteModel {
     pub connection: String,
     pub model: String,
 }

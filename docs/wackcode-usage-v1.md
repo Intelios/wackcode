@@ -15,7 +15,10 @@ scratchpad as `workspace`). Readers treat an absent `mode` as `code`.
 
 Purposes: `chat`, `subagent`, `title`, `compaction`, `branch_summary`, `goal_verification`,
 `commit_message`, `step_summary` (a settled group of steps' one-line label, from its own small
-model). Outcomes: `completed`, `failed`, `cancelled`. Sub-agent identity is
+model), `autocomplete` (one suggested follow-up) and `autocomplete_profile` (one writing
+profile generation or refresh). A profile can span chats within one area. Attribute its single
+record to the chat with the newest sampled message, including that chat’s project and mode.
+No message or profile text enters the ledger. Outcomes: `completed`, `failed`, `cancelled`. Sub-agent identity is
 independent of purpose: a child's compaction still belongs to that child and parent chat.
 
 `tokens` contains nonnegative integers `input`, `output`, `cache_read`, `cache_write`.

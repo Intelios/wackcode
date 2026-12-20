@@ -466,6 +466,8 @@ struct State {
     /// Settings › Sub-agents › Step summaries.
     #[serde(default)]
     step_summary: crate::step_summary::StepSummaryConfig,
+    #[serde(default)]
+    autocomplete: crate::autocomplete::Config,
     /// Settings › Skills' and Settings › Commands' switches.
     #[serde(default)]
     skills: crate::skills::SkillsConfig,
@@ -1876,6 +1878,26 @@ impl Store {
         self.helper_setup(&self.state.auto_title, "automatic titles")
     }
 
+    pub fn autocomplete(&self) -> &crate::autocomplete::Config {
+        &self.state.autocomplete
+    }
+
+    pub fn set_autocomplete(&mut self, config: crate::autocomplete::Config) -> Result<(), String> {
+        if config.helper.enabled && config.helper != self.state.autocomplete.helper {
+            self.helper_model(&config.helper, "autocomplete")?;
+        }
+        let old = std::mem::replace(&mut self.state.autocomplete, config);
+        if let Err(error) = self.save() {
+            self.state.autocomplete = old;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn autocomplete_setup(&self) -> Option<Result<(HttpProvider, Connection, Model), String>> {
+        self.helper_setup(&self.state.autocomplete.helper, "autocomplete")
+    }
+
     /// Settings › Sub-agents › Step summaries, as saved.
     pub fn step_summary(&self) -> &crate::step_summary::StepSummaryConfig {
         &self.state.step_summary
@@ -3257,6 +3279,30 @@ mod tests {
         let off = AutoTitleConfig { enabled: false, ..chosen };
         store.set_auto_title(off).unwrap();
         assert!(store.title_setup().is_none());
+    }
+
+    #[test]
+    fn autocomplete_requires_its_own_model_and_remembers_both_switches() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut store = Store::open(folder.path()).unwrap();
+        let mut config = store.autocomplete().clone();
+        assert!(config.personalize && !config.profiles_enabled());
+        assert!(store.autocomplete_setup().is_none());
+        config.helper.enabled = true;
+        assert!(store.set_autocomplete(config.clone()).is_err());
+        let connection = store.add_connection(new("Small"), "key").unwrap();
+        config.helper.connection = Some(connection.id.clone());
+        config.helper.model = Some(connection.models[0].id.clone());
+        config.personalize = false;
+        store.set_autocomplete(config.clone()).unwrap();
+        assert!(store.autocomplete_setup().unwrap().is_ok());
+        assert!(store.summary_setup().is_none() && store.title_setup().is_none());
+        assert_eq!(Store::open(folder.path()).unwrap().autocomplete(), &config);
+        store.set_connection_enabled(&connection.id, false).unwrap();
+        assert!(store.autocomplete_setup().unwrap().is_err());
+        config.helper.enabled = false;
+        store.set_autocomplete(config).unwrap();
+        assert!(store.autocomplete_setup().is_none());
     }
 
     #[test]

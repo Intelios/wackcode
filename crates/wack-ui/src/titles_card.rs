@@ -1,18 +1,15 @@
-//! Settings › Sub-agents › Automatic titles and Step summaries: version 2's auto-title card, and
-//! its twin for the labels of settled steps, beside the helper model (all small requests a chat
-//! makes beside its own). One card, worded for its [`Helper`].
+//! Settings › Sub-agents › Automatic titles, Step summaries and Autocomplete.
+//! One small-model picker, worded for its [`Helper`].
 //!
 //! The model is picked from a list that opens inside the card, one row per model of each
 //! connection that is on; the switch cannot go on until one is picked. The engine checks the
-//! choice again when the switch goes on (`Store::set_auto_title`, `Store::set_step_summary`), and
-//! each request checks it once more, so a model removed later only costs a note in the chat's
-//! transcript.
+//! choice again when the switch goes on and before each request.
 
 use gpui::{SharedString, div, prelude::*, px};
 use wack_core::{AutoTitleConfig, Connection};
 
 use crate::{
-    actions::{ChooseSummaryModel, ChooseTitleModel, ToggleAutoTitles, ToggleStepSummaries, ToggleSummaryModels, ToggleTitleModels},
+    actions::{ChooseAutocompleteModel, ToggleAutocomplete, ToggleAutocompleteModels, TogglePersonalization, ChooseSummaryModel, ChooseTitleModel, ToggleAutoTitles, ToggleStepSummaries, ToggleSummaryModels, ToggleTitleModels},
     brand::{self, Brand},
     icon::Icon,
     settings_kit::{card, model_pill, row},
@@ -40,6 +37,7 @@ pub enum Helper {
     Titles,
     /// Step summaries: names each settled group of steps.
     Summaries,
+    Autocomplete { personalize: bool },
 }
 
 /// A card's words and the automation socket's names for its parts.
@@ -71,6 +69,18 @@ impl Helper {
                 rows: ["title-model-0", "title-model-1", "title-model-2", "title-model-3", "title-model-4", "title-model-5"],
                 more: "title-model-more",
             },
+            Helper::Autocomplete { .. } => Words {
+                card: "Autocomplete",
+                note: "Press Tab to accept a suggested follow-up",
+                model: "Autocomplete model",
+                about: "After a reply, this provider receives recent messages and final replies in one request, even in background chats.",
+                switch: "Enable autocomplete",
+                first: "Choose an autocomplete model first",
+                switch_tag: "autocomplete",
+                model_tag: "autocomplete-model",
+                rows: ["autocomplete-0", "autocomplete-1", "autocomplete-2", "autocomplete-3", "autocomplete-4", "autocomplete-5"],
+                more: "autocomplete-more",
+            },
             Helper::Summaries => Words {
                 card: "Step summaries",
                 note: "One small request as each group of steps settles",
@@ -90,6 +100,7 @@ impl Helper {
         match self {
             Helper::Titles => Box::new(ToggleAutoTitles),
             Helper::Summaries => Box::new(ToggleStepSummaries),
+            Helper::Autocomplete { .. } => Box::new(ToggleAutocomplete),
         }
     }
 
@@ -97,6 +108,7 @@ impl Helper {
         match self {
             Helper::Titles => Box::new(ToggleTitleModels),
             Helper::Summaries => Box::new(ToggleSummaryModels),
+            Helper::Autocomplete { .. } => Box::new(ToggleAutocompleteModels),
         }
     }
 
@@ -104,6 +116,7 @@ impl Helper {
         match self {
             Helper::Titles => Box::new(ChooseTitleModel { connection, model }),
             Helper::Summaries => Box::new(ChooseSummaryModel { connection, model }),
+            Helper::Autocomplete { .. } => Box::new(ChooseAutocompleteModel { connection, model }),
         }
     }
 }
@@ -177,6 +190,15 @@ pub fn card_view(data: TitlesData, theme: &Theme) -> impl IntoElement {
         .child(row(words.model, Some(words.about)).first().control(picker).view(theme))
         .children(list)
         .child(row(words.switch, None).control(toggle).view(theme))
+        .map(|card| match data.helper {
+            Helper::Autocomplete { personalize } => card.child(
+                row("Personalize suggestions", Some("When enabled, the provider receives up to 50 of your messages across projects and 50 from Chat in separate requests. Each profile refreshes every 10 new messages. Turn off to clear both profiles and use only this chat."))
+                    .control(div().id("autocomplete-personalize").cursor_pointer()
+                        .on_click(send(Box::new(TogglePersonalization))).child(switch(personalize, theme)).tag("autocomplete-personalize"))
+                    .view(theme)
+            ),
+            _ => card,
+        })
         .when_some(data.error, |card, error| {
             card.child(div().px(px(18.)).pb(px(14.)).typography(Type::Ui).text_color(theme.danger).child(error))
         })

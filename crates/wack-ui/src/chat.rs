@@ -82,7 +82,7 @@ impl ChangeCount {
 #[derive(Clone, Debug)]
 pub enum ChatEvent {
     /// A run ended, with how.
-    Finished(Result<Outcome, String>),
+    Finished(Result<Outcome, String>, usize),
     /// The panes moved, opened or closed: worth saving.
     LayoutChanged,
     /// The mode in force changed without the user: the agent entered Plan, or a plan was
@@ -304,6 +304,8 @@ impl Asking {
 
 struct Running {
     number: u64,
+    /// Prompts delivered in this run, including steering. A wake or compaction starts at zero.
+    prompts: usize,
     control: Control,
     compacting: bool,
     events: Task<()>,
@@ -578,6 +580,8 @@ impl ChatSession {
             Job::Resume => self.conversation.entries.len().saturating_sub(1),
             _ => self.conversation.entries.len(),
         };
+        self.composer.update(cx, TextField::invalidate_suggestion);
+        let prompts = usize::from(matches!(job, Job::Prompt(_) | Job::Command { .. } | Job::Attached { .. }));
         let compacting = matches!(job, Job::Compact(_));
         let wake = matches!(job, Job::Wake);
         let started_before = self.conversation.started.len();
@@ -662,7 +666,7 @@ impl ChatSession {
                 }
             }
         });
-        self.run = Some(Running { number, control, compacting, events, _tick: tick });
+        self.run = Some(Running { number, prompts, control, compacting, events, _tick: tick });
         // From the turn before the message, which folds now it has been answered.
         let answered = self.conversation.entries[..from.min(self.conversation.entries.len())].iter().rposition(|entry| matches!(entry, Entry::Turn(_)));
         self.refresh_from(answered.unwrap_or(from).min(from.saturating_sub(1)));
@@ -1204,7 +1208,12 @@ impl ChatSession {
                             asking = true;
                         }
                         // Everything waiting is delivered together.
-                        Event::Steered(_) => self.steering.clear(),
+                        Event::Steered(_) => {
+                            self.steering.clear();
+                            if let Some(run) = &mut self.run {
+                                run.prompts += 1;
+                            }
+                        }
                         Event::State { key, value } if key.starts_with(wack_core::agents::swarm::PREFIX) => {
                             if let Some(index) = self.conversation.entries.iter().rposition(|entry| matches!(entry, Entry::Prompt { command: Some(c), .. } if c.is_swarm())) {
                                 from = from.min(index);
@@ -1242,12 +1251,13 @@ impl ChatSession {
                     }
                     // Its event task is the caller: let it finish on its own rather than drop it
                     // mid-poll.
-                    if let Some(run) = self.run.take() {
+                    let prompts = self.run.take().map_or(0, |run| {
                         run.events.detach();
-                    }
+                        run.prompts
+                    });
                     self.close_question(cx);
                     refresh_changes = true;
-                    finished = Some(result);
+                    finished = Some((result, prompts));
                 }
             }
         }
@@ -1293,10 +1303,23 @@ impl ChatSession {
         if new_proposal {
             cx.emit(ChatEvent::PlanProposed);
         }
-        if let Some(result) = finished {
-            cx.emit(ChatEvent::Finished(result));
+        if let Some((result, prompts)) = finished {
+            cx.emit(ChatEvent::Finished(result, prompts));
         }
         cx.notify();
+    }
+
+    /// The field's revision also changes for invalidating events with no visible text change.
+    pub fn autocomplete_revision(&self, cx: &gpui::App) -> Option<u64> {
+        let field = self.composer.read(cx);
+        (!self.running() && !self.rewinding && self.editing.is_none() && self.rewind_card.is_none()
+            && self.queue.is_empty() && self.asking.is_none() && self.awaiting_plan().is_none()
+            && self.attachments.is_empty() && self.files.is_empty() && self.comment_drafts.is_empty()
+            && field.text().is_empty()).then(|| field.revision())
+    }
+
+    pub fn autocomplete_context(&self) -> Option<wack_core::autocomplete::Context> {
+        self.conversation.autocomplete_context()
     }
 
     /// The latest turn, and the user's message it answers.
@@ -1884,6 +1907,9 @@ fn watch_canvases(canvases: &wack_canvas::Canvases, cx: &mut Context<ChatSession
                     chat.panes.refresh_canvas(cx);
                 }
                 chat.comment_drafts = chat.canvases.drafts();
+                if !chat.comment_drafts.is_empty() {
+                    chat.composer.update(cx, TextField::invalidate_suggestion);
+                }
                 chat.canvas_faces.clear();
                 chat.fill_canvas_cards(0);
                 cx.notify();

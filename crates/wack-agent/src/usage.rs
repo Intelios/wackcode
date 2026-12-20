@@ -26,11 +26,13 @@ pub enum Purpose {
     Title,
     /// A settled group of steps' one-line label, written by its own small model.
     StepSummary,
+    Autocomplete,
+    AutocompleteProfile,
 }
 
 impl Purpose {
     /// Every purpose, for checking each against the ledger's contract.
-    pub const ALL: [Purpose; 5] = [Purpose::Chat, Purpose::Subagent, Purpose::Compaction, Purpose::Title, Purpose::StepSummary];
+    pub const ALL: [Purpose; 7] = [Purpose::Chat, Purpose::Subagent, Purpose::Compaction, Purpose::Title, Purpose::StepSummary, Purpose::Autocomplete, Purpose::AutocompleteProfile];
 
     /// The ledger's spelling, part of its published contract.
     pub fn as_str(self) -> &'static str {
@@ -40,6 +42,8 @@ impl Purpose {
             Purpose::Compaction => "compaction",
             Purpose::Title => "title",
             Purpose::StepSummary => "step_summary",
+            Purpose::Autocomplete => "autocomplete",
+            Purpose::AutocompleteProfile => "autocomplete_profile",
         }
     }
 }

@@ -2,7 +2,13 @@
 
 ## Network
 
-The app has no telemetry, WackCode account, backend, updater, or launch/timer traffic. Provider traffic is limited to configured providers for chats, settings tests and Fetch models, the optional automatic-title connection once when a chat starts, and the background wakes below. Git remotes are contacted only when the user pushes.
+The app has no telemetry, WackCode account, backend, updater, or launch/timer traffic. Provider traffic is limited to configured providers for chats, settings tests and Fetch models, the optional automatic-title connection once when a chat starts, optional step summaries and autocomplete, and the background wakes below. Git remotes are contacted only when the user pushes.
+
+Autocomplete is off by default. Its selected model can differ from the chat’s own provider. Each eligible completed turn, including a background chat, can send up to 12,000 characters of user prompts and final replies to that model. No tools are offered. Draft keystrokes never trigger a request.
+
+- Personalization defaults on within autocomplete. When both switches are on, separate requests sample up to 50 existing user messages across Code projects and up to 50 from Chat, capped at 400 characters each. Each area refreshes after 10 new user messages. Attachments, tool results and app notes are excluded.
+- Across chats the helper receives only validated traits and aggregate writing habits. With at least five examples, WackCode measures typical word count, casing and punctuation, plus repeated openings from a fixed list. If a profile request times out or exhausts its output limit, those measurements can stand alone. Private caches under `v3/` hold the profile, source chat IDs and refresh counts. Switching off personalization clears them. With personalization off, only the current conversation supplies context.
+- Suggestions must quote supporting text from the latest reply for unfinished work, or from a user message for an explicit preference. WackCode checks the quote locally and filters common approvals and risky actions. These checks cannot establish intent. Tab only edits the draft, and sending remains a separate user action.
 
 A command the agent started in the background may wake the chat's provider while the chat is idle: at most three times in a row before the user writes again, and never after the user stopped the chat's last run.
 

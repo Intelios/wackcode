@@ -36,6 +36,7 @@ pub mod run;
 pub mod runner;
 pub mod secrets;
 pub mod skills;
+pub mod autocomplete;
 pub mod step_summary;
 pub mod store;
 pub mod terminal;

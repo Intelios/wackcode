@@ -74,6 +74,8 @@ actions!(
         MenuDown,
         MenuPick,
         MenuDismiss,
+        AcceptSuggestion,
+        DismissSuggestion,
     ]
 );
 
@@ -130,6 +132,11 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("alt-enter", NewLine, context),
         KeyBinding::new("cmd-enter", SendNow, context),
         KeyBinding::new("ctrl-cmd-space", CharacterPalette, context),
+    ]);
+    let suggesting = Some("TextField && suggesting");
+    cx.bind_keys([
+        KeyBinding::new("tab", AcceptSuggestion, suggesting),
+        KeyBinding::new("escape", DismissSuggestion, suggesting),
     ]);
     // While a list is open over the field, these keys are the list's.
     let completing = Some(COMPLETING_PREDICATE);
@@ -197,6 +204,9 @@ pub struct TextField {
     focus: FocusHandle,
     buffer: Buffer,
     placeholder: SharedString,
+    /// Only the composer sets this. Never expose the hint through the buffer or macOS input handler.
+    suggestion: Option<String>,
+    revision: u64,
     kind: Type,
     multiline: bool,
     masked: bool,
@@ -234,6 +244,8 @@ impl TextField {
             focus: cx.focus_handle().tab_stop(true),
             buffer: Buffer::default(),
             placeholder: placeholder.into(),
+            suggestion: None,
+            revision: 0,
             kind,
             multiline: false,
             masked: false,
@@ -302,6 +314,7 @@ impl TextField {
     }
 
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.invalidate_suggestion(cx);
         self.buffer.set_text(text);
         self.reveal = true;
         cx.emit(TextFieldEvent::Changed);
@@ -339,9 +352,44 @@ impl TextField {
         self.changed(cx);
     }
 
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn invalidate_suggestion(&mut self, cx: &mut Context<Self>) {
+        self.revision += 1;
+        if self.suggestion.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn suggest(&mut self, text: String, cx: &mut Context<Self>) {
+        if !self.masked && !self.completing && suffix(&self.buffer, &text).is_some() {
+            self.suggestion = Some(text);
+            cx.notify();
+        }
+    }
+
+    fn accept_suggestion(&mut self, _: &AcceptSuggestion, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.completing && let Some(text) = self.suggestion.take()
+            && let Some(rest) = suffix(&self.buffer, &text)
+        {
+            self.insert_text(rest, cx);
+        } else {
+            cx.propagate();
+        }
+    }
+
+    fn dismiss_suggestion(&mut self, _: &DismissSuggestion, _: &mut Window, cx: &mut Context<Self>) {
+        self.invalidate_suggestion(cx);
+    }
+
     /// Lends ↑ ↓ ⇥ ↩ ⎋ to a list open over the field.
     pub fn set_completing(&mut self, completing: bool, cx: &mut Context<Self>) {
         if self.completing != completing {
+            if completing {
+                self.invalidate_suggestion(cx);
+            }
             self.completing = completing;
             cx.notify();
         }
@@ -443,7 +491,15 @@ impl TextField {
 
     // Movement and editing, shared by the actions.
 
+    fn check_suggestion(&mut self) {
+        if self.suggestion.as_ref().is_some_and(|text| suffix(&self.buffer, text).is_none()) {
+            self.suggestion = None;
+        }
+    }
+
     fn changed(&mut self, cx: &mut Context<Self>) {
+        self.revision += 1;
+        self.check_suggestion();
         self.reveal = true;
         self.goal_x = None;
         cx.emit(TextFieldEvent::Changed);
@@ -451,6 +507,7 @@ impl TextField {
     }
 
     fn moved(&mut self, cx: &mut Context<Self>) {
+        self.check_suggestion();
         self.reveal = true;
         cx.emit(TextFieldEvent::Moved);
         cx.notify();
@@ -865,6 +922,8 @@ impl Render for TextField {
         context.add(CONTEXT);
         if self.completing {
             context.add(COMPLETING);
+        } else if self.suggestion.is_some() {
+            context.add("suggesting");
         }
         div()
             .id("text-field")
@@ -911,6 +970,8 @@ impl Render for TextField {
             .on_action(cx.listener(Self::menu_down))
             .on_action(cx.listener(Self::menu_pick))
             .on_action(cx.listener(Self::menu_dismiss))
+            .on_action(cx.listener(Self::accept_suggestion))
+            .on_action(cx.listener(Self::dismiss_suggestion))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
@@ -970,6 +1031,13 @@ impl IntoElement for FieldElement {
     }
 }
 
+fn suffix<'a>(buffer: &Buffer, suggestion: &'a str) -> Option<&'a str> {
+    if buffer.marked().is_some() || !buffer.selection().is_empty() || buffer.cursor() != buffer.text().len() {
+        return None;
+    }
+    suggestion.strip_prefix(buffer.text()).filter(|rest| !rest.is_empty())
+}
+
 fn shaping(field: &TextField, theme: &Theme) -> Shaping {
     let style = field.kind.style();
     let font = Font {
@@ -981,7 +1049,17 @@ fn shaping(field: &TextField, theme: &Theme) -> Shaping {
     };
     let display = field.display_text();
     let placeholder = display.is_empty();
-    let text: SharedString = if placeholder { field.placeholder.clone() } else { display.into() };
+    // Shape the draft and suffix together so wrapping, hit testing and the caret agree.
+    // real_offset clamps hits on the hint to the end of the actual draft.
+    let draft_len = display.len();
+    let hint = field.suggestion.as_deref().filter(|_| !field.masked);
+    let text: SharedString = if let Some(hint) = hint {
+        format!("{hint}\u{2002}⇥\u{a0}Tab").into()
+    } else if placeholder {
+        field.placeholder.clone()
+    } else {
+        display.into()
+    };
     let colour = if placeholder { theme.text_faint } else { theme.text };
     let mono = Font { family: crate::typography::MONO_FONT.into(), ..font.clone() };
     let run = |len: usize, underline: bool, lit: bool, mention: bool| {
@@ -997,7 +1075,7 @@ fn shaping(field: &TextField, theme: &Theme) -> Shaping {
     };
     let mentions: Vec<Range<usize>> = if field.mentions && !placeholder && !field.masked {
         let mut at = 0;
-        wack_core::files::split_mentions(&text)
+        wack_core::files::split_mentions(&text[..draft_len])
             .into_iter()
             .filter_map(|segment| {
                 let range = at..at + segment.text.len();
@@ -1016,6 +1094,9 @@ fn shaping(field: &TextField, theme: &Theme) -> Shaping {
         .filter(|range| !placeholder && !field.masked && range.end <= field.buffer.text().len())
         .map(|range| field.display_offset(range.start)..field.display_offset(range.end));
     let mut edges = vec![0, text.len()];
+    if let Some(hint) = hint {
+        edges.extend([draft_len, hint.len()]);
+    }
     for range in marked.iter().chain(lit.iter()).chain(mentions.iter()) {
         edges.extend([range.start.min(text.len()), range.end.min(text.len())]);
     }
@@ -1027,7 +1108,11 @@ fn shaping(field: &TextField, theme: &Theme) -> Shaping {
         .map(|edge| {
             let inside = |range: &Range<usize>| range.start <= edge[0] && edge[1] <= range.end;
             let within = |range: &Option<Range<usize>>| range.as_ref().is_some_and(inside);
-            run(edge[1] - edge[0], within(&marked), within(&lit), mentions.iter().any(inside))
+            let mut style = run(edge[1] - edge[0], within(&marked), within(&lit), mentions.iter().any(inside));
+            if let Some(hint) = hint && edge[0] >= draft_len {
+                style.color = if edge[0] >= hint.len() { theme.text_dim } else { theme.text_faint };
+            }
+            style
         })
         .collect::<Vec<_>>();
     let runs = if runs.is_empty() { vec![run(text.len(), false, false, false)] } else { runs };
@@ -1244,5 +1329,40 @@ impl Element for FieldElement {
             }
         });
         let _ = prepainted.placeholder;
+    }
+}
+
+#[cfg(test)]
+mod suggestion_tests {
+    use super::*;
+
+    #[test]
+    fn accepting_inserts_only_the_suffix_as_one_edit() {
+        let mut buffer = Buffer::default();
+        let suggestion = "Let's run the tests";
+        assert_eq!(suffix(&buffer, suggestion), Some(suggestion));
+        buffer.replace(None, "Let", EditKind::Typing);
+        let rest = suffix(&buffer, suggestion).unwrap();
+        buffer.replace(None, rest, EditKind::Other);
+        assert_eq!(buffer.text(), suggestion);
+        assert!(suffix(&buffer, suggestion).is_none());
+        assert!(buffer.undo());
+        assert_eq!(buffer.text(), "Let");
+        buffer.replace(None, " me", EditKind::Typing);
+        assert!(suffix(&buffer, suggestion).is_none());
+    }
+
+    #[test]
+    fn matches_only_at_the_unmarked_end() {
+        let mut buffer = Buffer::default();
+        let suggestion = "再試行しましょう";
+        buffer.replace(None, "再", EditKind::Typing);
+        assert_eq!(suffix(&buffer, suggestion), Some("試行しましょう"));
+        buffer.move_to(0, false);
+        assert!(suffix(&buffer, suggestion).is_none());
+        buffer.select_all();
+        assert!(suffix(&buffer, suggestion).is_none());
+        buffer.replace_and_mark(None, "再", None);
+        assert!(suffix(&buffer, suggestion).is_none());
     }
 }

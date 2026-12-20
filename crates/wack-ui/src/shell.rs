@@ -53,7 +53,7 @@ use crate::{
         NewChat, NewChatIn, SelectDraft, CloseDraft, NewTerminal, NewTerminalWith, TogglePaneMenu, ClosePaneMenu, HideSidePanel, ToggleSidePanel, RevealProject, OpenPaneKind, NextTab, OpenEffortMenu, OpenModelMenu, OpenSettings,
         OpenSettingsSection, PinProject, PreviousTab, RecoverFresh, RemoveConnection, RemovePicture, ShowCommandOutput, ShowPicture, ShuffleBackdrop, ToggleBackdropShuffle, ToggleModelLogos, RemoveProject, ResetDockSize,
         PickCommand, RetryFailedTurn, RetryNow, RetryWorkspaceFiles, SelectChat, Send, Stop, StopCommand, ToggleAutoRetry, MoveToBackground, ToggleTasks, ToggleTasksPane, StopTask, ShowTask, ToggleAgentsPane, ShowTeam, ToggleBrowserPane, ToggleCanvasPane, ShowCanvas, TogglePlanPane, ShowPlan, SavePlanDoc, WriteInComposer, ShowAgent, StopAgent, ShowChanges, ToggleChanges, ToggleProject, ToggleSidebar, ToggleTerminal, TriggerProjectCommand, Unqueue,
-        ToggleAutoTitles, ToggleTitleModels, ChooseTitleModel, ToggleStepSummaries, ToggleSummaryModels, ChooseSummaryModel, RenameChat, RenameChatAt, CancelRename, ToggleProjectPicker, CloseProjectPicker, ChooseNewChatProject, OpenChatMenu, CloseChatMenu, ChatMenuPick, ChatPick, OpenPromptMenu, ClosePromptMenu, CopyPrompt, EditPrompt, CancelEdit, SendEdit, RewindPrompt, RetryPrompt, CancelRewind, ToggleRewindFile, ToggleRewindFiles, ConfirmRewind, UndoRewind, ToggleModelReasoning, ToggleModelRow, ToggleModelVision, AttachPictures, AttachFiles, AttachTerminalSelection, RemoveAttachment, InsertFile, RemoveFile, SteerQueued, RemoveQueued, OpenPicture, ClosePicture, StepPicture,
+        ToggleAutoTitles, ToggleTitleModels, ChooseTitleModel, ToggleStepSummaries, ToggleSummaryModels, ChooseSummaryModel, ToggleAutocomplete, TogglePersonalization, ToggleAutocompleteModels, ChooseAutocompleteModel, RenameChat, RenameChatAt, CancelRename, ToggleProjectPicker, CloseProjectPicker, ChooseNewChatProject, OpenChatMenu, CloseChatMenu, ChatMenuPick, ChatPick, OpenPromptMenu, ClosePromptMenu, CopyPrompt, EditPrompt, CancelEdit, SendEdit, RewindPrompt, RetryPrompt, CancelRewind, ToggleRewindFile, ToggleRewindFiles, ConfirmRewind, UndoRewind, ToggleModelReasoning, ToggleModelRow, ToggleModelVision, AttachPictures, AttachFiles, AttachTerminalSelection, RemoveAttachment, InsertFile, RemoveFile, SteerQueued, RemoveQueued, OpenPicture, ClosePicture, StepPicture,
         StartSuggestion, DismissSuggestion, CopySuggestion, OpenChat,
         ArchiveChat, ArchiveCurrentChat, ClearSearch, RevealScratchpadFile, DeleteAllArchived, DeleteArchivedChat, ToggleArchived, UnarchiveChat,
         ToggleModelEffort, SetModelFormat, SwitchSkill, SwitchSkillFolder, RemoveSkillFolder, OpenSkill, CopySkill, ChooseSkillUse, NewSkill, SaveSkill,
@@ -1990,6 +1990,16 @@ impl Render for Shell {
                     let (connection, model) = (action.connection.clone(), action.model.clone());
                     shell.with_app(cx, |app, cx| app.choose_title_model(&connection, &model, cx));
                 }))
+                .on_action(cx.listener(|shell, _: &ToggleAutocomplete, _, cx| shell.with_app(cx, |app, cx| app.toggle_autocomplete(cx))))
+                .on_action(cx.listener(|shell, _: &TogglePersonalization, _, cx| shell.with_app(cx, |app, cx| app.toggle_personalization(cx))))
+                .on_action(cx.listener(|shell, _: &ToggleAutocompleteModels, _, cx| shell.with_app(cx, |app, cx| {
+                    app.autocomplete_models_open = !app.autocomplete_models_open;
+                    cx.notify();
+                })))
+                .on_action(cx.listener(|shell, action: &ChooseAutocompleteModel, _, cx| {
+                    let (connection, model) = (action.connection.clone(), action.model.clone());
+                    shell.with_app(cx, |app, cx| app.choose_autocomplete_model(connection, model, cx));
+                }))
                 .on_action(cx.listener(|shell, _: &ToggleStepSummaries, _, cx| shell.with_app(cx, |app, cx| app.toggle_step_summaries(cx))))
                 .on_action(cx.listener(|shell, _: &ToggleSummaryModels, _, cx| shell.with_app(cx, |app, cx| app.toggle_summary_models(cx))))
                 .on_action(cx.listener(|shell, action: &ChooseSummaryModel, _, cx| {
@@ -3188,6 +3198,11 @@ fn live_view(app: &AppState, window: &Window, cx: &App) -> (SidebarData, Screen,
                     (
                         crate::titles_card::TitlesData::new(crate::titles_card::Helper::Titles, store.auto_title(), store.connections(), appearance.model_logos, app.title_models_open, app.title_error.clone()),
                         crate::titles_card::TitlesData::new(crate::titles_card::Helper::Summaries, store.step_summary(), store.connections(), appearance.model_logos, app.summary_models_open, app.summary_error.clone()),
+                        crate::titles_card::TitlesData::new(
+                            crate::titles_card::Helper::Autocomplete { personalize: store.autocomplete().personalize },
+                            &store.autocomplete().helper, store.connections(), appearance.model_logos,
+                            app.autocomplete_models_open, app.autocomplete_error.clone(),
+                        ),
                     ),
                     cx,
                 ),

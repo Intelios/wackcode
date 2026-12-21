@@ -42,6 +42,7 @@ use crate::{
     compaction::{self, Summary},
     images::{self, Images},
     prompt,
+    reads,
     registry::{Registry, TOOL_SEARCH},
     session::{Note, Session},
     tasks::Tasks,
@@ -653,7 +654,7 @@ impl Agent {
             let attempt_outcome = loop {
                 let request = self.request();
                 if attempt == 1 {
-                    let measured = if self.session.counted() { self.session.context_tokens() } else { 0 };
+                    let measured = if self.session.counted() { self.effective_context_tokens() } else { 0 };
                     let parts = crate::context::breakdown_with_notes(&request, self.session.notes(), measured);
                     let tokens = if measured > 0 { measured } else { parts.iter().map(|part| part.tokens).sum() };
                     events(Event::Context { parts, tokens });
@@ -931,6 +932,7 @@ impl Agent {
             session_id: self.settings.session_id.clone(),
         };
         images::prepare(&mut request.messages, self.settings.accepts_images);
+        reads::prepare(&mut request.messages, self.settings.context_window);
         for feature in &self.features {
             feature.before_request(&mut request);
         }
@@ -951,17 +953,32 @@ impl Agent {
             session_id: None,
         };
         images::prepare(&mut request.messages, self.settings.accepts_images);
+        reads::prepare(&mut request.messages, self.settings.context_window);
         for feature in &self.features {
             feature.before_request(&mut request);
         }
-        let measured = if self.session.counted() { self.session.context_tokens() } else { 0 };
+        let measured = if self.session.counted() { self.effective_context_tokens() } else { 0 };
         crate::context::breakdown_with_notes(&request, self.session.notes(), measured)
+    }
+
+    /// Context size the next request is expected to use, adjusting the session's count for any
+    /// older `read` batch newly cleared by [`reads::prepare`] since the last provider measurement.
+    fn effective_context_tokens(&self) -> u64 {
+        let messages = self.session.messages();
+        let window = self.settings.context_window;
+        let cleared_now = reads::cleared_bytes(messages, window);
+        let cleared_then = match self.session.counted_messages() {
+            Some(covered) => reads::cleared_bytes(&messages[..covered.saturating_sub(1).min(messages.len())], window),
+            None => 0,
+        };
+        let delta = (cleared_now.saturating_sub(cleared_then) / 4) as u64;
+        self.session.context_tokens().saturating_sub(delta)
     }
 
     fn over_threshold(&self) -> bool {
         self.settings
             .context_window
-            .is_some_and(|window| self.session.context_tokens() >= compaction::compact_threshold(window))
+            .is_some_and(|window| self.effective_context_tokens() >= compaction::compact_threshold(window))
     }
 
     /// Decides what happens to each call, runs the ones that run, and returns one result per
@@ -3385,5 +3402,86 @@ mod tests {
                 _ => None,
             });
         assert_eq!(saved_ms, Some(emitted));
+    }
+
+    #[tokio::test]
+    async fn older_reads_are_cleared_in_requests_without_mutating_session_or_triggering_premature_compaction() {
+        struct FakeRead(String);
+
+        #[async_trait]
+        impl Tool for FakeRead {
+            fn spec(&self) -> ToolSpec {
+                spec("read", Loading::Always, true)
+            }
+
+            async fn run(&self, _: Value, _: &ToolContext<'_>) -> Result<ToolOutput, String> {
+                Ok(self.0.clone().into())
+            }
+        }
+
+        // Each read is ~25 KB (~6,250 tokens). On a 32k window:
+        // keep = 32 KB, batch = ~21.3 KB -> triggers at ~53.3 KB; compact_threshold(32_000) = 20_800.
+        let chunk: String = (1..=250).map(|n| format!("{n}: {}\n", "x".repeat(95))).collect();
+        assert!(chunk.len() > 24_000 && chunk.len() < 26_000);
+
+        let reply_with_usage = |id: &str, path: &str, input: u64| {
+            Step::Reply(Response {
+                message: Message {
+                    role: Role::Assistant,
+                    content: vec![Block::ToolUse { id: id.into(), name: "read".into(), input: json!({ "path": path }) }],
+                },
+                stop: StopReason::ToolUse,
+                usage: Some(Usage { input, output: 100, cache_read: 0, cache_write: 0 }),
+            })
+        };
+
+        // On a 40k window: compact_threshold = 26,000; keep = 40 KB, batch = ~26.7 KB -> trigger ~66.7 KB.
+        let steps = vec![
+            reply_with_usage("r1", "src/a.rs", 2_000),
+            reply_with_usage("r2", "src/b.rs", 8_500),
+            reply_with_usage("r3", "src/c.rs", 15_000),
+            // Request 4 has older = [r1, r2] (~50 KB < 66.7 KB). Its reply reports 21,500 input.
+            // After r4's result (~6,250 tokens) is pushed, raw session.context_tokens() is ~27,850
+            // (> 26,000 threshold!), EXCEPT older now holds [r1, r2, r3] (~75 KB >= 66.7 KB) so r1
+            // clears (~6,200 tokens saved), dropping effective_context_tokens() to ~21,650 (< 26,000).
+            reply_with_usage("r4", "src/d.rs", 21_500),
+            say("All read."),
+        ];
+
+        let mut rig = rig_with(ScriptedProvider::new(steps), vec![Arc::new(FakeRead(chunk.clone()))], Some(40_000));
+        assert_eq!(rig.run("read four files", &Control::new()).await, Ok(Outcome::Done));
+        assert!(!rig.saw(|event| matches!(event, Event::Compacting)), "read clearing should avoid premature full compaction");
+
+        // Request 5 (the final reply's request) must carry r1 as a cleared stub and r2/r3/r4 verbatim.
+        let final_req = rig.provider.requests().last().unwrap().clone();
+        let tool_result = |req: &Request, id: &str| {
+            req.messages
+                .iter()
+                .flat_map(|m| &m.content)
+                .find_map(|b| match b {
+                    Block::ToolResult { tool_use_id, content, .. } if tool_use_id == id => Some(content.as_str()),
+                    _ => None,
+                })
+                .unwrap()
+                .to_string()
+        };
+        assert!(tool_result(&final_req, "r1").contains("Earlier read of src/a.rs (lines 1-250) was cleared"));
+        assert_eq!(tool_result(&final_req, "r2"), chunk);
+        assert_eq!(tool_result(&final_req, "r3"), chunk);
+        assert_eq!(tool_result(&final_req, "r4"), chunk);
+
+        // Saved session history keeps r1 completely untouched for the transcript UI and rewinds.
+        let saved_r1 = rig
+            .agent
+            .session()
+            .messages()
+            .iter()
+            .flat_map(|m| &m.content)
+            .find_map(|b| match b {
+                Block::ToolResult { tool_use_id, content, .. } if tool_use_id == "r1" => Some(content.as_str()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(saved_r1, chunk);
     }
 }

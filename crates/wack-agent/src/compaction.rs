@@ -193,9 +193,14 @@ fn unescape_attr(value: &str) -> String {
         .replace("&amp;", "&")
 }
 
+pub(crate) fn is_skill_read_path(path: &str) -> bool {
+    let trimmed = path.trim().trim_start_matches('@').trim_matches(|ch| matches!(ch, '"' | '\'' | '`'));
+    trimmed == "SKILL.md" || trimmed.ends_with("/SKILL.md")
+}
+
 fn skill_from_read_path(path: &str) -> Option<SkillRef> {
     let trimmed = path.trim();
-    if trimmed != "SKILL.md" && !trimmed.ends_with("/SKILL.md") {
+    if !is_skill_read_path(trimmed) {
         return None;
     }
     let name = Path::new(trimmed)

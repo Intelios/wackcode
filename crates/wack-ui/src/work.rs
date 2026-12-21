@@ -1862,6 +1862,11 @@ fn picture_size(text: &str) -> Option<String> {
     rest.split_once(" pixels").map(|(size, _)| size.to_string())
 }
 
+/// True when `read` deduplicated a large unchanged re-read already present in context.
+fn is_unchanged_read(text: &str) -> bool {
+    text.starts_with('[') && text.contains("is unchanged since your earlier read in this conversation.")
+}
+
 /// Lines of a tool's text result, leaving out the notes tools add in brackets.
 fn result_lines(text: &str) -> usize {
     text.lines().filter(|line| !(line.starts_with('[') && line.ends_with(".]"))).filter(|line| !line.is_empty()).count()
@@ -1900,8 +1905,10 @@ pub fn tool_row(tool: &ToolStep, cwd: &Path, live: bool) -> WorkRow {
         "read" if text_field(input, "path").and_then(skill_folder).is_some() => (
             "Used skill",
             Target::Words(text_field(input, "path").and_then(skill_folder).unwrap_or_default().into()),
-            None,
-            ok.map(read_text).map(|text| Detail::Markdown(Rc::new(markdown::parse(without_front_matter(&text))))),
+            ok.filter(|text| is_unchanged_read(text)).map(|_| "unchanged".into()),
+            ok.filter(|text| !is_unchanged_read(text))
+                .map(read_text)
+                .map(|text| Detail::Markdown(Rc::new(markdown::parse(without_front_matter(&text))))),
         ),
         "read" => (
             "Read",
@@ -1909,9 +1916,13 @@ pub fn tool_row(tool: &ToolStep, cwd: &Path, live: bool) -> WorkRow {
             ok.map(|text| match picture_size(text) {
                 Some(size) => size,
                 None if text.starts_with("(The file is empty") => "empty".into(),
+                None if is_unchanged_read(text) => "unchanged".into(),
                 None => plural(result_lines(text), "line", "lines"),
             }),
-            ok.filter(|text| picture_size(text).is_none() && !text.starts_with("(The file is empty")).map(read_lines).filter(|lines| !lines.is_empty()).map(Detail::File),
+            ok.filter(|text| picture_size(text).is_none() && !text.starts_with("(The file is empty") && !is_unchanged_read(text))
+                .map(read_lines)
+                .filter(|lines| !lines.is_empty())
+                .map(Detail::File),
         ),
         "write" => {
             let content = text_field(input, "content").unwrap_or("");
@@ -3215,6 +3226,44 @@ mod tests {
         assert!(matches!(&blocks[1], markdown::Block::List { .. }));
         let picture = tool_row(&tool("read", json!({ "path": "a.png" }), Some(("a.png is a picture, 10 × 10 pixels.", false))), cwd, false);
         assert!(picture.detail.is_none(), "a picture shows as itself");
+        let unchanged = tool_row(
+            &tool(
+                "read",
+                json!({ "path": "src/app.rs" }),
+                Some(("[src/app.rs (lines 1-500 of 500) is unchanged since your earlier read in this conversation.]", false)),
+            ),
+            cwd,
+            false,
+        );
+        assert!(matches!(&unchanged.meta, Meta::Note(note) if note.as_ref() == "unchanged"));
+        assert!(unchanged.detail.is_none());
+        let unchanged_skill = tool_row(
+            &tool(
+                "read",
+                json!({ "path": "/s/pdf/SKILL.md" }),
+                Some(("[/s/pdf/SKILL.md (lines 1-120 of 120) is unchanged since your earlier read in this conversation.]", false)),
+            ),
+            cwd,
+            false,
+        );
+        assert!(matches!(&unchanged_skill.meta, Meta::Note(note) if note.as_ref() == "unchanged"));
+        assert!(unchanged_skill.detail.is_none());
+        let large_read = tool_row(
+            &tool(
+                "read",
+                json!({ "path": "src/app.rs" }),
+                Some((
+                    "1: fn a() {}\n2: fn b() {}\n\n[Lines 1-2 of 4000 (230 KB). Large file: use grep on this file to locate a specific symbol or section, or read with offset=3 and limit.]",
+                    false,
+                )),
+            ),
+            cwd,
+            false,
+        );
+        assert!(matches!(&large_read.meta, Meta::Note(note) if note.as_ref() == "2 lines"));
+        let Some(Detail::File(lines)) = &large_read.detail else { panic!("{:?}", large_read.detail) };
+        assert_eq!(lines.last().unwrap().kind, LineKind::Gap);
+        assert!(lines.last().unwrap().text.contains("Large file: use grep on this file"));
         let running = tool_row(&tool("bash", json!({ "command": "cargo test\n--quiet" }), None), cwd, true);
         assert!(matches!(running.meta, Meta::Running));
         assert!(matches!(&running.target, Target::Code(command) if command.as_ref() == "cargo test"));

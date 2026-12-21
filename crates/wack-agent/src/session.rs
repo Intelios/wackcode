@@ -637,6 +637,11 @@ impl Session {
         self.usage.is_some()
     }
 
+    /// How many messages the provider's latest measured count covered (the reply included).
+    pub(crate) fn counted_messages(&self) -> Option<usize> {
+        self.usage.map(|(_, covered)| covered)
+    }
+
     /// How much of the model's context the next request will use: the provider's last count plus
     /// an estimate of what was added since.
     pub fn context_tokens(&self) -> u64 {

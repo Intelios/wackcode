@@ -58,6 +58,7 @@ pub const CODE_PROMPT: &str = "You are a coding agent working inside WackCode, a
 
 # Using tools
 - Prefer dedicated file and search tools over shell commands when one fits. Use the shell for builds, tests, Git and system commands.
+- Read enough of a file to understand the code you touch; for very large files where you only need one area, locate it with grep first and read with offset and limit instead of paging through the whole file.
 - Make independent tool calls in parallel in one response; run dependent ones in sequence.
 - For multi-step work, keep a todo list and tick items off as you finish each one, not in batches. Follow the current mode contract when planning.
 - When a tool call is refused or fails, read why and adjust instead of retrying the same call.

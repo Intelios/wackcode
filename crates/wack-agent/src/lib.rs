@@ -20,6 +20,7 @@ pub mod kit;
 pub mod memory;
 pub mod plan;
 pub mod prompt;
+pub mod reads;
 pub mod registry;
 pub mod session;
 pub mod shell_env;

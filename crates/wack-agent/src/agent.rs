@@ -71,6 +71,9 @@ pub struct Profile {
     /// The Chat area's agent: its guide is the chat one (no folder, Git or instruction files),
     /// and its file tools are confined to its working directory, the chat's scratchpad.
     pub chat: bool,
+    /// A Code chat with no project: its guide explains that the user decides where files live,
+    /// and it reads no instruction files (its workspace's ancestors are the user's home).
+    pub projectless: bool,
 }
 
 impl Profile {
@@ -79,7 +82,13 @@ impl Profile {
     }
 
     pub fn code_with(core: Option<&str>) -> Self {
-        Self { name: "code".to_string(), prompt: core.unwrap_or(prompt::CODE_PROMPT).to_string(), chat: false }
+        Self { name: "code".to_string(), prompt: core.unwrap_or(prompt::CODE_PROMPT).to_string(), chat: false, projectless: false }
+    }
+
+    /// This Code profile for a chat with no project (`Store::run_setup`).
+    pub fn projectless(mut self) -> Self {
+        self.projectless = true;
+        self
     }
 
     pub fn chat() -> Self {
@@ -87,7 +96,7 @@ impl Profile {
     }
 
     pub fn chat_with(core: Option<&str>) -> Self {
-        Self { name: "chat".to_string(), prompt: core.unwrap_or(prompt::CHAT_PROMPT).to_string(), chat: true }
+        Self { name: "chat".to_string(), prompt: core.unwrap_or(prompt::CHAT_PROMPT).to_string(), chat: true, projectless: false }
     }
 }
 
@@ -386,7 +395,7 @@ impl Agent {
             prompt::chat_system(&profile.prompt, &prompt::today(), &specs)
         } else {
             let co_author = settings.commit_attribution.then(|| prompt::co_author_name(&settings.model, settings.model_name.as_deref()));
-            prompt::system(&profile.prompt, &cwd, &prompt::today(), &specs, co_author.as_deref())
+            prompt::system(&profile.prompt, &cwd, &prompt::today(), &specs, co_author.as_deref(), profile.projectless)
         };
         if settings.ultra {
             let text = settings.ultra_prompt.as_deref().unwrap_or(prompt::ULTRA_PROMPT).to_string();

@@ -7,6 +7,11 @@
 //! ChatGPT uses a separate registration in the same private file. Only the account label and
 //! status reach the provider editor. Its provider gets a handle to the renewable session.
 //!
+//! A Code chat can also have no project: it works in its private `workspaces/<chat>/` until the
+//! user adopts the folder the model is building in, which registers it as a project and re-roots
+//! the session. Like a Chat chat's scratchpad, a workspace is private app data, never the user's
+//! files.
+//!
 //! A chat's conversation is its session file (`sessions/<file>`); `state.json` holds only what
 //! the sidebar needs to list it. Every change is saved at once, written whole to a temp file,
 //! fsynced, backed up as `state.json.bak`, renamed into place, and its directory fsynced, so a
@@ -339,7 +344,8 @@ pub struct Chat {
     /// Code or Chat. Chats saved before the Chat area load as Code.
     #[serde(default, skip_serializing_if = "is_code")]
     pub kind: ChatKind,
-    /// The project's id. Always set for a Code chat, never for a Chat chat.
+    /// The project's id. Never set for a Chat chat; unset for a Code chat with no project,
+    /// which works in its own workspace (`Store::workspace_folder`) until it adopts a folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
     pub title: String,
@@ -831,19 +837,25 @@ fn session_files(folder: &Path) -> Vec<(String, String, PathBuf)> {
 }
 
 fn is_in_scratch(folder: &Path, cwd: &Path) -> bool {
-    let scratch = folder.join("scratch");
-    if cwd.starts_with(&scratch) {
+    is_under(folder, cwd, "scratch")
+}
+
+/// Whether `cwd` is inside the data folder's `scratch` or `workspaces` area, with macOS's
+/// `/var` vs `/private/var` prefixes and a possibly-removed leaf accounted for.
+fn is_under(folder: &Path, cwd: &Path, area: &str) -> bool {
+    let root = folder.join(area);
+    if cwd.starts_with(&root) {
         return true;
     }
-    if let (Ok(canon_scratch), Ok(canon_cwd)) = (scratch.canonicalize(), cwd.canonicalize())
-        && canon_cwd.starts_with(&canon_scratch)
+    if let (Ok(canon_root), Ok(canon_cwd)) = (root.canonicalize(), cwd.canonicalize())
+        && canon_cwd.starts_with(&canon_root)
     {
         return true;
     }
-    // If the scratchpad directory was removed, canonicalizing `folder` still catches macOS
+    // If the area's folder was removed, canonicalizing `folder` still catches macOS
     // `/var` vs `/private/var` prefixes.
     if let Ok(canon_folder) = folder.canonicalize()
-        && cwd.starts_with(canon_folder.join("scratch"))
+        && cwd.starts_with(canon_folder.join(area))
     {
         return true;
     }
@@ -858,6 +870,10 @@ fn readopt_sessions(folder: &Path, state: &mut State) -> (usize, usize) {
         };
         let (kind, project) = if is_in_scratch(folder, &summary.cwd) {
             (ChatKind::Chat, None)
+        } else if is_under(folder, &summary.cwd, "workspaces") {
+            // A no-project chat's session names its workspace; adoption re-roots it, so anything
+            // still in a workspace never had a project.
+            (ChatKind::Code, None)
         } else {
             let project_path = summary.cwd.canonicalize().unwrap_or_else(|_| summary.cwd.clone());
             let project_id = match state.projects.iter().find(|project| project.path == project_path) {
@@ -1610,6 +1626,80 @@ impl Store {
         Ok(chat)
     }
 
+    /// Lists a new Code chat with no project and makes its workspace, before any run can freeze
+    /// the session's folder. The chat builds its project wherever the user says; when one exists,
+    /// [`Store::adopt_project_folder`] turns the chat into an ordinary project chat.
+    pub fn create_projectless_chat(
+        &mut self,
+        title: &str,
+        choice: ModelChoice,
+        mode: AgentMode,
+        origin: Option<SuggestionOrigin>,
+    ) -> Result<Chat, String> {
+        let choice = self.pin_choice(ChatKind::Code, choice);
+        let chat = Self::new_chat(ChatKind::Code, None, title, choice, mode, origin);
+        let workspace = self.workspace_folder(&chat);
+        fs::create_dir_all(&workspace).map_err(|error| format!("Could not make the chat's workspace: {error}"))?;
+        for folder in [workspace.parent().unwrap_or(&workspace), workspace.as_path()] {
+            let _ = fs::set_permissions(folder, fs::Permissions::from_mode(0o700));
+        }
+        self.state.chats.push(chat.clone());
+        self.save()?;
+        Ok(chat)
+    }
+
+    /// Registers `path` as a project when it is not one yet and links `chat` to it: a no-project
+    /// chat becomes an ordinary project chat. The chat's session is re-rooted onto the folder (its
+    /// Meta line is rewritten in place, everything else byte-identical), so every later open — a
+    /// run, a rewind, disaster recovery — works in the project. The checkpoint store starts over:
+    /// the snapshots it holds are of the chat's workspace, and restoring them onto the project
+    /// would be wrong, so rewinds before this point become conversation-only. Call it only while
+    /// the chat is idle.
+    pub fn adopt_project_folder(&mut self, id: &str, path: &Path) -> Result<Chat, String> {
+        let chat = self.chat(id).cloned().ok_or("That chat is gone.")?;
+        if chat.is_chat_area() {
+            return Err("A Chat chat has no project to adopt.".to_string());
+        }
+        if chat.project.is_some() {
+            return Err("This chat already has a project.".to_string());
+        }
+        let (project, added) = self.resolve_project(path)?;
+        let session = self.session_path(&chat);
+        if session.exists() && let Err(message) = wack_agent::Session::re_root(&session, &project.path) {
+            if added {
+                self.state.projects.retain(|listed| listed.id != project.id);
+            }
+            return Err(message);
+        }
+        let _ = fs::remove_dir_all(self.folder.join("checkpoints").join(&chat.id));
+        let project_id = project.id.clone();
+        let chat = self.state.chats.iter_mut().find(|listed| listed.id == id).ok_or("That chat is gone.")?;
+        chat.project = Some(project_id);
+        let adopted = chat.clone();
+        self.save()?;
+        Ok(adopted)
+    }
+
+    /// A no-project Code chat's internal workspace (`v3/workspaces/<chat>/`, 0700): its working
+    /// directory until it adopts a project. Scratch only, never the project itself; removed with
+    /// the chat.
+    pub fn workspace_folder(&self, chat: &Chat) -> PathBuf {
+        self.folder.join("workspaces").join(&chat.id)
+    }
+
+    /// The Code area's chats with no project, most recently used first. Archived chats are left
+    /// out.
+    pub fn unprojected_code_chats(&self) -> Vec<&Chat> {
+        let mut chats: Vec<&Chat> = self
+            .state
+            .chats
+            .iter()
+            .filter(|chat| chat.kind == ChatKind::Code && chat.project.is_none() && !chat.is_archived())
+            .collect();
+        chats.sort_by_key(|chat| std::cmp::Reverse(chat.updated));
+        chats
+    }
+
     /// Lists a new chat in the Chat area and makes its scratchpad, before any run can freeze
     /// the session's folder. A Chat chat is always in Build: it has no plan tools.
     pub fn create_area_chat(&mut self, title: &str, choice: ModelChoice) -> Result<Chat, String> {
@@ -1696,11 +1786,14 @@ impl Store {
         Ok(folder)
     }
 
-    /// The folder a chat works in: its project's, or its scratchpad. `None` for a Code chat
-    /// whose project is gone.
+    /// The folder a chat works in: its project's, its scratchpad, or a no-project chat's
+    /// workspace. `None` only for a Code chat whose project reference is broken.
     pub fn chat_folder(&self, chat: &Chat) -> Option<PathBuf> {
         match chat.kind {
-            ChatKind::Code => self.project(chat.project.as_deref()?).map(|project| project.path.clone()),
+            ChatKind::Code => match chat.project.as_deref() {
+                Some(id) => self.project(id).map(|project| project.path.clone()),
+                None => Some(self.workspace_folder(chat)),
+            },
             ChatKind::Chat => Some(self.scratch_folder(chat)),
         }
     }
@@ -2047,15 +2140,24 @@ impl Store {
         std::sync::Arc::new(RunRecorder::new(&self.usage, connection, &chat.id, None, &self.scratch_folder(chat), ChatKind::Chat))
     }
 
+    /// The ledger's recorder for a no-project Code chat's run: `mode: "code"` with no project,
+    /// its internal workspace as the workspace.
+    pub fn projectless_usage_recorder(&self, connection: &Connection, chat: &Chat) -> std::sync::Arc<RunRecorder> {
+        std::sync::Arc::new(RunRecorder::new(&self.usage, connection, &chat.id, None, &self.workspace_folder(chat), ChatKind::Code))
+    }
+
     /// The recorder for any chat's model calls outside a run (its title), by its kind. `None`
-    /// for a Code chat whose project is gone.
+    /// for a Code chat whose project reference is broken.
     pub fn chat_recorder(&self, connection: &Connection, chat: &Chat) -> Option<std::sync::Arc<RunRecorder>> {
         match chat.kind {
             ChatKind::Chat => Some(self.chat_usage_recorder(connection, chat)),
-            ChatKind::Code => {
-                let project = self.project(chat.project.as_deref()?)?;
-                Some(self.usage_recorder(connection, &chat.id, &project.path))
-            }
+            ChatKind::Code => match chat.project.as_deref() {
+                Some(id) => {
+                    let project = self.project(id)?;
+                    Some(self.usage_recorder(connection, &chat.id, &project.path))
+                }
+                None => Some(self.projectless_usage_recorder(connection, chat)),
+            },
         }
     }
 
@@ -2163,6 +2265,9 @@ impl Store {
         let _ = fs::remove_dir_all(wack_agent::agents::children_folder(&self.session_path(&chat)));
         if chat.is_chat_area() {
             let _ = fs::remove_dir_all(self.scratch_folder(&chat));
+        }
+        if chat.kind == ChatKind::Code && chat.project.is_none() {
+            let _ = fs::remove_dir_all(self.workspace_folder(&chat));
         }
         match fs::remove_file(self.session_path(&chat)) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
@@ -2689,6 +2794,90 @@ mod tests {
         assert_eq!(reopened.chat(&chat.id).unwrap().kind, ChatKind::Chat);
         store.delete_chat(&chat.id).unwrap();
         assert!(!scratch.exists(), "the scratchpad goes with the chat");
+    }
+
+    #[test]
+    fn a_projectless_chat_has_its_own_workspace_and_lists_apart() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut store = Store::open(folder.path()).unwrap();
+        let chat = store.create_projectless_chat("Snake game", ModelChoice::default(), AgentMode::Build, None).unwrap();
+        assert_eq!((chat.kind, chat.project.as_deref()), (ChatKind::Code, None));
+        let workspace = store.workspace_folder(&chat);
+        assert!(workspace.is_dir(), "made before any run can freeze the session's folder");
+        assert_eq!(fs::metadata(&workspace).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(store.chat_folder(&chat), Some(workspace.clone()));
+        assert_eq!(store.unprojected_code_chats().iter().map(|listed| listed.id.as_str()).collect::<Vec<_>>(), [chat.id.as_str()]);
+        assert!(store.chat_area_chats().is_empty() && store.projects().is_empty());
+        // Plan and Ultra are a Code chat's to use, project or not.
+        store.set_mode(&chat.id, AgentMode::Plan).unwrap();
+        assert_eq!(store.chat(&chat.id).unwrap().mode, AgentMode::Plan);
+
+        store.delete_chat(&chat.id).unwrap();
+        assert!(!workspace.exists(), "the workspace goes with the chat");
+        assert!(store.unprojected_code_chats().is_empty());
+    }
+
+    #[test]
+    fn adopting_a_folder_turns_a_projectless_chat_into_a_project_chat() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut store = Store::open(folder.path()).unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let chat = store.create_projectless_chat("Snake game", ModelChoice::default(), AgentMode::Build, None).unwrap();
+        let workspace = store.workspace_folder(&chat);
+        // A chat that has run: its session lives in the workspace.
+        let session_path = store.session_path(&chat);
+        let mut session = wack_agent::Session::create(&session_path, &workspace).unwrap();
+        session.push(wack_llm::Message::user("build it"), None).unwrap();
+        drop(session);
+
+        let adopted = store.adopt_project_folder(&chat.id, target.path()).unwrap();
+        let project = store.projects()[0].clone();
+        assert_eq!(adopted.project.as_deref(), Some(project.id.as_str()));
+        assert_eq!(project.path, target.path().canonicalize().unwrap());
+        assert!(store.unprojected_code_chats().is_empty());
+        assert_eq!(store.chats(&project.id).len(), 1);
+        assert_eq!(store.chat_folder(&adopted), Some(project.path.clone()));
+        // The session moved with it; the conversation is intact.
+        let reopened = wack_agent::Session::open(&session_path).unwrap();
+        assert_eq!(reopened.cwd(), project.path);
+        assert_eq!(reopened.messages().len(), 1);
+        // A second adoption, or a Chat chat, is refused.
+        assert!(store.adopt_project_folder(&chat.id, target.path()).is_err());
+        let area = store.create_area_chat("Hi", ModelChoice::default()).unwrap();
+        assert!(store.adopt_project_folder(&area.id, target.path()).is_err());
+
+        // Adopting a folder that is already a project links to it rather than duplicating it.
+        let other = store.create_projectless_chat("Chess", ModelChoice::default(), AgentMode::Build, None).unwrap();
+        store.adopt_project_folder(&other.id, target.path()).unwrap();
+        assert_eq!(store.projects().len(), 1, "no duplicate project");
+        assert_eq!(store.chat(&other.id).unwrap().project.as_deref(), Some(project.id.as_str()));
+
+        // Disaster recovery: a session in a workspace becomes a no-project chat, not a project.
+        let mut state = State::default();
+        let (chats, projects) = readopt_sessions(folder.path(), &mut state);
+        assert!(projects <= 1);
+        let recovered = state.chats.iter().find(|listed| listed.session == chat.session).unwrap();
+        // The adopted chat's session names the project, so it recovers as a project chat.
+        assert_eq!(recovered.kind, ChatKind::Code);
+        let _ = chats;
+    }
+
+    #[test]
+    fn recovery_reads_workspace_sessions_as_projectless() {
+        let folder = tempfile::tempdir().unwrap();
+        let workspaces = folder.path().join("workspaces/chat-xyz");
+        fs::create_dir_all(&workspaces).unwrap();
+        fs::create_dir_all(folder.path().join("sessions")).unwrap();
+        let path = folder.path().join("sessions/chat-xyz.jsonl");
+        let mut session = wack_agent::Session::create(&path, &workspaces).unwrap();
+        session.push(wack_llm::Message::user("hello"), None).unwrap();
+        drop(session);
+
+        let mut state = State::default();
+        let (_, projects) = readopt_sessions(folder.path(), &mut state);
+        assert_eq!(projects, 0, "no project is invented for a workspace");
+        assert_eq!(state.chats.len(), 1);
+        assert_eq!((state.chats[0].kind, state.chats[0].project.as_deref()), (ChatKind::Code, None));
     }
 
     #[test]

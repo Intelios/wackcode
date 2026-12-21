@@ -131,14 +131,16 @@ pub fn co_author_trailer(model: &str) -> String {
 
 /// The guide to this chat: where and when it runs, the trust rule (which must survive a custom
 /// core prompt), when to reach for the app's own tools ([`reach_for`]), and one line per tool.
-/// Deferred tools are listed by their hint so the model knows what it can search for.
-pub fn guide(cwd: &Path, today: &str, tools: &[&ToolSpec], co_author: Option<&str>) -> String {
-    let git = if is_git_repo(cwd) { "" } else { "not " };
-    let mut lines = vec![
-        "# This chat".to_string(),
-        String::new(),
-        format!("Today is {today}. macOS on Apple Silicon. The working directory is {}; it is {git}a Git repository.", cwd.display()),
-    ];
+/// Deferred tools are listed by their hint so the model knows what it can search for. A chat
+/// with no project (`projectless`) hears the no-project rules instead of the folder line.
+pub fn guide(cwd: &Path, today: &str, tools: &[&ToolSpec], co_author: Option<&str>, projectless: bool) -> String {
+    let mut lines = vec!["# This chat".to_string(), String::new()];
+    if projectless {
+        lines.push(format!("Today is {today}. macOS on Apple Silicon. This chat has no project: the user decides where files live. When they ask you to build or create something and haven't said where, ask before creating it, and work with absolute paths in the folder they name. Never create project files in the working directory, {} — it is a private scratch workspace, not the project, and files in it are thrown away with the chat. Files you write outside it are not covered by the chat's rewind checkpoints. Once a real project folder exists, suggest the user adopt it from the chat's menu so terminals, checkpoints and file mentions follow it.", cwd.display()));
+    } else {
+        let git = if is_git_repo(cwd) { "" } else { "not " };
+        lines.push(format!("Today is {today}. macOS on Apple Silicon. The working directory is {}; it is {git}a Git repository.", cwd.display()));
+    }
     // Offered even outside a Git repository, since `git init` and commit is a common request.
     // The last two clauses keep a switched model from copying or rewriting an earlier commit's
     // trailer in the same conversation.
@@ -367,10 +369,12 @@ fn context_section(files: &[(PathBuf, String)]) -> Option<String> {
     Some(text)
 }
 
-/// The whole system prompt, in the order that keeps the most stable text first.
-pub fn system(core: &str, cwd: &Path, today: &str, tools: &[&ToolSpec], co_author: Option<&str>) -> Vec<SystemPart> {
-    let mut parts = vec![SystemPart { text: core.to_string() }, SystemPart { text: guide(cwd, today, tools, co_author) }];
-    if let Some(text) = context_section(&context_files(cwd)) {
+/// The whole system prompt, in the order that keeps the most stable text first. A chat with no
+/// project reads no instruction files: its workspace's folders lead to the user's home, whose
+/// files are not meant for it — the same rule the Chat area's scratchpad follows.
+pub fn system(core: &str, cwd: &Path, today: &str, tools: &[&ToolSpec], co_author: Option<&str>, projectless: bool) -> Vec<SystemPart> {
+    let mut parts = vec![SystemPart { text: core.to_string() }, SystemPart { text: guide(cwd, today, tools, co_author, projectless) }];
+    if !projectless && let Some(text) = context_section(&context_files(cwd)) {
         parts.push(SystemPart { text });
     }
     parts
@@ -487,7 +491,7 @@ mod tests {
     #[test]
     fn both_guides_say_when_to_show_a_picture_in_the_final_reply() {
         let folder = tempfile::tempdir().unwrap();
-        let code = guide(folder.path(), "2026-12-06", &[], None);
+        let code = guide(folder.path(), "2026-12-06", &[], None, false);
         let chat = chat_guide("2026-12-06", &[]);
         for text in [&code, &chat] {
             assert!(text.contains("show the picture that best answers or illustrates your reply inline in the final message"), "{text}");
@@ -505,7 +509,7 @@ mod tests {
         let browser: Vec<ToolSpec> = ["browser_navigate", "browser_preview", "browser_screenshot", "browser_snapshot", "browser_tabs"].iter().map(|name| spec(name, Loading::Deferred)).collect();
         let mut tools = vec![&read, &bash];
         tools.extend(browser.iter());
-        let text = guide(folder.path(), "2026-12-06", &tools, None);
+        let text = guide(folder.path(), "2026-12-06", &tools, None, false);
         let (_, reach) = text.split_once("## When to reach for WackCode's tools").expect("the section");
         let line = reach.lines().find(|line| line.starts_with("- Browser (")).expect("a browser line");
         assert!(line.starts_with("- Browser (browser_preview, browser_navigate, browser_snapshot, browser_screenshot, and the other browser_* tools)"), "{line}");
@@ -515,10 +519,10 @@ mod tests {
         // The section comes before the tool list, which still names every tool.
         assert!(text.find("## When to reach").unwrap() < text.find("## More tools").unwrap());
 
-        let none = guide(folder.path(), "2026-12-06", &[&read, &bash], None);
+        let none = guide(folder.path(), "2026-12-06", &[&read, &bash], None, false);
         assert!(!none.contains("## When to reach") && !none.contains("Browser ("), "nothing to reach for");
         let navigate = spec("browser_navigate", Loading::Deferred);
-        let alone = guide(folder.path(), "2026-12-06", &[&navigate], None);
+        let alone = guide(folder.path(), "2026-12-06", &[&navigate], None, false);
         assert!(alone.contains("browser_navigate opens an address") && !alone.contains("browser_preview"), "no project, no preview");
     }
 
@@ -527,12 +531,12 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let names = ["computer_act", "web_search", "web_fetch", "canvas", "canvas_guide", "mcp__notes__search"];
         let specs: Vec<ToolSpec> = names.iter().map(|name| spec(name, Loading::Deferred)).collect();
-        let text = guide(folder.path(), "2026-12-06", &specs.iter().collect::<Vec<_>>(), None);
+        let text = guide(folder.path(), "2026-12-06", &specs.iter().collect::<Vec<_>>(), None, false);
         for line in ["- Computer use (computer_*):", "- Web (web_search, web_fetch):", "read the best results with web_fetch", "- Canvas (canvas):", "Read canvas_guide", "- Connected tools:"] {
             assert!(text.contains(line), "{line}");
         }
         let fetch = spec("web_fetch", Loading::Always);
-        let text = guide(folder.path(), "2026-12-06", &[&fetch], None);
+        let text = guide(folder.path(), "2026-12-06", &[&fetch], None, false);
         assert!(text.contains("- Web (web_fetch): current and outside facts, instead of guessing. Page reading cannot search"));
         assert!(!text.contains("search for them by name"), "a loaded tool needs no search");
     }
@@ -541,7 +545,7 @@ mod tests {
     fn the_guide_lists_loaded_and_deferred_tools_apart() {
         let folder = tempfile::tempdir().unwrap();
         let (read, browser) = (spec("read", Loading::Always), spec("browser", Loading::Deferred));
-        let guide = guide(folder.path(), "2026-11-14", &[&read, &browser], None);
+        let guide = guide(folder.path(), "2026-11-14", &[&read, &browser], None, false);
         assert!(guide.contains("Today is 2026-11-14."));
         assert!(guide.contains("it is not a Git repository"));
         let (tools, more) = guide.split_once("## More tools").unwrap();
@@ -551,6 +555,27 @@ mod tests {
         // Only a loaded tool's rules are listed.
         let (_, rules) = tools.split_once("## Using these tools").unwrap();
         assert_eq!(rules.trim(), "- Use read with care.");
+    }
+
+    #[test]
+    fn a_projectless_guide_explains_the_rules_and_reads_no_instruction_files() {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("AGENTS.md"), "Home rules").unwrap();
+        let workspace = folder.path().join("work");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let text = guide(&workspace, "2026-12-21", &[], None, true);
+        for line in ["This chat has no project", "the user decides where files live", "ask before creating it", "private scratch workspace", "not covered by the chat's rewind checkpoints", "adopt it from the chat's menu"] {
+            assert!(text.contains(line), "{line}");
+        }
+        assert!(!text.contains("Git repository"), "no Git line for a workspace");
+        // The folder's own instruction file, above the workspace, does not reach the prompt.
+        let parts = system("Core", &workspace, "2026-12-21", &[], None, true);
+        assert_eq!(parts.len(), 2);
+        assert!(parts.iter().all(|part| !part.text.contains("Home rules")));
+        // A normal chat in the same folder still reads it.
+        let parts = system("Core", &workspace, "2026-12-21", &[], None, false);
+        assert_eq!(parts.len(), 3);
+        assert!(parts[2].text.contains("Home rules"));
     }
 
     #[test]
@@ -570,7 +595,7 @@ mod tests {
             .collect();
         assert_eq!(found, ["Root rules", "App rules"]);
 
-        let parts = system("Core", &inner, "2026-11-14", &[], None);
+        let parts = system("Core", &inner, "2026-11-14", &[], None, false);
         assert_eq!(parts[0].text, "Core");
         assert!(parts[1].text.contains("it is a Git repository"));
         assert!(parts[2].text.contains("App rules"));
@@ -598,16 +623,16 @@ mod tests {
     fn commit_attribution_appears_only_while_a_model_is_named() {
         let folder = tempfile::tempdir().unwrap();
         let trailer = format!("Co-authored-by: GPT-5.6 (WackCode) <{WACKCODE_COAUTHOR_EMAIL}>");
-        let with = guide(folder.path(), "2026-11-14", &[], Some("GPT-5.6"));
+        let with = guide(folder.path(), "2026-11-14", &[], Some("GPT-5.6"), false);
         assert!(with.contains(&format!(
             "Commit attribution: end each commit message you write with a blank line and then exactly this trailer, which names the model running now: {trailer}. A final -m adds it correctly."
         )));
         assert!(with.contains("Use it as written even when earlier commits in this chat carry a different one, and never amend or rewrite those to match."));
         assert!(with.contains("it is not a Git repository"));
 
-        assert!(!guide(folder.path(), "2026-11-14", &[], None).contains("Co-authored-by"));
-        assert!(!guide(folder.path(), "2026-11-14", &[], Some("")).contains("Commit attribution"));
-        assert!(!guide(folder.path(), "2026-11-14", &[], Some("   ")).contains("Commit attribution"));
+        assert!(!guide(folder.path(), "2026-11-14", &[], None, false).contains("Co-authored-by"));
+        assert!(!guide(folder.path(), "2026-11-14", &[], Some(""), false).contains("Commit attribution"));
+        assert!(!guide(folder.path(), "2026-11-14", &[], Some("   "), false).contains("Commit attribution"));
         assert!(WACKCODE_COAUTHOR_EMAIL.ends_with("+wackcode-agent[bot]@users.noreply.github.com"));
         assert!(WACKCODE_COAUTHOR_EMAIL.split_once('+').is_some_and(|(id, _)| !id.is_empty() && id.chars().all(|c| c.is_ascii_digit())));
     }

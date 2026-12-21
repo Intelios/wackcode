@@ -479,6 +479,23 @@ pub enum ChatPick {
     CopyPath,
     CloseTab,
     Archive,
+    /// A no-project chat takes on the folder the AI is building in, becoming a project chat.
+    Adopt,
+}
+
+/// The adoption bar's Adopt: the chat takes on the folder the model has been writing in.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = wackcode, no_json)]
+pub struct AdoptProject {
+    pub chat: String,
+    pub folder: String,
+}
+
+/// The adoption bar's Dismiss.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = wackcode, no_json)]
+pub struct DismissAdoption {
+    pub chat: String,
 }
 
 /// A row of a chat's right-click menu.
@@ -817,7 +834,8 @@ pub struct SelectChat {
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = wackcode, no_json)]
 pub struct NewChatIn {
-    pub project: String,
+    /// The project's id; `None` starts a no-project new chat.
+    pub project: Option<String>,
 }
 
 /// One of the Chat area's idea chips: fills the new chat's composer (`chat_area::IDEAS`).
@@ -839,7 +857,8 @@ pub struct ToggleProject {
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = wackcode, no_json)]
 pub struct ChooseNewChatProject {
-    pub project: String,
+    /// The project's id; `None` is the list's No project row.
+    pub project: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Action)]

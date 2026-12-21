@@ -43,6 +43,7 @@ pub fn sidebar(selected: Selected) -> SidebarData {
         open: false,
         active: false,
         pinned,
+        scratch: false,
     };
     SidebarData {
         area: wack_core::ChatKind::Code,
@@ -59,6 +60,7 @@ pub fn sidebar(selected: Selected) -> SidebarData {
                 open: true,
                 active: true,
                 pinned: true,
+                scratch: false,
                 chats: vec![
                     chat("Fix the SSE decoder tail", "now", ChatState::Idle, Selected::Finished),
                     chat("Honour Retry-After", "8s", ChatState::Working, Selected::Working),
@@ -95,6 +97,35 @@ pub fn picker_projects() -> Vec<crate::shell::PickerProject> {
         project("TokenTrail", "~/Documents/Projects/TokenTrail", false),
         project("duck-pond", "~/Code/duck-pond", false),
     ]
+}
+
+/// The Code sidebar with a "No project" group after the ordinary projects: two chats under it,
+/// one working.
+pub fn sidebar_no_project(selected: Selected) -> SidebarData {
+    let mut data = sidebar(selected);
+    let chat = |title: &'static str, age: &'static str, state, this: Selected| ChatRow {
+        id: title.into(),
+        title: title.into(),
+        look: Default::default(),
+        age: age.into(),
+        state,
+        selected: selected == this && this != Selected::None,
+        confirming_archive: false,
+        fresh: false,
+    };
+    data.projects.push(crate::sidebar::ProjectRow {
+        id: "no-project".into(),
+        name: "No project".into(),
+        open: true,
+        active: false,
+        pinned: false,
+        scratch: true,
+        chats: vec![
+            chat("A tide-pool screensaver", "now", ChatState::Working, Selected::None),
+            chat("Little CSV tidier", "2h", ChatState::Idle, Selected::None),
+        ],
+    });
+    data
 }
 
 pub fn project() -> ProjectInfo {
@@ -181,6 +212,7 @@ pub fn composer_empty(roomy: bool) -> ComposerData {
         menu: None,
         slash: None,
         hint: None,
+        adoption: None,
         question: None,
         access: None,
         todos: None,

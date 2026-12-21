@@ -11,7 +11,10 @@ nullable `workspace` (execution directory), `provider`, `model`, `purpose`, null
 `subagent_id`, `outcome`, and nullable `tokens`. Two additive fields may follow: nullable
 `provider_name` (the connection's name as the user typed it) and, last, `mode`: `code` (a
 project's chat) or `chat` (the Chat area, whose records have a null `project` and the chat's
-scratchpad as `workspace`). Readers treat an absent `mode` as `code`.
+scratchpad as `workspace`). A no-project chat's records are `mode: "code"` with a null
+`project` and the chat's private workspace as `workspace`, indistinguishable from a project
+chat's until the chat adopts a folder — after adoption its records carry the project root
+like any other. Readers treat an absent `mode` as `code`.
 
 Purposes: `chat`, `subagent`, `title`, `compaction`, `branch_summary`, `goal_verification`,
 `commit_message`, `step_summary` (a settled group of steps' one-line label, from its own small

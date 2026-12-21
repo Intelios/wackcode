@@ -13,7 +13,7 @@ use crate::{
     settings::{ProviderForm, ProvidersData, Section, SettingsData},
     fixtures::{self, Selected},
     flock::FlockSheet,
-    shell::{Body, Screen, Shell},
+    shell::{Body, ProjectInfo, Screen, Shell},
     specimen::Specimen,
     tags,
     text_field::TextField,
@@ -72,11 +72,12 @@ pub fn all() -> Vec<Scene> {
                     Shell::showing_tabs(
                         fixtures::sidebar(Selected::None),
                         Screen::NewChat {
+                            no_project: false,
                             project: fixtures::project(),
                             composer: fixtures::composer_empty(true),
                             notice: None,
                         },
-                        crate::shell::StripData { project_picker: Some(fixtures::picker_projects()), ..fixtures::strip(None) },
+                        crate::shell::StripData { project_picker: Some(crate::shell::ProjectPicker { projects: fixtures::picker_projects(), no_project_current: false }), ..fixtures::strip(None) },
                     )
                 })
                 .into()
@@ -91,11 +92,38 @@ pub fn all() -> Vec<Scene> {
                     Shell::showing_tabs(
                         fixtures::sidebar(Selected::None),
                         Screen::NewChat {
+                            no_project: false,
                             project: fixtures::project(),
                             composer: fixtures::composer_empty(true),
                             notice: None,
                         },
                         fixtures::strip(None),
+                    )
+                })
+                .into()
+            },
+        },
+        Scene {
+            name: "new-chat-no-project",
+            description: "The no-project new chat: kicker, guidance about choosing where files live, no path or branch.",
+            size: WINDOW,
+            build: |_, cx| {
+                cx.new(|_| {
+                    Shell::showing_tabs(
+                        fixtures::sidebar(Selected::None),
+                        Screen::NewChat {
+                            no_project: true,
+                            project: ProjectInfo { name: "No project".into(), path: "".into(), branch: None },
+                            composer: {
+                                let mut composer = fixtures::composer_empty(true);
+                                if let Input::Drawn { ref mut placeholder, .. } = composer.input {
+                                    *placeholder = crate::app::NO_PROJECT_PLACEHOLDER.into();
+                                }
+                                composer
+                            },
+                            notice: None,
+                        },
+                        crate::shell::StripData { commands: None, ..fixtures::strip(None) },
                     )
                 })
                 .into()
@@ -129,7 +157,7 @@ pub fn all() -> Vec<Scene> {
             size: WINDOW,
             build: |_, cx| {
                 let sidebar = fixtures::sidebar_searching(cx);
-                let screen = Screen::NewChat { project: fixtures::project(), composer: fixtures::composer_empty(true), notice: None };
+                let screen = Screen::NewChat { project: fixtures::project(), no_project: false, composer: fixtures::composer_empty(true), notice: None };
                 cx.new(|_| Shell::showing_tabs(sidebar, screen, fixtures::strip(None))).into()
             },
         },
@@ -148,7 +176,7 @@ pub fn all() -> Vec<Scene> {
             size: WINDOW,
             build: |_, cx| {
                 let sidebar = fixtures::sidebar_archived_transition(cx);
-                let screen = Screen::NewChat { project: fixtures::project(), composer: fixtures::composer_empty(true), notice: None };
+                let screen = Screen::NewChat { project: fixtures::project(), no_project: false, composer: fixtures::composer_empty(true), notice: None };
                 cx.new(|_| Shell::showing_tabs(sidebar, screen, fixtures::strip(None)).with_archived_shown(0.45)).into()
             },
         },
@@ -159,7 +187,7 @@ pub fn all() -> Vec<Scene> {
             build: |_, cx| {
                 let sidebar = fixtures::sidebar_archived_transition(cx);
                 let picture = over(fixtures::backdrop(wack_core::Texture::None), cx);
-                let screen = Screen::NewChat { project: fixtures::project(), composer: fixtures::composer_empty(true), notice: None };
+                let screen = Screen::NewChat { project: fixtures::project(), no_project: false, composer: fixtures::composer_empty(true), notice: None };
                 cx.new(|_| Shell::showing_tabs(sidebar, screen, fixtures::strip(None)).with_backdrop(picture).with_archived_shown(0.45)).into()
             },
         },
@@ -235,6 +263,7 @@ pub fn all() -> Vec<Scene> {
                     Shell::showing(
                         fixtures::sidebar(Selected::None),
                         Screen::NewChat {
+                            no_project: false,
                             project: fixtures::project(),
                             composer: fixtures::composer_empty(true),
                             notice: Some("Add a connection in Settings › Providers to start chatting.".into()),
@@ -288,6 +317,49 @@ pub fn all() -> Vec<Scene> {
                             composer: fixtures::composer_after_turn(Input::Field(field)),
                         },
                         fixtures::strip(Some(fixtures::FINISHED_TITLE)),
+                    )
+                })
+                .into()
+            },
+        },
+        Scene {
+            name: "chat-adoption-offer",
+            description: "A no-project chat whose model is writing in ~/Projects/tide-pool: the composer's adoption bar offers Adopt and Dismiss.",
+            size: size(px(1180.), px(1080.)),
+            build: |_, cx| {
+                let field = cx.new(|cx| TextField::new(Type::Body, crate::chat::FOLLOW_UP_PLACEHOLDER, cx).multiline(12));
+                let mut composer = fixtures::composer_after_turn(Input::Field(field));
+                composer.adoption = Some(("tide-pool-chat".into(), "~/Projects/tide-pool".into(), "/Users/you/Projects/tide-pool".into()));
+                cx.new(|_| {
+                    Shell::showing_tabs(
+                        fixtures::sidebar_no_project(Selected::Finished),
+                        Screen::Chat {
+                            title: fixtures::FINISHED_TITLE.into(),
+                            project: ProjectInfo { name: "No project".into(), path: "".into(), branch: None },
+                            body: Body::Items(fixtures::finished_turn()),
+                            composer,
+                        },
+                        crate::shell::StripData { commands: None, ..fixtures::strip(Some(fixtures::FINISHED_TITLE)) },
+                    )
+                })
+                .into()
+            },
+        },
+        Scene {
+            name: "sidebar-no-project",
+            description: "The Code sidebar with the No project group at the foot of its projects: open, one chat working, no pin or remove.",
+            size: WINDOW,
+            build: |_, cx| {
+                cx.new(|_| {
+                    Shell::showing_tabs(
+                        fixtures::sidebar_no_project(Selected::Finished),
+                        Screen::Chat {
+                            title: fixtures::FINISHED_TITLE.into(),
+                            project: ProjectInfo { name: "No project".into(), path: "".into(), branch: None },
+                            body: Body::Items(fixtures::finished_turn()),
+                            composer: fixtures::composer_after_turn(Input::Drawn { text: None, placeholder: crate::chat::FOLLOW_UP_PLACEHOLDER.into() }),
+                        },
+                        crate::shell::StripData { commands: None, ..fixtures::strip(Some(fixtures::FINISHED_TITLE)) },
                     )
                 })
                 .into()
@@ -1634,6 +1706,7 @@ pub fn all() -> Vec<Scene> {
                     Shell::showing_tabs(
                         fixtures::sidebar(Selected::None),
                         Screen::NewChat {
+                            no_project: false,
                             project: fixtures::project(),
                             composer: ComposerData {
                                 chat_area: false,
@@ -1907,7 +1980,7 @@ pub fn all() -> Vec<Scene> {
             size: WINDOW,
             build: |_, cx| {
                 let composer = fixtures::composer_after_turn(crate::composer::Input::Drawn { text: None, placeholder: "Reply, or ask for the next change".into() });
-                let facts = crate::context_menu::ChatFacts { chat: fixtures::FINISHED_TITLE.into(), chat_area: false, has_file: true, tab_open: true, sidebar: true };
+                let facts = crate::context_menu::ChatFacts { chat: fixtures::FINISHED_TITLE.into(), chat_area: false, projectless: false, has_file: true, tab_open: true, sidebar: true };
                 cx.new(|_| {
                     Shell::showing_tabs(
                         fixtures::sidebar(Selected::Working),
@@ -2511,6 +2584,7 @@ pub fn all() -> Vec<Scene> {
                     Shell::showing_tabs(
                         fixtures::sidebar(Selected::None),
                         Screen::NewChat {
+                            no_project: false,
                             project: fixtures::project(),
                             composer: fixtures::composer_empty(true),
                             notice: None,
@@ -2541,6 +2615,7 @@ pub fn all() -> Vec<Scene> {
                     Shell::showing_tabs(
                         fixtures::sidebar(Selected::None),
                         Screen::NewChat {
+                            no_project: false,
                             project: fixtures::project(),
                             composer: fixtures::composer_empty(true),
                             notice: Some("Add a connection in Settings › Providers to start chatting.".into()),
@@ -2743,6 +2818,7 @@ pub fn all() -> Vec<Scene> {
                     Shell::showing_tabs(
                         fixtures::sidebar(Selected::None),
                         Screen::NewChat {
+                            no_project: false,
                             project: fixtures::project(),
                             composer: fixtures::composer_empty(true),
                             notice: None,

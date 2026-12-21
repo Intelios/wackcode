@@ -1,7 +1,9 @@
 //! A chat's history on disk: one append-only JSON-lines file.
 //!
 //! Every line is written whole and flushed, so the worst a crash can leave is a cut-off last
-//! line, which opening drops. The file is only ever appended to. A compaction is one more line;
+//! line, which opening drops. The file is only ever appended to — with one exception:
+//! [`re_root`] rewrites the Meta line in place when a no-project chat adopts its folder, the
+//! one change that never alters the conversation. A compaction is one more line;
 //! what came before it stays in the file but is no longer sent to the model.
 //!
 //! The user can take the conversation back to just before one of their messages (rewinding,
@@ -619,6 +621,31 @@ impl Session {
         &self.cwd
     }
 
+    /// Moves the session's working folder to `cwd` by rewriting its Meta line in place — the one
+    /// line that is never appended. Used when a no-project chat adopts its project folder: the
+    /// conversation carries on, only where it works changes. Call it only while no run holds the
+    /// file. After it, every open of the file — a run, a rewind, disaster recovery — sees the new
+    /// folder.
+    pub fn re_root(path: &Path, cwd: &Path) -> Result<(), String> {
+        let bytes = std::fs::read(path).map_err(|error| format!("Could not read the session file: {error}"))?;
+        let newline = bytes.iter().position(|byte| *byte == b'\n').ok_or("This file is not a WackCode session.")?;
+        let mut meta: Entry = serde_json::from_slice(&bytes[..newline]).map_err(|_| "This file is not a WackCode session.".to_string())?;
+        let Entry::Meta { cwd: folder, .. } = &mut meta else {
+            return Err("This file is not a WackCode session.".to_string());
+        };
+        if folder == cwd {
+            return Ok(());
+        }
+        *folder = cwd.to_path_buf();
+        let line = serde_json::to_vec(&meta).map_err(|error| format!("Could not write the session file: {error}"))?;
+        let mut rewritten = line;
+        rewritten.extend_from_slice(&bytes[newline..]);
+        let temporary = path.with_extension("jsonl.re-root");
+        std::fs::write(&temporary, &rewritten).map_err(|error| format!("Could not write the session file: {error}"))?;
+        std::fs::rename(&temporary, path).map_err(|error| format!("Could not write the session file: {error}"))?;
+        Ok(())
+    }
+
     pub fn messages(&self) -> &[Message] {
         &self.messages
     }
@@ -804,6 +831,37 @@ mod tests {
         assert_eq!(summary.first_prompt.as_deref(), Some("hello"));
         assert!(summary.created_ms > 0);
         assert!(summary.updated_ms >= summary.created_ms);
+    }
+
+    #[test]
+    fn re_rooting_rewrites_only_the_meta_line() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("sessions/chat.jsonl");
+        let workspace = folder.path().join("workspace");
+        let project = folder.path().join("project");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        let mut session = Session::create(&path, &workspace).unwrap();
+        session.push(Message::user("build it"), None).unwrap();
+        session.push(Message { role: Role::Assistant, content: vec![Block::Text { text: "done".into() }] }, None).unwrap();
+        drop(session);
+        let before = std::fs::read_to_string(&path).unwrap();
+
+        Session::re_root(&path, &project).unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        // Everything past the Meta line is byte-identical; the Meta line differs only in cwd.
+        assert_eq!(before[before.find('\n').unwrap()..], after[after.find('\n').unwrap()..]);
+        assert!(after.lines().next().unwrap().contains(&format!("\"cwd\":\"{}\"", project.display())));
+        let reopened = Session::open(&path).unwrap();
+        assert_eq!(reopened.cwd(), project);
+        assert_eq!(reopened.messages().len(), 2);
+        assert_eq!(summarize(&path).unwrap().cwd, project);
+
+        // Re-rooting to the same folder writes nothing; a non-session file is refused.
+        assert!(Session::re_root(&path, &project).is_ok());
+        let other = folder.path().join("other.jsonl");
+        std::fs::write(&other, "not a session\n").unwrap();
+        assert!(Session::re_root(&other, &project).is_err());
     }
 
     #[test]

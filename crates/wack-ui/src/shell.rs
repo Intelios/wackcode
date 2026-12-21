@@ -53,7 +53,7 @@ use crate::{
         NewChat, NewChatIn, SelectDraft, CloseDraft, NewTerminal, NewTerminalWith, TogglePaneMenu, ClosePaneMenu, HideSidePanel, ToggleSidePanel, RevealProject, OpenPaneKind, NextTab, OpenEffortMenu, OpenModelMenu, OpenSettings,
         OpenSettingsSection, PinProject, PreviousTab, RecoverFresh, RemoveConnection, RemovePicture, ShowCommandOutput, ShowPicture, ShuffleBackdrop, ToggleBackdropShuffle, ToggleModelLogos, RemoveProject, ResetDockSize,
         PickCommand, RetryFailedTurn, RetryNow, RetryWorkspaceFiles, SelectChat, Send, Stop, StopCommand, ToggleAutoRetry, MoveToBackground, ToggleTasks, ToggleTasksPane, StopTask, ShowTask, ToggleAgentsPane, ShowTeam, ToggleBrowserPane, ToggleCanvasPane, ShowCanvas, TogglePlanPane, ShowPlan, SavePlanDoc, WriteInComposer, ShowAgent, StopAgent, ShowChanges, ToggleChanges, ToggleProject, ToggleSidebar, ToggleTerminal, TriggerProjectCommand, Unqueue,
-        ToggleAutoTitles, ToggleTitleModels, ChooseTitleModel, ToggleStepSummaries, ToggleSummaryModels, ChooseSummaryModel, ToggleAutocomplete, TogglePersonalization, ToggleAutocompleteModels, ChooseAutocompleteModel, RenameChat, RenameChatAt, CancelRename, ToggleProjectPicker, CloseProjectPicker, ChooseNewChatProject, OpenChatMenu, CloseChatMenu, ChatMenuPick, ChatPick, OpenPromptMenu, ClosePromptMenu, CopyPrompt, EditPrompt, CancelEdit, SendEdit, RewindPrompt, RetryPrompt, CancelRewind, ToggleRewindFile, ToggleRewindFiles, ConfirmRewind, UndoRewind, ToggleModelReasoning, ToggleModelRow, ToggleModelVision, AttachPictures, AttachFiles, AttachTerminalSelection, RemoveAttachment, InsertFile, RemoveFile, SteerQueued, RemoveQueued, OpenPicture, ClosePicture, StepPicture,
+        ToggleAutoTitles, ToggleTitleModels, ChooseTitleModel, ToggleStepSummaries, ToggleSummaryModels, ChooseSummaryModel, ToggleAutocomplete, TogglePersonalization, ToggleAutocompleteModels, ChooseAutocompleteModel, RenameChat, RenameChatAt, CancelRename, ToggleProjectPicker, CloseProjectPicker, ChooseNewChatProject, OpenChatMenu, CloseChatMenu, ChatMenuPick, ChatPick, AdoptProject, DismissAdoption, OpenPromptMenu, ClosePromptMenu, CopyPrompt, EditPrompt, CancelEdit, SendEdit, RewindPrompt, RetryPrompt, CancelRewind, ToggleRewindFile, ToggleRewindFiles, ConfirmRewind, UndoRewind, ToggleModelReasoning, ToggleModelRow, ToggleModelVision, AttachPictures, AttachFiles, AttachTerminalSelection, RemoveAttachment, InsertFile, RemoveFile, SteerQueued, RemoveQueued, OpenPicture, ClosePicture, StepPicture,
         StartSuggestion, DismissSuggestion, CopySuggestion, OpenChat,
         ArchiveChat, ArchiveCurrentChat, ClearSearch, RevealScratchpadFile, DeleteAllArchived, DeleteArchivedChat, ToggleArchived, UnarchiveChat,
         ToggleModelEffort, SetModelFormat, SwitchSkill, SwitchSkillFolder, RemoveSkillFolder, OpenSkill, CopySkill, ChooseSkillUse, NewSkill, SaveSkill,
@@ -173,7 +173,7 @@ pub struct FailedData {
 pub enum Screen {
     /// No project yet: the first launch.
     Welcome { notice: Option<SharedString>, unconfigured: bool },
-    NewChat { project: ProjectInfo, composer: ComposerData, notice: Option<SharedString> },
+    NewChat { project: ProjectInfo, no_project: bool, composer: ComposerData, notice: Option<SharedString> },
     /// The Chat area's new chat: a greeting for the hour ("Good evening"), a few ideas to start
     /// from (indexes into `chat_area::IDEAS`), and the composer.
     ChatHero { greeting: SharedString, ideas: Vec<usize>, composer: ComposerData, notice: Option<SharedString> },
@@ -794,7 +794,7 @@ impl Shell {
         let app = self.app()?.read(cx);
         match app.selection() {
             Selection::Chat(id) => app.session(id).map(|session| &session.read(cx).panes),
-            Selection::NewChat(_) | Selection::NewChatArea => app.current_new_chat_panes(),
+            Selection::NewChat(_) | Selection::NewChatNoProject | Selection::NewChatArea => app.current_new_chat_panes(),
             Selection::Welcome | Selection::Settings => None,
         }
     }
@@ -807,7 +807,7 @@ impl Shell {
                 let session = app.read(cx).session(&id).cloned()?;
                 Some(session.update(cx, |session, cx| session.change_layout(cx, change)))
             }
-            Selection::NewChat(_) | Selection::NewChatArea => app.update(cx, |app, cx| app.change_new_chat_layout(cx, change)),
+            Selection::NewChat(_) | Selection::NewChatNoProject | Selection::NewChatArea => app.update(cx, |app, cx| app.change_new_chat_layout(cx, change)),
             Selection::Welcome | Selection::Settings => None,
         }
     }
@@ -1579,12 +1579,12 @@ impl Render for Shell {
                 let ground = (clearness > 0.).then_some(Hsla { a: theme.cover(), ..theme.window });
                 (div(), arrive("arrive-welcome".into(), welcome(notice, unconfigured, ground, &theme).into_any_element()))
             }
-            Screen::NewChat { project, mut composer, notice } => {
+            Screen::NewChat { project, no_project, mut composer, notice } => {
                 let id = format!("arrive-new-chat-{}", project.path);
                 let ground = (clearness > 0.).then_some(Hsla { a: theme.cover(), ..theme.window });
                 composer.surface = CardSurface::Glass { blur: over_picture };
                 composer.sent_at = None;
-                let body = new_chat(project, composer, &strip, viewport, notice, ground, &theme).into_any_element();
+                let body = new_chat(project, no_project, composer, &strip, viewport, notice, ground, &theme).into_any_element();
                 (tab_strip(&strip, &tray, &theme), arrive(id, body))
             }
             Screen::ChatHero { greeting, ideas, mut composer, notice } => {
@@ -1822,7 +1822,10 @@ impl Render for Shell {
                 }))
                 .on_action(cx.listener(|shell, action: &NewChatIn, _, cx| {
                     let project = action.project.clone();
-                    shell.with_app(cx, |app, cx| app.new_chat(Some(project), cx));
+                    shell.with_app(cx, |app, cx| match project {
+                        Some(project) => app.new_chat(Some(project), cx),
+                        None => app.new_chat_no_project(cx),
+                    });
                 }))
                 .on_action(cx.listener(Self::add_folder))
                 .on_action(cx.listener(Self::recover_fresh))
@@ -1887,6 +1890,15 @@ impl Render for Shell {
                     shell.with_app(cx, |app, cx| app.confirm_rewind_on_screen(files, cx));
                 }))
                 .on_action(cx.listener(|shell, _: &UndoRewind, _, cx| shell.with_app(cx, |app, cx| app.undo_rewind(cx))))
+                .on_action(cx.listener(|shell, action: &AdoptProject, _, cx| {
+                    let chat = action.chat.clone();
+                    let folder = std::path::PathBuf::from(&action.folder);
+                    shell.with_app(cx, |app, cx| app.adopt_project(&chat, &folder, cx));
+                }))
+                .on_action(cx.listener(|shell, action: &DismissAdoption, _, cx| {
+                    let chat = action.chat.clone();
+                    shell.with_app(cx, |app, cx| app.dismiss_adoption(&chat, cx));
+                }))
                 .on_action(cx.listener(|shell, action: &ChatMenuPick, window, cx| {
                     let chat = action.chat.clone();
                     match action.pick {
@@ -1896,6 +1908,23 @@ impl Render for Shell {
                         ChatPick::Rename => {
                             shell.with_app(cx, |app, cx| app.select(Selection::Chat(chat.clone()), cx));
                             shell.begin_rename(&chat, RenamePlace::Header, window, cx);
+                        }
+                        ChatPick::Adopt => {
+                            let Some(app) = shell.app() else { return };
+                            let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
+                                files: false,
+                                directories: true,
+                                multiple: false,
+                                prompt: Some("Adopt".into()),
+                            });
+                            cx.spawn(async move |_, cx| {
+                                if let Ok(Ok(Some(paths))) = paths.await
+                                    && let Some(folder) = paths.first()
+                                {
+                                    app.update(cx, |app, cx| app.adopt_project(&chat, folder, cx));
+                                }
+                            })
+                            .detach();
                         }
                         pick => shell.with_app(cx, |app, cx| app.chat_menu_pick(&chat, pick, cx)),
                     }
@@ -3044,7 +3073,7 @@ pub struct StripData {
     pub commands: Option<[CommandButtonData; 2]>,
     pub command_editor: Option<CommandEditorData>,
     /// The New Chat screen's list of projects, while it is open.
-    pub project_picker: Option<Vec<PickerProject>>,
+    pub project_picker: Option<ProjectPicker>,
 }
 
 /// A project in the New Chat screen's list.
@@ -3057,6 +3086,14 @@ pub struct PickerProject {
     pub pinned: bool,
     /// The project the new chat is in now.
     pub current: bool,
+}
+
+/// The New Chat screen's project list open: every project, and whether the new chat is the
+/// No project one.
+#[derive(Clone)]
+pub struct ProjectPicker {
+    pub projects: Vec<PickerProject>,
+    pub no_project_current: bool,
 }
 
 impl StripData {
@@ -3091,6 +3128,13 @@ fn live_view(app: &AppState, window: &Window, cx: &App) -> (SidebarData, Screen,
     };
     let asking = |chat: &str, which: RowConfirm| app.confirming.as_ref().is_some_and(|(asking, what)| asking == chat && *what == which);
     let project_name = |chat: &wack_core::Chat| chat.project.as_deref().and_then(|id| store.project(id)).map(|project| project.name.clone());
+    // Where an archived chat sat: its project's name, "No project" for one that never adopted a
+    // folder, or "Chat" for the Chat area.
+    let place_name = |chat: &wack_core::Chat| {
+        project_name(chat).unwrap_or_else(|| {
+            if chat.kind == wack_core::ChatKind::Code && !chat.is_chat_area() { "No project".into() } else { "Chat".into() }
+        })
+    };
     // What a search looks in: the title, and in Code the project's name.
     let found = |chat: &wack_core::Chat| !searching || crate::sidebar::matches_search(&format!("{} {}", chat.title, project_name(chat).unwrap_or_default()), &terms);
     if app.archived_open {
@@ -3104,7 +3148,7 @@ fn live_view(app: &AppState, window: &Window, cx: &App) -> (SidebarData, Screen,
                     id: chat.id.clone().into(),
                     title: chat.title.clone().into(),
                     age: AppState::age(chat.archived.unwrap_or(chat.updated)).into(),
-                    place: project_name(chat).unwrap_or_else(|| "Chat".into()).into(),
+                    place: place_name(chat).into(),
                     selected: *app.selection() == Selection::Chat(chat.id.clone()),
                     confirming: [RowConfirm::Unarchive, RowConfirm::Delete].into_iter().find(|which| asking(&chat.id, *which)),
                 })
@@ -3148,11 +3192,26 @@ fn live_view(app: &AppState, window: &Window, cx: &App) -> (SidebarData, Screen,
             open: searching || app.is_open(&project.id),
             active: app.project_active(&project.id),
             pinned: project.pinned,
+            scratch: false,
         };
         if project.pinned {
             sidebar.pinned.push(row);
         } else {
             sidebar.projects.push(row);
+        }
+    }
+    if area == ChatKind::Code {
+        let chats: Vec<ChatRow> = store.unprojected_code_chats().into_iter().filter(|chat| found(chat)).map(&row).collect();
+        if !chats.is_empty() {
+            sidebar.projects.push(ProjectRow {
+                id: crate::app::NO_PROJECT_PANES.into(),
+                name: "No project".into(),
+                chats,
+                open: searching || app.is_open(crate::app::NO_PROJECT_PANES),
+                active: app.projectless_active(),
+                pinned: false,
+                scratch: true,
+            });
         }
     }
 
@@ -3163,6 +3222,61 @@ fn live_view(app: &AppState, window: &Window, cx: &App) -> (SidebarData, Screen,
             branch: app.branch(id).map(|branch| branch.to_string().into()),
         })
     };
+    // The new-chat screen is the same for a project and for no project but what it names and
+    // the line under the name.
+    let new_chat_screen = |project: ProjectInfo, no_project: bool| {
+
+        let show_logos = store.appearance().model_logos;
+        let resolved = store.resolve_default(ChatKind::Code);
+        let (model, effort) = model_words(resolved.as_ref());
+        let team = team_parts(app, app.new_chat_team.as_ref(), false);
+        Screen::NewChat {
+            project,
+            no_project,
+            composer: ComposerData {
+                chat_area: false,
+                archived: None,
+                input: Input::Field(app.draft.clone()),
+                model,
+                brand: model_brand(resolved.as_ref(), show_logos),
+                effort,
+                ultra_effort: is_ultra(resolved.as_ref()),
+                crew: team.0,
+                crew_at_work: None,
+                mode: app.new_chat_mode,
+                key: "new-chat".into(),
+                meter: None,
+                context_open: false,
+                working: false,
+                waiting: Vec::new(),
+                roomy: true,
+                menu: menu_data(app, resolved.as_ref(), Some(team.1)),
+                slash: app.slash_data(None),
+                hint: app.command_hint(None, cx),
+                adoption: None,
+                question: None,
+                access: None,
+                todos: None,
+                activity: None,
+                todos_open: false,
+                tasks: Vec::new(),
+                tasks_open: false,
+                changes: None,
+                foreground: false,
+                attachments: app.draft_attachments.clone(),
+                files: app.draft_files.clone(),
+                model_missing: None,
+                pictures_refused: app.pictures_refused_for(resolved.as_ref(), app.draft_attachments.len()).map(Into::into),
+                files_refused: crate::attachments::files_problem(&app.draft_files).map(Into::into),
+                comments: None,
+                sent_at: None,
+                surface: CardSurface::Solid,
+                launch: None,
+            },
+            notice: app.notice.clone(),
+        }
+    };
+
     let screen = match app.selection() {
         Selection::Welcome => Screen::Welcome { notice: app.notice.clone(), unconfigured: store.connections().is_empty() },
         Selection::Settings => {
@@ -3248,6 +3362,7 @@ fn live_view(app: &AppState, window: &Window, cx: &App) -> (SidebarData, Screen,
                     menu: menu_data(app, resolved.as_ref(), None),
                     slash: app.slash_data(None),
                     hint: None,
+                    adoption: None,
                     question: None,
                     access: None,
                     todos: None,
@@ -3271,62 +3386,21 @@ fn live_view(app: &AppState, window: &Window, cx: &App) -> (SidebarData, Screen,
             }
         }
         Selection::NewChat(project) => match info(project) {
-            Some(project) => {
-                let show_logos = store.appearance().model_logos;
-                let resolved = store.resolve_default(ChatKind::Code);
-                let (model, effort) = model_words(resolved.as_ref());
-                let team = team_parts(app, app.new_chat_team.as_ref(), false);
-                Screen::NewChat {
-                    project,
-                    composer: ComposerData {
-                        chat_area: false,
-                        archived: None,
-                        input: Input::Field(app.draft.clone()),
-                        model,
-                        brand: model_brand(resolved.as_ref(), show_logos),
-                        effort,
-                        ultra_effort: is_ultra(resolved.as_ref()),
-                        crew: team.0,
-                        crew_at_work: None,
-                        mode: app.new_chat_mode,
-                        key: "new-chat".into(),
-                        meter: None,
-                        context_open: false,
-                        working: false,
-                        waiting: Vec::new(),
-                        roomy: true,
-                        menu: menu_data(app, resolved.as_ref(), Some(team.1)),
-                        slash: app.slash_data(None),
-                        hint: app.command_hint(None, cx),
-                        question: None,
-                        access: None,
-                        todos: None,
-                        activity: None,
-                        todos_open: false,
-                        tasks: Vec::new(),
-                        tasks_open: false,
-                        changes: None,
-                        foreground: false,
-                        attachments: app.draft_attachments.clone(),
-                        files: app.draft_files.clone(),
-                        model_missing: None,
-                        pictures_refused: app.pictures_refused_for(resolved.as_ref(), app.draft_attachments.len()).map(Into::into),
-                        files_refused: crate::attachments::files_problem(&app.draft_files).map(Into::into),
-                        comments: None,
-                        sent_at: None,
-                        surface: CardSurface::Solid,
-                        launch: None,
-                    },
-                    notice: app.notice.clone(),
-                }
-            }
+            Some(project) => new_chat_screen(project, false),
             None => Screen::Welcome { notice: None, unconfigured: store.connections().is_empty() },
         },
+        Selection::NewChatNoProject => new_chat_screen(ProjectInfo { name: "No project".into(), path: "".into(), branch: None }, true),
         Selection::Chat(id) => {
             let (Some(chat), Some(session)) = (store.chat(id), app.session(id)) else {
                 return (sidebar, Screen::Welcome { notice: None, unconfigured: store.connections().is_empty() }, StripData::default());
             };
-            let project = info(chat.project.as_deref().unwrap_or_default()).unwrap_or(ProjectInfo { name: "".into(), path: "".into(), branch: None });
+            let project = match chat.project.as_deref() {
+                Some(id) => info(id).unwrap_or(ProjectInfo { name: "".into(), path: "".into(), branch: None }),
+                None if chat.kind == wack_core::ChatKind::Code && !chat.is_chat_area() => {
+                    ProjectInfo { name: "No project".into(), path: "".into(), branch: None }
+                }
+                None => ProjectInfo { name: "".into(), path: "".into(), branch: None },
+            };
             let resolved = store.resolve(&chat.choice);
             let model_missing = store.chat_model_problem(chat);
             let (model, effort) = if model_missing.is_some() {
@@ -3367,6 +3441,9 @@ fn live_view(app: &AppState, window: &Window, cx: &App) -> (SidebarData, Screen,
                     menu: menu_data(app, resolved.as_ref(), team.map(|team| team.1)),
                     slash: app.slash_data(Some(id)),
                     hint: (!chat.is_chat_area()).then(|| app.command_hint(Some(id), cx)).flatten(),
+                    adoption: state
+                        .adoption_offer()
+                        .map(|folder| (chat.id.clone().into(), shown_path(&folder).into(), folder.to_string_lossy().into_owned().into())),
                     question: state.asking.as_ref().map(|asking| crate::question::QuestionData {
                         questions: asking.questions.clone(),
                         tab: asking.tab,
@@ -3442,7 +3519,21 @@ fn live_view(app: &AppState, window: &Window, cx: &App) -> (SidebarData, Screen,
                     })
                     .collect();
                 projects.sort_by_key(|project| !project.pinned);
-                Some(projects)
+                Some(ProjectPicker { projects, no_project_current: false })
+            }
+            Selection::NewChatNoProject if app.project_picker => {
+                let projects: Vec<PickerProject> = store
+                    .projects()
+                    .iter()
+                    .map(|project| PickerProject {
+                        id: project.id.clone().into(),
+                        name: project.name.clone().into(),
+                        path: shown_path(&project.path).into(),
+                        pinned: project.pinned,
+                        current: false,
+                    })
+                    .collect();
+                Some(ProjectPicker { projects, no_project_current: true })
             }
             _ => None,
         },
@@ -3870,9 +3961,12 @@ fn welcome(notice: Option<SharedString>, unconfigured: bool, ground: Option<Hsla
 }
 
 /// The new-chat screen. Over the clear picture its smaller words sit on frosted pills (`ground`,
-/// [`on_ground`]); the project's name stands on the picture.
+/// [`on_ground`]); the project's name stands on the picture. With no project (`no_project`) the
+/// line under the name explains where the files go instead of a path.
+#[allow(clippy::too_many_arguments)]
 fn new_chat(
     project: ProjectInfo,
+    no_project: bool,
     composer: ComposerData,
     strip: &StripData,
     viewport: Size<Pixels>,
@@ -3895,10 +3989,20 @@ fn new_chat(
             .flex()
             .flex_col()
             .items_center()
-            .child(on_ground(kicker("New chat in", theme), ground, theme))
-            .child(div().w_full().pt(px(6.)).child(project_trigger(&project, strip.project_picker.as_deref(), viewport, ground, theme)))
+            .child(on_ground(kicker(if no_project { "New chat" } else { "New chat in" }, theme), ground, theme))
+            .child(div().w_full().pt(px(6.)).child(project_trigger(&project, strip.project_picker.as_ref(), viewport, ground, theme)))
             // Held to the block's width, so a long path ends in an ellipsis instead of spilling out.
-            .child(div().max_w_full().pt(px(8.)).child(on_ground(project_line(&project, theme).max_w_full(), ground, theme)))
+            .child(div().max_w_full().pt(px(8.)).flex().justify_center().child(on_ground(
+                if no_project {
+                    div().text_center().typography(Type::Small).text_color(theme.text_dim).max_w(px(420.)).child(
+                        "Starting from scratch: the files go where you tell the AI. Once the project exists, the chat can adopt its folder.",
+                    )
+                } else {
+                    project_line(&project, theme).max_w_full()
+                },
+                ground,
+                theme,
+            )))
             .when_some(strip.commands.as_ref(), |block, commands| {
                 block.child(
                     div()
@@ -3927,8 +4031,8 @@ fn new_chat(
 /// The New Chat screen's project name, which is also its project picker, after version 2's pill:
 /// a click lists every project under it, pinned first, the current one ticked, with
 /// Add project… at the foot. Picking one moves the new chat there with its words.
-fn project_trigger(project: &ProjectInfo, list: Option<&[PickerProject]>, viewport: Size<Pixels>, ground: Option<Hsla>, theme: &Theme) -> impl IntoElement {
-    let open = list.is_some();
+fn project_trigger(project: &ProjectInfo, picker: Option<&ProjectPicker>, viewport: Size<Pixels>, ground: Option<Hsla>, theme: &Theme) -> impl IntoElement {
+    let open = picker.is_some();
     let chevron = div()
         .flex_none()
         .size(px(30.))
@@ -3967,15 +4071,17 @@ fn project_trigger(project: &ProjectInfo, list: Option<&[PickerProject]>, viewpo
         .flex()
         .justify_center()
         .child(trigger)
-        .when_some(list, |row, list| {
-            let (backdrop, card) = project_list(list, viewport, theme);
+        .when_some(picker, |row, picker| {
+            let (backdrop, card) = project_list(picker, viewport, theme);
             row.child(backdrop).child(card)
         })
 }
 
 /// The project list under the New Chat screen's project name, and the click-away layer behind
 /// it. The list hangs from the full width of the screen's block, centred under the name.
-fn project_list(list: &[PickerProject], viewport: Size<Pixels>, theme: &Theme) -> (gpui::AnyElement, gpui::AnyElement) {
+fn project_list(picker: &ProjectPicker, viewport: Size<Pixels>, theme: &Theme) -> (gpui::AnyElement, gpui::AnyElement) {
+    let no_project_current = picker.no_project_current;
+    let list = &picker.projects;
     let backdrop = gpui::anchored().position_mode(gpui::AnchoredPositionMode::Window).position(gpui::point(px(0.), px(0.))).child(
         div()
             .id("project-list-backdrop")
@@ -4002,7 +4108,7 @@ fn project_list(list: &[PickerProject], viewport: Size<Pixels>, theme: &Theme) -
             .gap(px(11.))
             .cursor_pointer()
             .map(|row| if project.current { row.bg(theme.accent_wash) } else { row.hover(|row| row.bg(theme.hover)) })
-            .on_click(move |_, window, cx| window.dispatch_action(Box::new(ChooseNewChatProject { project: id.clone() }), cx))
+            .on_click(move |_, window, cx| window.dispatch_action(Box::new(ChooseNewChatProject { project: Some(id.clone()) }), cx))
             .child(crate::sidebar::monogram(&project.name, project.current, theme))
             .child(
                 div()
@@ -4072,6 +4178,37 @@ fn project_list(list: &[PickerProject], viewport: Size<Pixels>, theme: &Theme) -
         .flex()
         .flex_col()
         .child(rows)
+        .child(div().mx(px(8.)).my(px(5.)).h(px(1.)).bg(theme.border))
+        .child(
+            div()
+                .id("pick-no-project")
+                .h(px(38.))
+                .px(px(10.))
+                .rounded(px(10.))
+                .flex()
+                .items_center()
+                .gap(px(11.))
+                .cursor_pointer()
+                .map(|row| if no_project_current { row.bg(theme.accent_wash) } else { row.hover(|row| row.bg(theme.hover)) })
+                .on_click(|_, window, cx| window.dispatch_action(Box::new(ChooseNewChatProject { project: None }), cx))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(20.))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(theme.border_strong)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(Icon::FilePlus.view(px(11.), theme.text_soft)),
+                )
+                .child(div().flex_1().min_w_0().flex().flex_col()
+                    .child(div().truncate().typography(Type::Ui).text_color(theme.text_soft).child("No project"))
+                    .child(div().truncate().typography(Type::Small).text_color(theme.text_faint).child("Build something new, anywhere")))
+                .when(no_project_current, |row| row.child(Icon::Check.view(px(14.), theme.accent_text)))
+                .tag("pick-no-project"),
+        )
         .child(div().mx(px(8.)).my(px(5.)).h(px(1.)).bg(theme.border))
         .child(add)
         .tag("project-list");

@@ -122,9 +122,59 @@ struct PictureOriginal {
 /// its reply before its newest burst is named for the live line (`ChatSession::pause_for_burst`).
 const BURST_PAUSE: Duration = Duration::from_millis(1500);
 
+
+/// `raw` as an absolute path: already-absolute as written, `~` expanded, anything else under
+/// `cwd`. Lexical only — it names where a write goes, before the file system is asked.
+fn absolutize(cwd: &std::path::Path, raw: &str) -> PathBuf {
+    let expanded = if raw == "~" {
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).to_string_lossy().into_owned())
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        std::env::var_os("HOME").map(|home| format!("{}/{rest}", PathBuf::from(home).to_string_lossy()))
+    } else {
+        None
+    };
+    let written = expanded.unwrap_or_else(|| raw.to_string());
+    let path = PathBuf::from(&written);
+    if path.is_absolute() { path } else { cwd.join(path) }
+}
+
+/// The folder an adopt-a-project offer names from the files the model wrote outside the
+/// workspace: their longest shared parent, or the one file's parent. `None` when that folder is
+/// not on disk, or too broad to adopt (the root, the home folder itself, or inside the
+/// workspace).
+pub fn adoption_candidate(cwd: &std::path::Path, written: &[PathBuf]) -> Option<PathBuf> {
+    let parents: Vec<PathBuf> = written.iter().filter_map(|path| path.parent().map(std::path::Path::to_path_buf)).collect();
+    let first = parents.first()?.clone();
+    let mut shared = first;
+    for parent in &parents[1..] {
+        while !parent.starts_with(&shared) {
+            if !shared.pop() {
+                return None;
+            }
+        }
+    }
+    if shared.starts_with(cwd) || shared.parent().is_none() {
+        return None;
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+        && shared == home
+    {
+        return None;
+    }
+    shared.is_dir().then_some(shared)
+}
+
 pub struct ChatSession {
     pub id: String,
     cwd: PathBuf,
+    /// A Code chat with no project: the model writes wherever the user says, and absolute paths
+    /// it writes outside the workspace are collected for the adopt-a-project offer.
+    projectless: bool,
+    /// Absolute file paths the model wrote or edited outside the workspace this run of the app,
+    /// in order, deduplicated.
+    written_outside: Vec<PathBuf>,
+    /// The user dismissed the adopt-a-project offer for this run of the app.
+    adoption_dismissed: bool,
     /// A Chat area chat: its transcript reads as a messenger's (`chat_transcript`), and `cwd` is
     /// its scratchpad.
     chat_area: bool,
@@ -386,6 +436,9 @@ impl ChatSession {
         let mut chat = Self {
             id: id.to_string(),
             cwd,
+            projectless: false,
+            written_outside: Vec::new(),
+            adoption_dismissed: false,
             chat_area: false,
             session_path: session_path.to_path_buf(),
             conversation,
@@ -1045,6 +1098,35 @@ impl ChatSession {
         &self.cwd
     }
 
+    /// The folder the adopt-a-project offer names, when there is one to make: where the model
+    /// has been writing outside the workspace. `None` once dismissed, once nothing outside is
+    /// written, or for a folder too broad to adopt (the filesystem root or the home folder).
+    pub fn adoption_offer(&self) -> Option<PathBuf> {
+        if !self.projectless || self.adoption_dismissed {
+            return None;
+        }
+        adoption_candidate(&self.cwd, &self.written_outside)
+    }
+
+    /// Dismisses the adopt-a-project offer for this run of the app.
+    pub fn dismiss_adoption(&mut self, cx: &mut Context<Self>) {
+        self.adoption_dismissed = true;
+        cx.notify();
+    }
+
+    /// Moves the chat onto a new folder: it adopted its project. The panes and the change count
+    /// follow; a live terminal's shell stays where it started. `commands` are the adopted
+    /// project's Build and Run commands.
+    pub fn set_cwd(&mut self, cwd: PathBuf, commands: (Option<String>, Option<String>), cx: &mut Context<Self>) {
+        self.projectless = false;
+        self.written_outside.clear();
+        self.cwd = cwd.clone();
+        self.panes.set_folder(cwd, cx);
+        self.panes.set_commands(commands.0, commands.1, cx);
+        self.count_changes(cx);
+        cx.notify();
+    }
+
     /// The suggested task a call of this chat filed, by its tool-call id.
     pub fn suggestion(&self, id: &str) -> Option<suggestions::Card> {
         self.conversation.suggestion(id)
@@ -1224,6 +1306,15 @@ impl ChatSession {
                                 }
                             }
                             self.panes.refresh_agents(cx);
+                        }
+                        // A file written outside the workspace is where the project is taking shape.
+                        Event::ToolCall { name, input, .. } if self.projectless && matches!(name.as_str(), "write" | "edit") => {
+                            if let Some(raw) = input.get("path").and_then(|path| path.as_str()) {
+                                let path = absolutize(&self.cwd, raw);
+                                if !path.starts_with(&self.cwd) && !self.written_outside.contains(&path) {
+                                    self.written_outside.push(path);
+                                }
+                            }
                         }
                         // A tool may have changed files.
                         Event::ToolResult { .. } => refresh_changes = true,
@@ -1645,6 +1736,11 @@ impl ChatSession {
 
     /// Makes this a Chat area chat, drawn as a messenger's transcript. Its list tells the chat
     /// when it stops or starts being scrolled to the end, for the Jump to latest pill.
+    /// Marks this a no-project chat: it collects where the model writes outside the workspace.
+    pub fn set_projectless(&mut self) {
+        self.projectless = true;
+    }
+
     pub fn set_chat_area(&mut self, cx: &mut Context<Self>) {
         if self.chat_area {
             return;
@@ -2065,6 +2161,43 @@ mod tests {
         assert_eq!(rest.len(), 25);
         assert_eq!(rest[0], MAX_EVENT_BATCH);
         assert_eq!(*rest.last().unwrap(), total - 1);
+    }
+
+    #[test]
+    fn the_adoption_candidate_is_where_the_writes_gather() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let project = temp.path().join("building-my-app");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(project.join("src")).unwrap();
+
+        // Writes under one folder offer that folder.
+        let written = vec![project.join("src").join("main.rs"), project.join("Cargo.toml")];
+        assert_eq!(adoption_candidate(&workspace, &written), Some(project.clone()));
+
+        // Nothing written yet or nothing written outside the workspace offers nothing.
+        assert_eq!(adoption_candidate(&workspace, &[]), None);
+        let inside = vec![workspace.join("scratch.txt")];
+        assert_eq!(adoption_candidate(&workspace, &inside), None);
+
+        // Nor does a folder that does not exist.
+        let ghost = vec![temp.path().join("ghost").join("a.rs")];
+        assert_eq!(adoption_candidate(&workspace, &ghost), None);
+
+        // Writes scattered at the very root never offer the whole filesystem.
+        let scattered = vec![PathBuf::from("/tmp/a.rs"), PathBuf::from("/var/b.rs")];
+        assert!(adoption_candidate(&workspace, &scattered).is_none_or(|shared| shared != PathBuf::from("/")));
+    }
+
+    #[test]
+    fn absolutize_expands_home_and_joins_the_workspace() {
+        let cwd = PathBuf::from("/work/space");
+        assert_eq!(absolutize(&cwd, "/already/absolute.rs"), PathBuf::from("/already/absolute.rs"));
+        assert_eq!(absolutize(&cwd, "relative.rs"), cwd.join("relative.rs"));
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = PathBuf::from(home);
+            assert_eq!(absolutize(&cwd, "~/project/main.rs"), home.join("project").join("main.rs"));
+        }
     }
 
     #[test]

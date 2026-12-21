@@ -136,7 +136,7 @@ async fn run(child: &Arc<Child>, launch: Launch, control: &Control) -> Result<(S
     };
     let tasks = Tasks::scratch();
     let core = child_prompt.as_deref().unwrap_or(CHILD_PROMPT);
-    let profile = Profile { name: def.name.clone(), prompt: format!("{core}\n\n# Your role\n\n{}", def.prompt), chat: false };
+    let profile = Profile { name: def.name.clone(), prompt: format!("{core}\n\n# Your role\n\n{}", def.prompt), chat: false, projectless: false };
     // Ultra and commit attribution are the main chat's own settings: a fresh child role never runs
     // with either, and uses its own ledger id as its session id for cache/routing affinity. A
     // conversation copy keeps its parent's exact settings (including `session_id`) so the prompt

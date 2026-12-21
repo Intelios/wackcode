@@ -133,6 +133,9 @@ pub struct ProjectRow {
     /// One of its chats or new chats is open as a tab: its monogram is lit.
     pub active: bool,
     pub pinned: bool,
+    /// The no-project group: not a folder, so nothing to pin or remove, and its "+" starts a
+    /// no-project new chat.
+    pub scratch: bool,
 }
 
 /// How a chat's title is drawn, on its tab and its sidebar row.
@@ -598,7 +601,9 @@ fn project_rows(project: ProjectRow, theme: &Theme) -> impl IntoElement {
     let group: SharedString = format!("project-{}", project.id).into();
     let id = project.id.to_string();
     // Over the end of the row while it is hovered, on the hover colour so the name runs under it.
-    let controls = div()
+    let new_chat = small_button(SharedString::from(format!("{id}-new")), Icon::Plus, theme.text_dim, theme)
+        .cursor_pointer().on_click(dispatch(NewChatIn { project: (!project.scratch).then(|| id.clone()) }));
+    let mut controls = div()
         .absolute()
         .top_0()
         .bottom_0()
@@ -612,23 +617,23 @@ fn project_rows(project: ProjectRow, theme: &Theme) -> impl IntoElement {
         .gap(px(2.))
         .invisible()
         .group_hover(group.clone(), |controls| controls.visible())
-        .child(
-            small_button(SharedString::from(format!("{id}-new")), Icon::Plus, theme.text_dim, theme)
-                .cursor_pointer().on_click(dispatch(NewChatIn { project: id.clone() })),
-        )
-        .child(
-            small_button(
-                SharedString::from(format!("{id}-pin")),
-                Icon::Pin,
-                if project.pinned { theme.accent_text } else { theme.text_dim },
-                theme,
+        .child(new_chat);
+    if !project.scratch {
+        controls = controls
+            .child(
+                small_button(
+                    SharedString::from(format!("{id}-pin")),
+                    Icon::Pin,
+                    if project.pinned { theme.accent_text } else { theme.text_dim },
+                    theme,
+                )
+                .cursor_pointer().on_click(dispatch(PinProject { id: id.clone(), pinned: !project.pinned })),
             )
-            .cursor_pointer().on_click(dispatch(PinProject { id: id.clone(), pinned: !project.pinned })),
-        )
-        .child(
-            small_button(SharedString::from(format!("{id}-remove")), Icon::Close, theme.text_dim, theme)
-                .cursor_pointer().on_click(dispatch(RemoveProject { id: id.clone() })),
-        );
+            .child(
+                small_button(SharedString::from(format!("{id}-remove")), Icon::Close, theme.text_dim, theme)
+                    .cursor_pointer().on_click(dispatch(RemoveProject { id: id.clone() })),
+            );
+    }
     let count = (!project.open && !project.chats.is_empty()).then(|| {
         div().pr(px(6.)).typography(Type::Small).text_color(theme.text_faint).child(project.chats.len().to_string())
     });

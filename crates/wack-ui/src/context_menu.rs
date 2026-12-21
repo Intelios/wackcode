@@ -99,6 +99,8 @@ pub struct ChatFacts {
     pub chat: String,
     /// A Chat area chat: its folder is a scratchpad, not a project.
     pub chat_area: bool,
+    /// A Code chat with no project yet: its folder is a workspace, and it can adopt one.
+    pub projectless: bool,
     /// Its session file is on disk (a chat writes one once the model has answered).
     pub has_file: bool,
     /// It has a tab in the title strip.
@@ -118,11 +120,30 @@ pub fn chat_entries(facts: &ChatFacts) -> Vec<Entry> {
     let mut entries = vec![
         item(ChatPick::Rename, "Rename", Icon::Pencil, true),
         Entry::Separator,
-        item(ChatPick::Reveal, if facts.chat_area { "Reveal scratchpad" } else { "Reveal in Finder" }, Icon::Folder, true),
-        item(ChatPick::RevealFile, "Reveal chat file", Icon::File, facts.has_file),
-        item(ChatPick::CopyPath, if facts.chat_area { "Copy scratchpad path" } else { "Copy path" }, Icon::Copy, true),
-        Entry::Separator,
     ];
+    if facts.projectless {
+        entries.push(item(ChatPick::Adopt, "Adopt project folder…", Icon::FilePlus, true));
+    }
+    let reveal = if facts.chat_area {
+        "Reveal scratchpad"
+    } else if facts.projectless {
+        "Reveal workspace"
+    } else {
+        "Reveal in Finder"
+    };
+    let copy = if facts.chat_area {
+        "Copy scratchpad path"
+    } else if facts.projectless {
+        "Copy workspace path"
+    } else {
+        "Copy path"
+    };
+    entries.extend([
+        item(ChatPick::Reveal, reveal, Icon::Folder, true),
+        item(ChatPick::RevealFile, "Reveal chat file", Icon::File, facts.has_file),
+        item(ChatPick::CopyPath, copy, Icon::Copy, true),
+        Entry::Separator,
+    ]);
     if facts.tab_open {
         entries.push(item(ChatPick::CloseTab, "Close tab", Icon::Close, true));
     }

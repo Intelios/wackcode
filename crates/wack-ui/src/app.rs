@@ -60,6 +60,8 @@ const FILES_WITH_COMMAND: &str = "A command can't take attached files. Remove th
 /// Rows a composer grows to before it scrolls.
 pub const COMPOSER_ROWS: usize = 10;
 pub const NEW_CHAT_PLACEHOLDER: &str = "Describe a task, or ask about the code";
+/// What an empty no-project composer says in Build: the files go where the user says.
+pub const NO_PROJECT_PLACEHOLDER: &str = "Build something from scratch — say where the files should go…";
 /// The Chat area's composers: the hero's, and a chat's.
 pub const CHAT_AREA_PLACEHOLDER: &str = "Ask anything…";
 pub const CHAT_FOLLOW_UP_PLACEHOLDER: &str = "Message WackCode…";
@@ -122,8 +124,8 @@ pub enum Menu {
 #[derive(Clone)]
 pub struct DraftTab {
     pub key: u64,
-    /// Its project; `None` in the Chat area.
-    pub project: Option<String>,
+    /// Where its new chat is being written.
+    pub target: NewChatTarget,
     text: String,
     attachments: Vec<crate::attachments::Attachment>,
     files: Vec<crate::attachments::FileAttachment>,
@@ -135,12 +137,61 @@ impl DraftTab {
     }
 }
 
+/// Where a new chat is being written: in a project, with no project (the chat builds its
+/// project wherever the user says, adopting it later), or in the Chat area.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NewChatTarget {
+    Project(String),
+    NoProject,
+    ChatArea,
+}
+
+impl NewChatTarget {
+    /// The key this target's panes and draft tabs are kept under: the project's id, or one of
+    /// the two sentinels.
+    pub fn key(&self) -> String {
+        match self {
+            NewChatTarget::Project(id) => id.clone(),
+            NewChatTarget::NoProject => NO_PROJECT_PANES.to_string(),
+            NewChatTarget::ChatArea => CHAT_AREA_PANES.to_string(),
+        }
+    }
+
+    fn selection(&self) -> Selection {
+        match self {
+            NewChatTarget::Project(id) => Selection::NewChat(id.clone()),
+            NewChatTarget::NoProject => Selection::NewChatNoProject,
+            NewChatTarget::ChatArea => Selection::NewChatArea,
+        }
+    }
+
+    /// The chats of this target are the Code area's, project or not.
+    fn code_area(&self) -> bool {
+        !matches!(self, NewChatTarget::ChatArea)
+    }
+
+    /// The project's id when this target is one.
+    fn project_id(&self) -> Option<&str> {
+        match self {
+            NewChatTarget::Project(id) => Some(id),
+            _ => None,
+        }
+    }
+}
+
+/// The key a no-project new chat's panes and draft tabs are kept under (a project id never
+/// collides: those are `project-…`). Also the sidebar group's id.
+pub const NO_PROJECT_PANES: &str = "no-project";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Selection {
     /// No project yet.
     Welcome,
     /// Writing the first message of a chat in this project.
     NewChat(String),
+    /// Writing the first message of a chat with no project: it starts from scratch, the files
+    /// going where the user tells the AI.
+    NewChatNoProject,
     /// Writing the first message of a chat in the Chat area: the hero.
     NewChatArea,
     Chat(String),
@@ -1562,7 +1613,14 @@ impl AppState {
     /// project's monogram.
     pub fn project_active(&self, project: &str) -> bool {
         self.tabs.iter().any(|id| self.store.chat(id).is_some_and(|chat| chat.project.as_deref() == Some(project)))
-            || self.drafts.iter().any(|draft| draft.project.as_deref() == Some(project))
+            || self.drafts.iter().any(|draft| draft.target.project_id() == Some(project))
+    }
+
+    /// A no-project chat or the no-project new chat is open as a tab: the group's monogram is lit.
+    pub fn projectless_active(&self) -> bool {
+        self.tabs.iter().any(|id| self.store.chat(id).is_some_and(|chat| chat.kind == ChatKind::Code && chat.project.is_none()))
+            || self.drafts.iter().any(|draft| draft.target == NewChatTarget::NoProject)
+            || matches!(self.selection, Selection::NewChatNoProject)
     }
 
     pub fn tabs(&self) -> &[String] {
@@ -1578,7 +1636,7 @@ impl AppState {
     /// Which area a selection is in; `None` for Settings, which belongs to neither.
     fn area_of(&self, selection: &Selection) -> Option<ChatKind> {
         match selection {
-            Selection::Welcome | Selection::NewChat(_) => Some(ChatKind::Code),
+            Selection::Welcome | Selection::NewChat(_) | Selection::NewChatNoProject => Some(ChatKind::Code),
             Selection::NewChatArea => Some(ChatKind::Chat),
             Selection::Chat(id) => self.store.chat(id).map(|chat| chat.kind),
             Selection::Settings => None,
@@ -1610,8 +1668,8 @@ impl AppState {
         match selection {
             Selection::Chat(id) => self.store.chat(id).is_some_and(|chat| !chat.is_archived()),
             Selection::NewChat(project) => self.store.project(project).is_some(),
-            Selection::Welcome => self.store.projects().is_empty(),
-            Selection::NewChatArea | Selection::Settings => true,
+            Selection::Welcome => self.store.projects().is_empty() && self.store.unprojected_code_chats().is_empty(),
+            Selection::NewChatNoProject | Selection::NewChatArea | Selection::Settings => true,
         }
     }
 
@@ -1663,19 +1721,17 @@ impl AppState {
         Some(crate::context_menu::ChatFacts {
             chat: menu.chat.clone(),
             chat_area: chat.is_chat_area(),
+            projectless: chat.kind == ChatKind::Code && chat.project.is_none(),
             has_file: self.store.session_path(chat).exists(),
             tab_open: self.tabs.contains(&menu.chat),
             sidebar: menu.sidebar,
         })
     }
 
-    /// The folder a chat works in: its project's, or a Chat area chat's scratchpad.
+    /// The folder a chat works in: its project's, its scratchpad, or its workspace.
     fn chat_folder(&self, id: &str) -> Option<PathBuf> {
         let chat = self.store.chat(id)?;
-        if chat.is_chat_area() {
-            return Some(self.store.scratch_folder(chat));
-        }
-        chat.project.as_deref().and_then(|project| self.store.project(project)).map(|project| project.path.clone())
+        self.store.chat_folder(chat)
     }
 
     pub fn open_chat_menu(&mut self, menu: ChatMenu, cx: &mut Context<Self>) {
@@ -1712,7 +1768,47 @@ impl AppState {
             }
             ChatPick::CloseTab => self.close_tab(chat, cx),
             ChatPick::Archive => self.archive_chat(chat, false, cx),
+            // The folder picker is the shell's; it calls `adopt_project` with what was picked.
+            ChatPick::Adopt => {}
         }
+    }
+
+    /// The adoption bar's Dismiss: the offer stays down for this run of the app.
+    pub fn dismiss_adoption(&mut self, chat: &str, cx: &mut Context<Self>) {
+        if let Some(session) = self.sessions.get(chat) {
+            session.update(cx, |session, cx| session.dismiss_adoption(cx));
+        }
+    }
+
+    /// Links a no-project chat to the folder the AI is building in: the folder becomes a project
+    /// when it is not one yet, the chat re-roots onto it, and the chat's panes and composer move
+    /// with it. Anything the shell offered the adoption for is dismissed either way.
+    pub fn adopt_project(&mut self, chat: &str, folder: &std::path::Path, cx: &mut Context<Self>) {
+        let adopted = match self.store.adopt_project_folder(chat, folder) {
+            Ok(adopted) => adopted,
+            Err(message) => {
+                self.notice = Some(message.into());
+                cx.notify();
+                return;
+            }
+        };
+        let project = self.store.project(adopted.project.as_deref().unwrap_or_default()).cloned();
+        if let Some(session) = self.sessions.get(chat).cloned() {
+            session.update(cx, |session, cx| {
+                let cwd = self.store.chat_folder(&adopted).unwrap_or_else(|| PathBuf::from("/"));
+                let commands = project
+                    .as_ref()
+                    .map(|project| (project.command(CommandKind::Build).map(str::to_string), project.command(CommandKind::Run).map(str::to_string)))
+                    .unwrap_or((None, None));
+                session.set_cwd(cwd, commands, cx);
+            });
+        }
+        if let Some(project) = &adopted.project {
+            self.open_projects.insert(project.clone());
+            self.open_projects.remove(NO_PROJECT_PANES);
+            self.look_up_branch(project, cx);
+        }
+        cx.notify();
     }
 
     pub fn reveal_project(&self) {
@@ -1889,7 +1985,7 @@ impl AppState {
         let id = match &self.selection {
             Selection::NewChat(project) => Some(project.as_str()),
             Selection::Chat(chat) => self.store.chat(chat).and_then(|chat| chat.project.as_deref()),
-            Selection::Welcome | Selection::NewChatArea | Selection::Settings => None,
+            Selection::Welcome | Selection::NewChatNoProject | Selection::NewChatArea | Selection::Settings => None,
         };
         id.and_then(|id| self.store.project(id))
     }
@@ -1900,7 +1996,7 @@ impl AppState {
             return Some(editor.input.clone());
         }
         match &self.selection {
-            Selection::NewChat(_) | Selection::NewChatArea => Some(self.draft.clone()),
+            Selection::NewChat(_) | Selection::NewChatNoProject | Selection::NewChatArea => Some(self.draft.clone()),
             Selection::Chat(chat) => self.sessions.get(chat).map(|session| session.read(cx).composer.clone()),
             Selection::Settings => match self.settings_section {
                 Section::Providers => self.form.open.then(|| self.form.name.clone()),
@@ -1961,9 +2057,15 @@ impl AppState {
                         session.focus_request = Some(asking.focus.clone());
                     }
                 });
-                if let Some(project) = &chat.project {
-                    self.open_projects.insert(project.clone());
-                    self.look_up_branch(project, cx);
+                match &chat.project {
+                    Some(project) => {
+                        self.open_projects.insert(project.clone());
+                        self.look_up_branch(project, cx);
+                    }
+                    None if !chat.is_chat_area() => {
+                        self.open_projects.insert(NO_PROJECT_PANES.to_string());
+                    }
+                    None => {}
                 }
                 if !self.tabs.contains(id) {
                     self.tabs.push(id.clone());
@@ -1975,7 +2077,12 @@ impl AppState {
                 }
                 self.open_projects.insert(project.clone());
                 self.look_up_branch(project, cx);
-                let words = self.new_chat_words(project);
+                let words = self.new_chat_words(&NewChatTarget::Project(project.clone()));
+                self.draft.update(cx, |draft, cx| draft.set_placeholder(words, cx));
+            }
+            Selection::NewChatNoProject => {
+                self.open_projects.insert(NO_PROJECT_PANES.to_string());
+                let words = self.new_chat_words(&NewChatTarget::NoProject);
                 self.draft.update(cx, |draft, cx| draft.set_placeholder(words, cx));
             }
             Selection::NewChatArea => {
@@ -2017,11 +2124,11 @@ impl AppState {
         match Self::draft_target(&selection) {
             // A new chat on screen is always one of the draft tabs: the one it was, else the
             // project's latest, else a fresh one.
-            Some(project) => {
-                let current = self.active_draft.filter(|key| self.drafts.iter().any(|draft| draft.key == *key && draft.project == project));
-                let key = match current.or_else(|| self.drafts.iter().rev().find(|draft| draft.project == project).map(|draft| draft.key)) {
+            Some(target) => {
+                let current = self.active_draft.filter(|key| self.drafts.iter().any(|draft| draft.key == *key && draft.target == target));
+                let key = match current.or_else(|| self.drafts.iter().rev().find(|draft| draft.target == target).map(|draft| draft.key)) {
                     Some(key) => key,
-                    None => self.add_draft(project),
+                    None => self.add_draft(target),
                 };
                 self.load_draft(key, cx);
             }
@@ -2044,20 +2151,20 @@ impl AppState {
         cx.notify();
     }
 
-    /// The project a new-chat selection writes in (`None` for the Chat area); `None` for any
-    /// other selection.
-    fn draft_target(selection: &Selection) -> Option<Option<String>> {
+    /// Where a new-chat selection writes; `None` for any other selection.
+    fn draft_target(selection: &Selection) -> Option<NewChatTarget> {
         match selection {
-            Selection::NewChat(project) => Some(Some(project.clone())),
-            Selection::NewChatArea => Some(None),
+            Selection::NewChat(project) => Some(NewChatTarget::Project(project.clone())),
+            Selection::NewChatNoProject => Some(NewChatTarget::NoProject),
+            Selection::NewChatArea => Some(NewChatTarget::ChatArea),
             _ => None,
         }
     }
 
-    fn add_draft(&mut self, project: Option<String>) -> u64 {
+    fn add_draft(&mut self, target: NewChatTarget) -> u64 {
         let key = self.next_draft;
         self.next_draft += 1;
-        self.drafts.push(DraftTab { key, project, text: String::new(), attachments: Vec::new(), files: Vec::new() });
+        self.drafts.push(DraftTab { key, target, text: String::new(), attachments: Vec::new(), files: Vec::new() });
         key
     }
 
@@ -2090,28 +2197,28 @@ impl AppState {
         let area = self.area();
         self.drafts
             .iter()
-            .filter(|draft| if draft.project.is_some() { area == ChatKind::Code } else { area == ChatKind::Chat })
+            .filter(|draft| if draft.target.code_area() { area == ChatKind::Code } else { area == ChatKind::Chat })
             .map(|draft| (draft.key, on_draft && self.active_draft == Some(draft.key)))
             .collect()
     }
 
     /// "+" (⌘N) on a new chat: another new chat beside it, in the same place.
     fn another_new_chat(&mut self, cx: &mut Context<Self>) {
-        let Some(project) = Self::draft_target(&self.selection) else { return };
+        let Some(target) = Self::draft_target(&self.selection) else { return };
         self.park_draft(cx);
-        let key = self.add_draft(project);
+        let key = self.add_draft(target);
         self.load_draft(key, cx);
         self.select(self.selection.clone(), cx);
     }
 
     /// A draft tab clicked: its new chat comes back on screen with its words.
     pub fn select_draft(&mut self, key: u64, cx: &mut Context<Self>) {
-        let Some(project) = self.drafts.iter().find(|draft| draft.key == key).map(|draft| draft.project.clone()) else { return };
+        let Some(target) = self.drafts.iter().find(|draft| draft.key == key).map(|draft| draft.target.clone()) else { return };
         if Self::draft_target(&self.selection).is_some() {
             self.park_draft(cx);
         }
         self.load_draft(key, cx);
-        self.select(project.map_or(Selection::NewChatArea, Selection::NewChat), cx);
+        self.select(target.selection(), cx);
     }
 
     /// A draft tab closed: its words go. If it was on screen, another draft tab of the area takes
@@ -2128,15 +2235,16 @@ impl AppState {
         let next = self.draft_tabs().last().map(|(key, _)| *key);
         if let Some(next) = next {
             self.load_draft(next, cx);
-            let project = self.drafts.iter().find(|draft| draft.key == next).and_then(|draft| draft.project.clone());
-            self.select(project.map_or(Selection::NewChatArea, Selection::NewChat), cx);
+            if let Some(target) = self.drafts.iter().find(|draft| draft.key == next).map(|draft| draft.target.clone()) {
+                self.select(target.selection(), cx);
+            }
         } else if let Some(last) = self.area_tabs().last().cloned() {
             self.draft.update(cx, |field, cx| field.set_text("", cx));
             self.draft_attachments.clear();
             self.draft_files.clear();
             self.select(Selection::Chat(last), cx);
         } else {
-            let key = self.add_draft(closed.project.clone());
+            let key = self.add_draft(closed.target.clone());
             self.load_draft(key, cx);
             self.select(self.selection.clone(), cx);
         }
@@ -2156,11 +2264,11 @@ impl AppState {
     }
 
     /// A new chat in `project`, or in the current project when `None`; in the Chat area, a new
-    /// chat there.
+    /// chat there. With no projects at all, the new chat has no project: it starts from scratch.
     pub fn new_chat(&mut self, project: Option<String>, cx: &mut Context<Self>) {
         // On a new chat already, "+" opens another beside it, as version 2's did.
         if let Some(here) = Self::draft_target(&self.selection)
-            && (project.is_none() || project == here)
+            && (project.is_none() || project.as_deref() == here.project_id())
         {
             self.another_new_chat(cx);
             return;
@@ -2174,12 +2282,22 @@ impl AppState {
             .or_else(|| self.store.projects().first().map(|project| project.id.clone()));
         match project {
             Some(project) => self.select(Selection::NewChat(project), cx),
-            None => self.select(Selection::Welcome, cx),
+            None => self.select(Selection::NewChatNoProject, cx),
         }
     }
 
+    /// A new chat with no project: the files go where the user tells the AI, and the chat can
+    /// adopt the project folder once it exists.
+    pub fn new_chat_no_project(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.selection, Selection::NewChatNoProject) {
+            self.another_new_chat(cx);
+            return;
+        }
+        self.select(Selection::NewChatNoProject, cx);
+    }
+
     pub fn toggle_project_picker(&mut self, cx: &mut Context<Self>) {
-        self.project_picker = !self.project_picker && matches!(self.selection, Selection::NewChat(_));
+        self.project_picker = !self.project_picker && matches!(self.selection, Selection::NewChat(_) | Selection::NewChatNoProject);
         cx.notify();
     }
 
@@ -2190,19 +2308,28 @@ impl AppState {
     }
 
     /// A project picked in the New Chat screen's list: the new chat on screen moves to it, with
-    /// its words, pictures and files, and its draft tab with it.
-    pub fn choose_new_chat_project(&mut self, project: String, cx: &mut Context<Self>) {
+    /// its words, pictures and files, and its draft tab with it. `None` is the list's No project
+    /// row.
+    pub fn choose_new_chat_project(&mut self, project: Option<String>, cx: &mut Context<Self>) {
         self.project_picker = false;
-        if !matches!(self.selection, Selection::NewChat(_)) || self.store.project(&project).is_none() {
+        if !matches!(self.selection, Selection::NewChat(_) | Selection::NewChatNoProject) {
             cx.notify();
             return;
         }
+        let target = match project {
+            Some(project) if self.store.project(&project).is_some() => NewChatTarget::Project(project),
+            Some(_) => {
+                cx.notify();
+                return;
+            }
+            None => NewChatTarget::NoProject,
+        };
         if let Some(key) = self.active_draft
             && let Some(draft) = self.drafts.iter_mut().find(|draft| draft.key == key)
         {
-            draft.project = Some(project.clone());
+            draft.target = target.clone();
         }
-        self.select(Selection::NewChat(project), cx);
+        self.select(target.selection(), cx);
         cx.notify();
     }
 
@@ -2465,9 +2592,10 @@ impl AppState {
     /// Sends the new-chat composer's text as the first message of a new chat. A `/command` that
     /// acts on a chat has none to act on yet; one the model gets starts the chat.
     pub fn start_chat(&mut self, cx: &mut Context<Self>) {
-        let project = match self.selection.clone() {
-            Selection::NewChat(project) => Some(project),
-            Selection::NewChatArea => None,
+        let target = match self.selection.clone() {
+            Selection::NewChat(project) => NewChatTarget::Project(project),
+            Selection::NewChatNoProject => NewChatTarget::NoProject,
+            Selection::NewChatArea => NewChatTarget::ChatArea,
             _ => return,
         };
         let raw_text = self.draft.read(cx).text().trim().to_string();
@@ -2487,10 +2615,13 @@ impl AppState {
             return;
         }
         let text = crate::attachments::compose(&raw_text, &files);
-        let cwd = project.as_deref().and_then(|id| self.store.project(id)).map(|project| project.path.clone()).unwrap_or_else(|| PathBuf::from("/"));
-        let outgoing = match &project {
-            Some(_) => self.outgoing(None, &text, &cwd),
-            None => Ok(self.with_refs(None, self.chat_area_outgoing_for(&text))),
+        let cwd = match &target {
+            NewChatTarget::Project(id) => self.store.project(id).map(|project| project.path.clone()).unwrap_or_else(|| PathBuf::from("/")),
+            _ => PathBuf::from("/"),
+        };
+        let outgoing = match &target {
+            NewChatTarget::ChatArea => Ok(self.with_refs(None, self.chat_area_outgoing_for(&text))),
+            _ => self.outgoing(None, &text, &cwd),
         };
         let (job, opening) = match outgoing {
             Err(message) => {
@@ -2513,7 +2644,7 @@ impl AppState {
                 return;
             }
         };
-        let area = if project.is_some() { ChatKind::Code } else { ChatKind::Chat };
+        let area = if target.code_area() { ChatKind::Code } else { ChatKind::Chat };
         let Some(resolved) = self.store.resolve_default(area) else {
             self.notice = Some("Add a connection in Settings › Providers to start chatting.".into());
             cx.notify();
@@ -2525,7 +2656,7 @@ impl AppState {
             return;
         }
         let choice = resolved.choice();
-        let team = if project.is_some() { self.new_chat_team.clone() } else { None };
+        let team = if target.code_area() { self.new_chat_team.clone() } else { None };
         let swarm = job.command().is_some_and(|c| c.is_swarm());
         if swarm && self.store.agents_config().delegation == wack_core::agents::Delegation::Off {
             self.notice = Some(wack_core::agents::swarm::OFF.into());
@@ -2553,9 +2684,10 @@ impl AppState {
             Job::Command { command, .. } | Job::Attached { command: Some(command), .. } => title_from(&command.line()),
             _ => title_from(if raw_text.is_empty() { &opening } else { &raw_text }),
         };
-        let created = match &project {
-            Some(project) => self.store.create_chat(project, &title, choice, self.new_chat_mode, None),
-            None => self.store.create_area_chat(&title, choice),
+        let created = match &target {
+            NewChatTarget::Project(project) => self.store.create_chat(project, &title, choice, self.new_chat_mode, None),
+            NewChatTarget::NoProject => self.store.create_projectless_chat(&title, choice, self.new_chat_mode, None),
+            NewChatTarget::ChatArea => self.store.create_area_chat(&title, choice),
         };
         let chat = match created {
             Ok(chat) => chat,
@@ -2572,7 +2704,7 @@ impl AppState {
         }
         // Preserve any Build/Run output panes opened on NewChat into the new chat's layout so
         // live command output stays visible seamlessly after the first message sends.
-        let draft_panes = self.new_chat_panes.remove(project.as_deref().unwrap_or(CHAT_AREA_PANES));
+        let draft_panes = self.new_chat_panes.remove(&target.key());
         if let Some(draft_panes) = &draft_panes
             && !draft_panes.layout.panes().is_empty()
             && let Some(value) = serde_json::to_value(&draft_panes.layout).ok()
@@ -2588,7 +2720,7 @@ impl AppState {
             self.handed_tabs.insert(chat.id.clone(), tabs.clone());
         }
         // The next new chat starts in Build again, without a Team: a chat's mode is its own.
-        if project.is_some() {
+        if target.code_area() {
             self.new_chat_mode = AgentMode::Build;
             self.new_chat_team = None;
         }
@@ -2635,7 +2767,11 @@ impl AppState {
             self.literal = Some((owner, text.to_string()));
             return Err(format!("There is no /{name} command. Press ↩ again to send it as a message."));
         }
-        resolve_message_in(&self.commands, text, cwd, true, true)
+        let has_project = match owner.as_deref() {
+            Some(chat) => self.store.chat(chat).is_some_and(|chat| chat.project.is_some()),
+            None => matches!(self.selection, Selection::NewChat(_)),
+        };
+        resolve_message_in(&self.commands, text, cwd, has_project, true)
     }
 
     /// Asks the title model for a name for a chat that has just started, alongside its first run.
@@ -2758,9 +2894,13 @@ impl AppState {
     }
 
     /// A new chat's placeholder in `project`: its name in Build, the planning modes' own words.
-    fn new_chat_words(&self, project: &str) -> String {
-        match (self.new_chat_mode, self.store.project(project)) {
-            (AgentMode::Build, Some(project)) => new_chat_placeholder(&project.name),
+    fn new_chat_words(&self, target: &NewChatTarget) -> String {
+        match (self.new_chat_mode, target) {
+            (AgentMode::Build, NewChatTarget::Project(id)) => match self.store.project(id) {
+                Some(project) => new_chat_placeholder(&project.name),
+                None => placeholder(AgentMode::Build, true).to_string(),
+            },
+            (AgentMode::Build, NewChatTarget::NoProject) => NO_PROJECT_PLACEHOLDER.to_string(),
             (mode, _) => placeholder(mode, true).to_string(),
         }
     }
@@ -3213,7 +3353,12 @@ impl AppState {
         match self.selection.clone() {
             Selection::NewChat(project) => {
                 self.new_chat_mode = mode;
-                let words = self.new_chat_words(&project);
+                let words = self.new_chat_words(&NewChatTarget::Project(project));
+                self.draft.update(cx, |draft, cx| draft.set_placeholder(words, cx));
+            }
+            Selection::NewChatNoProject => {
+                self.new_chat_mode = mode;
+                let words = self.new_chat_words(&NewChatTarget::NoProject);
                 self.draft.update(cx, |draft, cx| draft.set_placeholder(words, cx));
             }
             Selection::Chat(id) => {
@@ -4247,11 +4392,12 @@ impl AppState {
             false
         };
         let chat_area = self.store.chat(chat).is_some_and(Chat::is_chat_area);
+        let has_project = self.store.chat(chat).is_some_and(|chat| chat.project.is_some());
         let resolved = parse_line(text).map(|_| {
             if chat_area {
                 Ok(self.chat_area_outgoing_for(text))
             } else {
-                resolve_message_in(&self.store.command_catalog(), text, &cwd, true, true)
+                resolve_message_in(&self.store.command_catalog(), text, &cwd, has_project, true)
             }
         });
         match resolved {
@@ -4336,6 +4482,9 @@ impl AppState {
             let mut session = ChatSession::load(&chat.id, cwd, &path, layout, runner, commands, tasks_folder, tabs, canvases, cx);
             if chat.is_chat_area() {
                 session.set_chat_area(cx);
+            }
+            if chat.kind == ChatKind::Code && chat.project.is_none() {
+                session.set_projectless();
             }
             if let Some(computer) = computer {
                 session.set_computer(computer, cx);
@@ -5309,7 +5458,7 @@ impl AppState {
             Selection::NewChat(_) => {
                 self.change_new_chat_layout(cx, |layout| layout.open(pane_kind));
             }
-            Selection::Welcome | Selection::NewChatArea | Selection::Settings => {}
+            Selection::Welcome | Selection::NewChatNoProject | Selection::NewChatArea | Selection::Settings => {}
         }
     }
 
@@ -6736,16 +6885,22 @@ impl AppState {
         }
     }
 
-    /// The project folder `owner`'s composer works in, when it is a Code composer.
+    /// The folder `owner`'s composer works in, when it is a Code composer: the project's, or a
+    /// no-project chat's workspace. A no-project new chat mentions nothing yet: nothing is there.
     fn project_folder_for(&self, owner: Option<&str>) -> Option<PathBuf> {
-        let project_id = match owner {
+        match owner {
             None => match &self.selection {
-                Selection::NewChat(project) => Some(project.as_str()),
+                Selection::NewChat(project) => self.store.project(project).map(|project| project.path.clone()),
                 _ => None,
             },
-            Some(chat) => self.store.chat(chat).and_then(|chat| chat.project.as_deref()),
-        };
-        project_id.and_then(|id| self.store.project(id)).map(|project| project.path.clone())
+            Some(chat) => {
+                let chat = self.store.chat(chat)?;
+                if chat.is_chat_area() {
+                    return None;
+                }
+                self.store.chat_folder(chat)
+            }
+        }
     }
 
     fn close_slash(&mut self, cx: &mut Context<Self>) {

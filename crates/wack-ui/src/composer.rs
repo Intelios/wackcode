@@ -114,6 +114,10 @@ pub struct ComposerData {
     pub slash: Option<crate::slash_menu::SlashData>,
     /// Under a bare `/command`: what it takes after it.
     pub hint: Option<SharedString>,
+    /// A no-project chat whose model is writing in a folder: the offer to adopt it as the
+    /// project — the chat, the folder shortened for display, and the folder as it really is
+    /// (the display path's `~` is not a path).
+    pub adoption: Option<(SharedString, SharedString, SharedString)>,
     /// The question the agent is waiting on, drawn above the waiting messages.
     pub question: Option<crate::question::QuestionData>,
     /// The computer-use card: the agent waits for the user to let it use an app.
@@ -578,6 +582,59 @@ impl RenderOnce for Composer {
                         .child(Icon::Alert.view(px(12.), theme.warning))
                         .child(refused)
                         .tag("files-refused"),
+                )
+            })
+            .when_some(data.adoption.clone(), |card, (chat, folder, real)| {
+                let adopt_chat = chat.to_string();
+                let adopt_folder = real.to_string();
+                let dismiss_chat = chat.to_string();
+                card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .typography(Type::Small)
+                        .child(Icon::FilePlus.view(px(12.), theme.accent_text))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(theme.text_dim)
+                                .child(format!("Building in {folder} — adopt it as the project?")),
+                        )
+                        .child(
+                            div()
+                                .id("adopt-project")
+                                .px(px(8.))
+                                .h(px(20.))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .bg(theme.accent_fill())
+                                .cursor_pointer()
+                                .hover(|button| button.bg(theme.accent_fill_hover()))
+                                .on_click(move |_, window, cx| {
+                                    window.dispatch_action(Box::new(crate::actions::AdoptProject { chat: adopt_chat.clone(), folder: adopt_folder.clone() }), cx)
+                                })
+                                .child(div().typography(Type::Small).text_color(theme.on_accent).child("Adopt"))
+                                .tag("adopt-project"),
+                        )
+                        .child(
+                            div()
+                                .id("dismiss-adoption")
+                                .px(px(6.))
+                                .h(px(20.))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .hover(|button| button.bg(theme.hover))
+                                .on_click(move |_, window, cx| window.dispatch_action(Box::new(crate::actions::DismissAdoption { chat: dismiss_chat.clone() }), cx))
+                                .child(div().typography(Type::Small).text_color(theme.text_faint).child("Dismiss"))
+                                .tag("dismiss-adoption"),
+                        )
+                        .tag("adoption-offer"),
                 )
             })
             .child(

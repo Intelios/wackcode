@@ -96,7 +96,15 @@ pub struct TerminalPane {
 }
 
 impl TerminalPane {
-    pub fn new(id: Option<PaneId>, folder: PathBuf, cx: &mut Context<Self>) -> Self {
+        /// Follows the chat's folder while no shell has started yet; a live shell keeps its folder.
+    pub fn set_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        if self.terminal.is_none() {
+            self.folder = folder;
+            cx.notify();
+        }
+    }
+
+pub fn new(id: Option<PaneId>, folder: PathBuf, cx: &mut Context<Self>) -> Self {
         Self {
             id,
             folder,

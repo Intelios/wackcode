@@ -97,6 +97,9 @@ pub struct RunSetup {
     /// The app's Build and Run commands, so `browser_preview` can start the Run command the
     /// way the Run button does. `None` offers no `browser_preview`.
     pub commands: Option<crate::preview::RunCommands>,
+    /// The chat has no project: its `cwd` is its internal workspace, and the coding agent hears
+    /// the no-project rules instead of the folder guide (`wack_agent::prompt::guide`).
+    pub projectless: bool,
     /// The chat's checkpoint store: a run for a message of the user's snapshots `cwd` into it
     /// first, so a rewind can put the files back. `None` takes no snapshot.
     pub checkpoints: Option<crate::checkpoints::Checkpoints>,
@@ -151,32 +154,49 @@ impl Job {
 
 impl Store {
     /// Resolves a chat's project and model into a run, building the provider that holds the key.
+    /// A chat with no project works in its own workspace instead: the full coding agent, but no
+    /// Run command, no project-scoped MCP servers, and the no-project guide in its prompt. Its
+    /// MCP servers share the Chat area's one empty folder, so none is rooted in app data that
+    /// holds conversations.
     pub fn run_setup(&self, chat: &Chat) -> Result<RunSetup, String> {
         if chat.is_chat_area() {
             return self.chat_area_setup(chat);
         }
-        let project = chat
-            .project
-            .as_deref()
-            .and_then(|id| self.project(id))
-            .ok_or("This chat's project is no longer in WackCode.")?;
+        let projectless = chat.project.is_none();
+        let cwd = if projectless {
+            let workspace = self.workspace_folder(chat);
+            std::fs::create_dir_all(&workspace).map_err(|error| format!("Could not make the chat's workspace: {error}"))?;
+            workspace
+        } else {
+            chat.project
+                .as_deref()
+                .and_then(|id| self.project(id))
+                .ok_or("This chat's project is no longer in WackCode.")?
+                .path
+                .clone()
+        };
         let resolved = self.resolve_chat(chat)?;
         let provider = self.provider_for(&resolved.connection, Some(&resolved.model))?;
-        let usage = self.usage_recorder(&resolved.connection, &chat.id, &project.path);
-        let children = self.child_model(&resolved, &chat.id, &project.path)?;
+        let usage = if projectless {
+            self.projectless_usage_recorder(&resolved.connection, chat)
+        } else {
+            self.usage_recorder(&resolved.connection, &chat.id, &cwd)
+        };
+        let children = self.child_model(&resolved, &chat.id, &cwd)?;
         // A Team whose crew is gone stops the send rather than run on some other model.
         let crew = match &chat.team {
-            Some(crew) if self.agents_config().delegation != wack_agent::Delegation::Off => Some(self.crew_model(crew, &chat.id, &project.path)?),
+            Some(crew) if self.agents_config().delegation != wack_agent::Delegation::Off => Some(self.crew_model(crew, &chat.id, &cwd)?),
             _ => None,
         };
         let prompts = self.prompts().agent_overrides();
+        let mcp_folder = if projectless { self.chat_area_folder()? } else { cwd.clone() };
         Ok(RunSetup {
             kind: ChatKind::Code,
             readable: Vec::new(),
             provider: Arc::new(provider),
             session_path: self.session_path(chat),
-            cwd: project.path.clone(),
-            mcp_folder: project.path.clone(),
+            cwd: cwd.clone(),
+            mcp_folder,
             settings: Settings {
                 model: resolved.model.id.clone(),
                 effort: resolved.model.effort_for(resolved.effort),
@@ -194,20 +214,21 @@ impl Store {
             prompts,
             mode: chat.mode,
             unrestricted_planning: self.planning_unrestricted(),
-            memory: self.memory_roots_for(&project.path),
+            memory: self.memory_roots_for(&cwd),
             skill_roots: self.skill_roots(),
             disabled_skills: self.disabled_skills(),
             tasks: None,
             usage: Some(usage),
             web: self.web_setup(),
-            mcp_servers: self.mcp_specs_for(ChatKind::Code, &project.path),
+            mcp_servers: self.mcp_specs_for(ChatKind::Code, &cwd),
             mcp_hub: None,
-            agents: self.agents_setup(children, crew, &chat.id, &project.path, wack_agent::Agents::new()),
+            agents: self.agents_setup(children, crew, &chat.id, &cwd, wack_agent::Agents::new()),
             browser: None,
             canvases: None,
             computer: None,
-            run_command: project.command(crate::store::CommandKind::Run).map(str::to_string),
+            run_command: if projectless { None } else { chat.project.as_deref().and_then(|id| self.project(id)).and_then(|project| project.command(crate::store::CommandKind::Run)).map(str::to_string) },
             commands: None,
+            projectless,
             checkpoints: Some(self.checkpoints(chat)),
             canvas_snapshot: None,
         })
@@ -260,6 +281,7 @@ impl Store {
             computer: None,
             run_command: None,
             commands: None,
+            projectless: false,
             checkpoints: Some(self.checkpoints(chat)),
             canvas_snapshot: None,
         })
@@ -486,7 +508,10 @@ pub async fn run(
         Ok(registry) => Arc::new(registry),
         Err(message) => return finished(Err(message), None),
     };
-    let profile = Profile::code_with(setup.prompts.code.as_deref());
+    let mut profile = Profile::code_with(setup.prompts.code.as_deref());
+    if setup.projectless {
+        profile = profile.projectless();
+    }
     let agent = Agent::new(
         setup.provider,
         registry,
@@ -615,6 +640,7 @@ mod tests {
             computer: None,
             run_command: None,
             commands: None,
+            projectless: false,
             checkpoints: None,
             canvas_snapshot: None,
         }
@@ -976,6 +1002,62 @@ mod tests {
     }
 
     #[test]
+    fn a_projectless_chats_setup_uses_its_workspace_and_the_no_project_shape() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut store = Store::open(folder.path()).unwrap();
+        store
+            .add_connection(
+                crate::NewConnection {
+                    name: "Testing".into(),
+                    format: wack_llm::WireFormat::OpenaiChat,
+                    base_url: "https://example.invalid/v1".into(),
+                    models: vec![crate::Model::new("m", None)],
+                },
+                "k",
+            )
+            .unwrap();
+        let chat = store.create_projectless_chat("Snake", crate::ModelChoice::default(), AgentMode::Build, None).unwrap();
+        let setup = store.run_setup(&chat).unwrap();
+        assert!(setup.projectless);
+        assert_eq!(setup.kind, ChatKind::Code);
+        assert_eq!(setup.cwd, store.workspace_folder(&chat));
+        assert!(setup.cwd.is_dir(), "the workspace is made again if it went missing");
+        assert_eq!(setup.mcp_folder, store.chat_area_folder().unwrap(), "MCP servers share the neutral folder");
+        assert!(setup.run_command.is_none());
+        assert!(setup.agents.is_some(), "the full coding agent: sub-agents on");
+        assert!(setup.checkpoints.is_some());
+
+        // Adoption gives the chat the ordinary project shape on its next run.
+        let target = tempfile::tempdir().unwrap();
+        let adopted = store.adopt_project_folder(&chat.id, target.path()).unwrap();
+        let setup = store.run_setup(&adopted).unwrap();
+        assert!(!setup.projectless);
+        assert_eq!(setup.cwd, target.path().canonicalize().unwrap());
+        assert_eq!(setup.mcp_folder, setup.cwd, "MCP servers start in the project");
+    }
+
+    #[tokio::test]
+    async fn a_projectless_run_carries_the_no_project_rules_and_full_tools() {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("AGENTS.md"), "Home rules").unwrap();
+        let workspace = folder.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let provider = ScriptedProvider::new([say("ok")]);
+        let mut s = setup(provider.clone(), folder.path());
+        s.cwd = workspace;
+        s.projectless = true;
+        let (_, sink) = collect();
+        run(s, Job::Prompt("build a snake game".into()), Control::new(), sink).await;
+        let request = &provider.requests()[0];
+        let system: String = request.system.iter().map(|part| part.text.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(system.contains("This chat has no project"), "{system}");
+        assert!(system.contains("private scratch workspace"));
+        assert!(!system.contains("Home rules"), "no instruction files above the workspace");
+        let names: Vec<&str> = request.tools.iter().map(|tool| tool.name.as_str()).collect();
+        assert!(names.contains(&"bash"), "the full coding tools, shell included");
+    }
+
+    #[test]
     fn run_setup_propagates_commit_attribution() {
         let folder = tempfile::tempdir().unwrap();
         let work = tempfile::tempdir().unwrap();
@@ -1187,5 +1269,10 @@ mod tests {
         assert_eq!(names(store.run_setup(&game_chat).unwrap()), ["Everywhere", "CodeOnly", "Blender", "ExceptApp"]);
         assert_eq!(names(store.run_setup(&app_chat).unwrap()), ["Everywhere", "CodeOnly"]);
         assert_eq!(names(store.run_setup(&area_chat).unwrap()), ["Everywhere", "ChatOnly", "ExceptApp"]);
+
+        // A no-project chat is an unregistered folder: the broad scopes, never an Only server's;
+        // an exclusion names a project, and the workspace is not it.
+        let projectless = store.create_projectless_chat("Scratch", crate::ModelChoice::default(), AgentMode::Build, None).unwrap();
+        assert_eq!(names(store.run_setup(&projectless).unwrap()), ["Everywhere", "CodeOnly", "ExceptApp"]);
     }
 }

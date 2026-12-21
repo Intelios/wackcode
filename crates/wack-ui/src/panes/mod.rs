@@ -304,6 +304,22 @@ impl ChatPanes {
         &self.folder
     }
 
+    /// Moves the panes to a new folder: panes made from now on start there, a Changes or Run pane
+    /// retargets and refreshes, and a terminal whose shell never started follows. A live shell
+    /// stays where it is, as the conversation it is part of did.
+    pub fn set_folder(&mut self, folder: PathBuf, cx: &mut App) {
+        self.folder = folder.clone();
+        for (model, _) in self.models.values_mut() {
+            match model {
+                PaneModel::Terminal(pane) => pane.update(cx, |pane, cx| pane.set_folder(folder.clone(), cx)),
+                PaneModel::Changes(pane) => pane.update(cx, |pane, cx| pane.set_folder(folder.clone(), cx)),
+                PaneModel::Build(pane) => pane.update(cx, |pane, _| pane.folder = folder.clone()),
+                PaneModel::Run(pane) => pane.update(cx, |pane, _| pane.folder = folder.clone()),
+                _ => {}
+            }
+        }
+    }
+
     pub fn model(&self, id: PaneId) -> Option<&PaneModel> {
         self.models.get(&id).map(|(model, _)| model)
     }

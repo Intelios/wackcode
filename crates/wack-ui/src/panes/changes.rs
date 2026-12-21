@@ -60,6 +60,14 @@ pub struct ChangesPane {
 }
 
 impl ChangesPane {
+    /// Points the pane at another folder and asks Git again (a chat adopting its project).
+    pub fn set_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        if self.folder != folder {
+            self.folder = folder;
+            self.refresh(cx);
+        }
+    }
+
     pub fn new(folder: PathBuf, cx: &mut Context<Self>) -> Self {
         let mut pane = Self::empty(folder, cx);
         pane.refresh(cx);

@@ -18,6 +18,7 @@
 
 pub mod agents;
 pub mod appearance;
+pub mod cargo_cleaner;
 pub mod catalog;
 pub mod checkpoints;
 pub mod chat_refs;
@@ -46,6 +47,7 @@ pub mod web;
 pub mod web_usage;
 
 pub use appearance::{Appearance, Backdrop, Mode, Texture, ThemeName};
+pub use cargo_cleaner::CargoCleanerConfig;
 pub use diagnostics::{DeveloperConfig, OverlayCorner, OverlayTab};
 pub use git::GitConfig;
 pub use prompts::{MAX_PROMPT_CHARS, PromptConfig, PromptGroup, PromptId};

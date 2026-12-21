@@ -5,7 +5,10 @@
 use gpui::{div, prelude::*, px};
 
 use crate::{
-    actions::{CancelUnrestrictedPlanning, ConfirmUnrestrictedPlanning, OpenSettingsSection, ToggleUnrestrictedPlanning, ToggleWebFetch},
+    actions::{
+        CancelUnrestrictedPlanning, ConfirmUnrestrictedPlanning, OpenSettingsSection, ToggleCargoCleaner,
+        ToggleUnrestrictedPlanning, ToggleWebFetch,
+    },
     button::{Button, Kind},
     settings::Section,
     settings_kit::{card, dispatch, pill, row, staged_head},
@@ -22,6 +25,8 @@ pub struct ToolsData {
     pub confirming: bool,
     /// The agent may read public web pages.
     pub web_fetch: bool,
+    /// Optional Cargo Cleaner side panel for reclaiming Rust `target/` disk space.
+    pub cargo_cleaner: bool,
 }
 
 /// An on / off switch, drawn from theme tokens.
@@ -52,6 +57,13 @@ pub fn page(data: ToolsData, theme: &Theme) -> impl IntoElement {
         .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleWebFetch), cx))
         .child(switch(data.web_fetch, theme))
         .tag("web-fetch");
+
+    let cargo_cleaner = div()
+        .id("cargo-cleaner-toggle")
+        .cursor_pointer()
+        .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleCargoCleaner), cx))
+        .child(switch(data.cargo_cleaner, theme))
+        .tag("cargo-cleaner-toggle");
 
     let confirm = data.confirming.then(|| {
         div()
@@ -108,6 +120,18 @@ pub fn page(data: ToolsData, theme: &Theme) -> impl IntoElement {
                         Some("Reads public web pages the agent has a link to. It never reaches this Mac or your local network, and sends no cookies or sign-ins."),
                     )
                     .control(web_fetch)
+                    .view(theme),
+                ),
+            ),
+        )
+        .child(
+            div().pt(px(18.)).child(
+                card(Some("Utilities"), None, None, theme).child(
+                    row(
+                        "Cargo Cleaner",
+                        Some("Optional side panel for scanning saved folders for Rust target/ directories and reclaiming disk space with cargo clean."),
+                    )
+                    .control(cargo_cleaner)
                     .view(theme),
                 ),
             ),

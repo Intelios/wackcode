@@ -47,7 +47,7 @@ use wack_core::{
 
 use crate::{
     conversation::{Conversation, Entry, Step},
-    panes::{ChatPanes, Layout, PaneKind, PaneModel},
+    panes::{CargoCleanerState, ChatPanes, Layout, PaneKind, PaneModel},
     question::{self, Draft},
     suggestions::{self, View as SuggestionView},
     text_field::{TextField, TextFieldEvent},
@@ -390,6 +390,7 @@ impl ChatSession {
         tasks_folder: PathBuf,
         tabs: wack_browser::ChatTabs,
         canvases: wack_canvas::Canvases,
+        cargo_cleaner: Entity<CargoCleanerState>,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut context_tokens = None;
@@ -416,6 +417,7 @@ impl ChatSession {
         let mut panes = ChatPanes::new(layout, cwd.clone());
         panes.set_runner(runner);
         panes.set_commands(commands.0, commands.1, cx);
+        panes.set_cargo_cleaner(cargo_cleaner);
         let composer = cx.new(|cx| TextField::new(Type::Body, FOLLOW_UP_PLACEHOLDER, cx).multiline(crate::app::COMPOSER_ROWS).takes_pictures().shows_mentions());
         let tasks = Tasks::new(tasks_folder);
         let tasks_watch = watch_tasks(&tasks, cx);

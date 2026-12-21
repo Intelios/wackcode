@@ -8,7 +8,7 @@ use wack_core::{CommandKind, CommandSession, CommandStatus};
 
 use crate::{
     composer::{ComposerData, Input},
-    panes::{AgentsPane, BrowserPane, ChangesPane, ChatPanes, Edge, Layout, PaneKind, PaneModel, RunPane, Target, TasksPane, TerminalPane},
+    panes::{AgentsPane, BrowserPane, CargoCleanerPane, CargoCleanerState, ChangesPane, ChatPanes, Edge, Layout, PaneKind, PaneModel, RunPane, Target, TasksPane, TerminalPane},
     run_button::{CommandButtonData, CommandEditorData},
     settings::{ProviderForm, ProvidersData, Section, SettingsData},
     fixtures::{self, Selected},
@@ -2222,8 +2222,8 @@ pub fn all() -> Vec<Scene> {
         },
         Scene {
             name: "settings-tools",
-            description: "Settings › Tools, asking before planning loses its read-only restrictions.",
-            size: size(px(1180.), px(760.)),
+            description: "Settings › Tools, asking before planning loses its read-only restrictions, with Cargo Cleaner switched on.",
+            size: size(px(1180.), px(900.)),
             build: |_, cx| {
                 let form = ProviderForm::new(cx);
                 let data = SettingsData {
@@ -2231,7 +2231,12 @@ pub fn all() -> Vec<Scene> {
                     providers: ProvidersData::new(&fixtures::connections(), |_| true, &form, cx),
                     appearance: fixtures::appearance(None, cx),
                     prompts: Default::default(),
-                    tools: crate::tools_page::ToolsData { unrestricted_planning: false, confirming: true, web_fetch: true },
+                    tools: crate::tools_page::ToolsData {
+                        unrestricted_planning: false,
+                        confirming: true,
+                        web_fetch: true,
+                        cargo_cleaner: true,
+                    },
                     memory: Default::default(),
         skills: Default::default(),
         commands: Default::default(),
@@ -3395,6 +3400,33 @@ pub fn all() -> Vec<Scene> {
                     )
                 })
                 .into()
+            },
+        },
+        Scene {
+            name: "cargo-cleaner-pane",
+            description: "Cargo Cleaner side panel beside a chat: two saved folders, mixed selection (tri-state group check), and reclaimable totals.",
+            size: size(px(1280.), px(820.)),
+            build: |_, cx| cargo_cleaner_scene(CargoCleanerScene::Populated, None, cx),
+        },
+        Scene {
+            name: "cargo-cleaner-empty",
+            description: "New chat with floating top-right controls and Cargo Cleaner open in its first-use empty state.",
+            size: size(px(1240.), px(760.)),
+            build: |_, cx| cargo_cleaner_scene(CargoCleanerScene::EmptyNewChat, None, cx),
+        },
+        Scene {
+            name: "cargo-cleaner-confirm",
+            description: "Cargo Cleaner side panel showing inline clean confirmation card and expanded activity log.",
+            size: size(px(1280.), px(840.)),
+            build: |_, cx| cargo_cleaner_scene(CargoCleanerScene::Confirming, None, cx),
+        },
+        Scene {
+            name: "new-chat-side-panel",
+            description: "New chat over a backdrop with floating top-right Terminal, Cargo Cleaner and side panel buttons and Cargo Cleaner open.",
+            size: size(px(1280.), px(820.)),
+            build: |_, cx| {
+                let picture = over(fixtures::backdrop(wack_core::Texture::None), cx);
+                cargo_cleaner_scene(CargoCleanerScene::NewChatBackdrop, Some(picture), cx)
             },
         },
     ]
@@ -5633,6 +5665,178 @@ fn swarm_scene(view: &str, backdrop: Option<crate::backdrop::Picture>, cx: &mut 
             fixtures::strip(Some(fixtures::WORKING_TITLE)),
         )
         .with_panes(panes, false);
+        match backdrop {
+            Some(picture) => shell.with_backdrop(picture),
+            None => shell,
+        }
+    })
+    .into()
+}
+
+#[derive(Clone, Copy)]
+enum CargoCleanerScene {
+    Populated,
+    EmptyNewChat,
+    Confirming,
+    NewChatBackdrop,
+}
+
+fn cargo_cleaner_fixture_report() -> (Vec<std::path::PathBuf>, wack_core::cargo_cleaner::ScanReport, std::collections::HashSet<std::path::PathBuf>) {
+    use std::path::PathBuf;
+    use wack_core::cargo_cleaner::{CargoProject, FolderScan, ScanReport};
+
+    let root_a = PathBuf::from("/Users/you/Documents/Projects");
+    let root_b = PathBuf::from("/Users/you/Documents/GitHub");
+
+    let p1 = CargoProject {
+        root: root_a.clone(),
+        dir: root_a.join("WackCode"),
+        target: root_a.join("WackCode/target"),
+        size: 6_840_000_000,
+        files: 48_310,
+        mtime_ms: 1_797_879_600_000,
+    };
+    let p2 = CargoProject {
+        root: root_a.clone(),
+        dir: root_a.join("WackCore"),
+        target: root_a.join("WackCore/target"),
+        size: 1_420_000_000,
+        files: 11_240,
+        mtime_ms: 1_797_860_000_000,
+    };
+    let p3 = CargoProject {
+        root: root_b.clone(),
+        dir: root_b.join("TokenTrail"),
+        target: root_b.join("TokenTrail/target"),
+        size: 3_150_000_000,
+        files: 24_890,
+        mtime_ms: 1_797_780_000_000,
+    };
+    let p4 = CargoProject {
+        root: root_b.clone(),
+        dir: root_b.join("scratch-cli"),
+        target: root_b.join("scratch-cli/target"),
+        size: 382_000_000,
+        files: 3_412,
+        mtime_ms: 1_797_200_000_000,
+    };
+
+    let mut selected = std::collections::HashSet::new();
+    selected.insert(p1.target.clone());
+    selected.insert(p3.target.clone());
+    selected.insert(p4.target.clone());
+
+    let group_a = FolderScan {
+        folder: root_a.clone(),
+        total_size: p1.size + p2.size,
+        total_files: p1.files + p2.files,
+        newest_mtime_ms: p1.mtime_ms,
+        projects: vec![p1, p2],
+        error: None,
+        denied_dirs: 0,
+    };
+    let group_b = FolderScan {
+        folder: root_b.clone(),
+        total_size: p3.size + p4.size,
+        total_files: p3.files + p4.files,
+        newest_mtime_ms: p3.mtime_ms,
+        projects: vec![p3, p4],
+        error: None,
+        denied_dirs: 0,
+    };
+    let report = ScanReport {
+        total_size: group_a.total_size + group_b.total_size,
+        total_files: group_a.total_files + group_b.total_files,
+        total_projects: 4,
+        groups: vec![group_a, group_b],
+        warnings: Vec::new(),
+        cancelled: false,
+    };
+    (vec![root_a, root_b], report, selected)
+}
+
+fn cargo_cleaner_scene(kind: CargoCleanerScene, backdrop: Option<crate::backdrop::Picture>, cx: &mut App) -> AnyView {
+    use crate::panes::cargo_cleaner::Phase;
+    cx.new(|cx| {
+        let mut layout = Layout::default();
+        let id = layout.open(PaneKind::CargoCleaner);
+        layout.right_width = Some(440.);
+        let mut panes = ChatPanes::new(layout, "/Users/you/Documents/Projects/WackCode".into());
+
+        let state = match kind {
+            CargoCleanerScene::EmptyNewChat => CargoCleanerState::fixture(
+                Vec::new(),
+                vec!["/Users/you/Documents/Projects/WackCode".into(), "/Users/you/Documents/GitHub/TokenTrail".into()],
+                None,
+                Default::default(),
+                Phase::Idle,
+                false,
+                Vec::new(),
+                false,
+            ),
+            CargoCleanerScene::Populated | CargoCleanerScene::NewChatBackdrop => {
+                let (folders, report, selected) = cargo_cleaner_fixture_report();
+                CargoCleanerState::fixture(
+                    folders,
+                    vec!["/Users/you/Documents/Projects/WackCode".into()],
+                    Some(report),
+                    selected,
+                    Phase::Idle,
+                    false,
+                    vec!["Scanned 2 folders — found 4 projects (11.0 GB reclaimable).".into()],
+                    false,
+                )
+            }
+            CargoCleanerScene::Confirming => {
+                let (folders, report, selected) = cargo_cleaner_fixture_report();
+                CargoCleanerState::fixture(
+                    folders,
+                    Vec::new(),
+                    Some(report),
+                    selected,
+                    Phase::Idle,
+                    true,
+                    vec![
+                        "Looking for Rust projects with build artifacts…".into(),
+                        "→ scratch-cli (364.3 MB)".into(),
+                        "  cargo clean ok".into(),
+                        "Reclaimed about 364.3 MB. Rescanning…".into(),
+                    ],
+                    true,
+                )
+            }
+        };
+
+        panes.insert(id, PaneModel::CargoCleaner(cx.new(|cx| CargoCleanerPane::fixture(state, cx))), cx);
+
+        let shell = match kind {
+            CargoCleanerScene::EmptyNewChat | CargoCleanerScene::NewChatBackdrop => Shell::showing_tabs(
+                fixtures::sidebar(Selected::None),
+                Screen::NewChat {
+                    no_project: false,
+                    project: fixtures::project(),
+                    composer: fixtures::composer_empty(true),
+                    notice: None,
+                },
+                fixtures::strip(None),
+            ),
+            CargoCleanerScene::Populated | CargoCleanerScene::Confirming => Shell::showing_tabs(
+                fixtures::sidebar(Selected::Finished),
+                Screen::Chat {
+                    title: fixtures::FINISHED_TITLE.into(),
+                    project: fixtures::project(),
+                    body: Body::Items(fixtures::finished_turn()),
+                    composer: fixtures::composer_after_turn(Input::Drawn {
+                        text: None,
+                        placeholder: crate::chat::FOLLOW_UP_PLACEHOLDER.into(),
+                    }),
+                },
+                fixtures::strip(Some(fixtures::FINISHED_TITLE)),
+            ),
+        }
+        .with_panes(panes, false)
+        .with_cargo_cleaner_enabled(true);
+
         match backdrop {
             Some(picture) => shell.with_backdrop(picture),
             None => shell,

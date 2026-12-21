@@ -505,6 +505,9 @@ struct State {
     /// Hidden Settings › Developer & floating overlay preferences.
     #[serde(default, skip_serializing_if = "crate::diagnostics::DeveloperConfig::is_default")]
     developer: crate::diagnostics::DeveloperConfig,
+    /// Settings › Tools: optional Cargo Cleaner side panel and its saved scan folders.
+    #[serde(default, skip_serializing_if = "crate::cargo_cleaner::CargoCleanerConfig::is_default")]
+    cargo_cleaner: crate::cargo_cleaner::CargoCleanerConfig,
 }
 
 /// Settings › Browser.
@@ -2048,6 +2051,30 @@ impl Store {
             return Ok(());
         }
         self.state.developer = config;
+        self.save()
+    }
+
+    /// Settings › Tools: optional Cargo Cleaner side panel and saved scan folders.
+    pub fn cargo_cleaner(&self) -> &crate::cargo_cleaner::CargoCleanerConfig {
+        &self.state.cargo_cleaner
+    }
+
+    /// Turns the optional Cargo Cleaner side panel on or off, preserving saved folders.
+    pub fn set_cargo_cleaner_enabled(&mut self, enabled: bool) -> Result<(), String> {
+        if self.state.cargo_cleaner.enabled == enabled {
+            return Ok(());
+        }
+        self.state.cargo_cleaner.enabled = enabled;
+        self.save()
+    }
+
+    /// Saves the Cargo Cleaner's list of root folders to scan.
+    pub fn set_cargo_cleaner_folders(&mut self, folders: Vec<PathBuf>) -> Result<(), String> {
+        let normalized = crate::cargo_cleaner::normalize_folders(folders);
+        if self.state.cargo_cleaner.folders == normalized {
+            return Ok(());
+        }
+        self.state.cargo_cleaner.folders = normalized;
         self.save()
     }
 
@@ -3852,5 +3879,32 @@ mod tests {
         reopened.set_developer_config(crate::diagnostics::DeveloperConfig::default()).unwrap();
         let raw_after = fs::read_to_string(folder.path().join("state.json")).unwrap();
         assert!(!raw_after.contains("\"developer\""));
+    }
+
+    #[test]
+    fn cargo_cleaner_config_defaults_off_and_persists_folders() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut store = Store::open(folder.path()).unwrap();
+        assert_eq!(*store.cargo_cleaner(), crate::cargo_cleaner::CargoCleanerConfig::default());
+
+        // Saving unrelated state omits the default `cargo_cleaner` key cleanly.
+        store.save().unwrap();
+        let raw = fs::read_to_string(folder.path().join("state.json")).unwrap();
+        assert!(!raw.contains("\"cargo_cleaner\""), "default cargo_cleaner config should be omitted");
+
+        store.set_cargo_cleaner_enabled(true).unwrap();
+        store
+            .set_cargo_cleaner_folders(vec![PathBuf::from("/tmp/rust-a"), PathBuf::from("/tmp/rust-b"), PathBuf::from("/tmp/rust-a")])
+            .unwrap();
+        drop(store);
+
+        let mut reopened = Store::open(folder.path()).unwrap();
+        assert!(reopened.cargo_cleaner().enabled);
+        assert_eq!(reopened.cargo_cleaner().folders, vec![PathBuf::from("/tmp/rust-a"), PathBuf::from("/tmp/rust-b")]);
+
+        // Disabling preserves saved folders so re-enabling does not lose them.
+        reopened.set_cargo_cleaner_enabled(false).unwrap();
+        assert!(!reopened.cargo_cleaner().enabled);
+        assert_eq!(reopened.cargo_cleaner().folders.len(), 2);
     }
 }

@@ -67,6 +67,20 @@ actions!(
         ToggleCanvasPane,
         /// Show the Plan pane: the chat's proposed, approved, or revised plans (⌘⇧P).
         TogglePlanPane,
+        /// Show the optional Cargo Cleaner pane (⌘⇧C, active when enabled in Settings › Tools).
+        ToggleCargoCleanerPane,
+        /// Settings › Tools: turns the optional Cargo Cleaner side panel on or off.
+        ToggleCargoCleaner,
+        /// Cargo Cleaner pane: opens a folder picker to add directories to scan.
+        CargoCleanerAddFolder,
+        /// Cargo Cleaner pane: adds WackCode's existing project folders to the scan list.
+        CargoCleanerAddWorkspaceProjects,
+        /// Cargo Cleaner pane: clears all saved scan folders.
+        CargoCleanerClearFolders,
+        /// Cargo Cleaner pane: rescans all saved folders.
+        CargoCleanerRescan,
+        /// Cargo Cleaner pane: stops an in-progress scan or clean.
+        CargoCleanerStop,
         /// The Canvas pane's Comment tool, on or off.
         CanvasComment,
         /// The Canvas pane: show the whole board.
@@ -1434,6 +1448,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-shift-b", ToggleBrowserPane, Some(CONTEXT)),
         KeyBinding::new("cmd-shift-k", ToggleCanvasPane, Some(CONTEXT)),
         KeyBinding::new("cmd-shift-p", TogglePlanPane, Some(CONTEXT)),
+        KeyBinding::new("cmd-shift-c", ToggleCargoCleanerPane, Some(CONTEXT)),
         KeyBinding::new("shift-1", CanvasFit, Some(CANVAS_CONTEXT)),
         KeyBinding::new("shift-!", CanvasFit, Some(CANVAS_CONTEXT)),
         KeyBinding::new("shift-2", CanvasZoomSelection, Some(CANVAS_CONTEXT)),
@@ -1568,4 +1583,18 @@ pub struct SetDevOverlayTab {
 #[action(namespace = wackcode, no_json)]
 pub struct SetDevSampleInterval {
     pub ms: u32,
+}
+
+/// Cargo Cleaner pane: removes one saved root folder from the scan list.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = wackcode, no_json)]
+pub struct CargoCleanerRemoveFolder {
+    pub path: std::path::PathBuf,
+}
+
+/// Cargo Cleaner pane: reveals a project's `target/` folder in Finder.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = wackcode, no_json)]
+pub struct CargoCleanerRevealTarget {
+    pub path: std::path::PathBuf,
 }

@@ -44,7 +44,7 @@ use crate::{
     skills_page::{SkillEditor, SkillsState, Viewing},
     commands_page::{CommandEditor, CommandsState},
     motion::TitleSwap,
-    panes::{ChatPanes, Layout, PaneKind},
+    panes::{CargoCleanerState, ChatPanes, Layout, PaneKind},
     run_button::{CommandButtonData, CommandEditorData},
     settings::{ProviderForm, Section},
     sidebar::RowConfirm,
@@ -310,7 +310,9 @@ pub struct AppState {
     /// Long-lived Build and Run PTY commands keyed by `(canonical_cwd, kind)`.
     runs: Runner,
     command_event_tx: mpsc::UnboundedSender<CommandEvent>,
-    /// Draft panes (for example Build / Run output) open on `Screen::NewChat` before a chat starts.
+    /// Shared app-wide Cargo Cleaner state, observed by every Cargo Cleaner pane.
+    pub cargo_cleaner: Entity<CargoCleanerState>,
+    /// Draft panes (for example Build / Run output, Terminal, Cargo Cleaner) open on `Screen::NewChat` before a chat starts.
     new_chat_panes: HashMap<String, ChatPanes>,
     /// Browser tabs opened on `Screen::NewChat`, handed to the chat its first message made, by
     /// chat id, so its pages carry on rather than load again.
@@ -562,7 +564,7 @@ impl AppState {
             app.flush_window();
             async {}
         });
-        let subscriptions = vec![draft_subscription, search_subscription, quit_subscription];
+        let mut subscriptions = vec![draft_subscription, search_subscription, quit_subscription];
         let ui = store.ui().clone();
         // A fresh app: no tabs, no chat in front, and a new chat in the project last worked in (as
         // version 2 opened), rather than wherever the last one was left.
@@ -611,6 +613,10 @@ impl AppState {
         let browser = crate::browser::engine(&store);
         // On the main thread: it reads the keyboard layout.
         let computer = wack_computer::computer::Computer::native(store.computer_config().settings());
+        let cargo_cleaner_folders = store.cargo_cleaner().folders.clone();
+        let workspace_projects: Vec<PathBuf> = store.projects().iter().map(|project| project.path.clone()).collect();
+        let cargo_cleaner = cx.new(|_| CargoCleanerState::new(cargo_cleaner_folders, workspace_projects));
+        subscriptions.push(cx.observe(&cargo_cleaner, |_, _, cx| cx.notify()));
         let mut app = Self {
             profiles: autocomplete::Profiles::load(&store),
             store,
@@ -671,6 +677,7 @@ impl AppState {
             browser_clearing: Default::default(),
             runs,
             command_event_tx,
+            cargo_cleaner,
             new_chat_panes: HashMap::new(),
             handed_tabs: HashMap::new(),
             command_editor: None,
@@ -756,6 +763,133 @@ impl AppState {
         if let Err(message) = self.store.set_web_fetch(!self.store.web_fetch_enabled()) {
             self.notice = Some(message.into());
         }
+        cx.notify();
+    }
+
+    /// Settings › Tools: turns the optional Cargo Cleaner side panel on or off.
+    /// Turning it off closes any open Cargo Cleaner panes while keeping saved folders intact.
+    pub fn toggle_cargo_cleaner(&mut self, cx: &mut Context<Self>) {
+        let next = !self.store.cargo_cleaner().enabled;
+        if let Err(message) = self.store.set_cargo_cleaner_enabled(next) {
+            self.notice = Some(message.into());
+            cx.notify();
+            return;
+        }
+        if !next {
+            self.close_cargo_cleaner_panes(cx);
+        }
+        cx.notify();
+    }
+
+    fn close_cargo_cleaner_panes(&mut self, cx: &mut Context<Self>) {
+        for session in self.sessions.values() {
+            let has = session.read(cx).panes.layout.first_of(PaneKind::CargoCleaner).is_some();
+            if has {
+                session.update(cx, |session, cx| {
+                    session.change_layout(cx, |layout| {
+                        while let Some(id) = layout.first_of(PaneKind::CargoCleaner) {
+                            layout.close(id);
+                        }
+                    });
+                });
+            }
+        }
+        for panes in self.new_chat_panes.values_mut() {
+            let mut closed = false;
+            while let Some(id) = panes.layout.first_of(PaneKind::CargoCleaner) {
+                panes.layout.close(id);
+                closed = true;
+            }
+            if closed {
+                panes.sync(cx, |_, cx| cx.notify());
+            }
+        }
+    }
+
+    fn sync_cargo_cleaner_config(&self, cx: &mut Context<Self>) {
+        let folders = self.store.cargo_cleaner().folders.clone();
+        let workspace_projects: Vec<PathBuf> = self.store.projects().iter().map(|project| project.path.clone()).collect();
+        self.cargo_cleaner.update(cx, |state, cx| state.sync_config(folders, workspace_projects, cx));
+    }
+
+    /// Adds one or more directories to the Cargo Cleaner saved folder list and starts a rescan.
+    pub fn cargo_cleaner_add_folders(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let mut folders = self.store.cargo_cleaner().folders.clone();
+        let mut added = Vec::new();
+        for path in paths {
+            if !folders.contains(path) {
+                folders.push(path.clone());
+                added.push(path.clone());
+            }
+        }
+        if added.is_empty() {
+            self.cargo_cleaner.update(cx, |state, cx| {
+                for path in paths {
+                    state.log_line(format!("Already scanning {}.", wack_core::cargo_cleaner::pretty_path(path)));
+                }
+                cx.notify();
+            });
+            return;
+        }
+        if let Err(message) = self.store.set_cargo_cleaner_folders(folders) {
+            self.notice = Some(message.into());
+            cx.notify();
+            return;
+        }
+        self.sync_cargo_cleaner_config(cx);
+        self.cargo_cleaner.update(cx, |state, cx| {
+            for path in &added {
+                state.log_line(format!("Added {}", wack_core::cargo_cleaner::pretty_path(path)));
+            }
+            state.start_scan(cx);
+        });
+        cx.notify();
+    }
+
+    /// Adds all current WackCode project folders that aren't already saved in Cargo Cleaner.
+    pub fn cargo_cleaner_add_workspace_projects(&mut self, cx: &mut Context<Self>) {
+        let paths: Vec<PathBuf> = self.store.projects().iter().map(|project| project.path.clone()).collect();
+        if !paths.is_empty() {
+            self.cargo_cleaner_add_folders(&paths, cx);
+        }
+    }
+
+    /// Removes one saved folder from Cargo Cleaner and rescans.
+    pub fn cargo_cleaner_remove_folder(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        let mut folders = self.store.cargo_cleaner().folders.clone();
+        let before = folders.len();
+        folders.retain(|existing| existing != path);
+        if folders.len() == before {
+            return;
+        }
+        if let Err(message) = self.store.set_cargo_cleaner_folders(folders) {
+            self.notice = Some(message.into());
+            cx.notify();
+            return;
+        }
+        self.sync_cargo_cleaner_config(cx);
+        self.cargo_cleaner.update(cx, |state, cx| {
+            state.log_line(format!("Removed {}", wack_core::cargo_cleaner::pretty_path(path)));
+            state.start_scan(cx);
+        });
+        cx.notify();
+    }
+
+    /// Clears all saved folders from Cargo Cleaner.
+    pub fn cargo_cleaner_clear_folders(&mut self, cx: &mut Context<Self>) {
+        if self.store.cargo_cleaner().folders.is_empty() {
+            return;
+        }
+        if let Err(message) = self.store.set_cargo_cleaner_folders(Vec::new()) {
+            self.notice = Some(message.into());
+            cx.notify();
+            return;
+        }
+        self.sync_cargo_cleaner_config(cx);
+        self.cargo_cleaner.update(cx, |state, cx| {
+            state.log_line("Cleared all folders.");
+            state.start_scan(cx);
+        });
         cx.notify();
     }
 
@@ -1808,6 +1942,7 @@ impl AppState {
             self.open_projects.remove(NO_PROJECT_PANES);
             self.look_up_branch(project, cx);
         }
+        self.sync_cargo_cleaner_config(cx);
         cx.notify();
     }
 
@@ -2349,6 +2484,7 @@ impl AppState {
                 self.notice = Some(message.into());
             }
         }
+        self.sync_cargo_cleaner_config(cx);
         cx.notify();
     }
 
@@ -2378,6 +2514,7 @@ impl AppState {
         self.mcp_settings.pending_scope = None;
         self.mcp_changed();
         self.new_chat_panes.remove(id);
+        self.sync_cargo_cleaner_config(cx);
         if self.command_editor.as_ref().is_some_and(|editor| editor.project_id == id) {
             self.command_editor = None;
         }
@@ -4458,8 +4595,14 @@ impl AppState {
             project.and_then(|project| project.command(CommandKind::Run)).map(str::to_string),
         );
         let path = self.store.session_path(chat);
-        let layout = Layout::from_saved(chat.layout.as_ref());
+        let mut layout = Layout::from_saved(chat.layout.as_ref());
+        if !self.store.cargo_cleaner().enabled || chat.is_chat_area() {
+            while let Some(id) = layout.first_of(PaneKind::CargoCleaner) {
+                layout.close(id);
+            }
+        }
         let runner = self.runs.clone();
+        let cargo_cleaner = self.cargo_cleaner.clone();
         let tasks_folder = self.store.tasks_folder(chat);
         let tabs = self.handed_tabs.remove(&chat.id).unwrap_or_else(|| {
             let saved: Vec<wack_browser::SavedTab> =
@@ -4479,7 +4622,7 @@ impl AppState {
         };
         let computer = (!chat.is_chat_area()).then(|| self.computer.chat());
         let session = cx.new(|cx| {
-            let mut session = ChatSession::load(&chat.id, cwd, &path, layout, runner, commands, tasks_folder, tabs, canvases, cx);
+            let mut session = ChatSession::load(&chat.id, cwd, &path, layout, runner, commands, tasks_folder, tabs, canvases, cargo_cleaner, cx);
             if chat.is_chat_area() {
                 session.set_chat_area(cx);
             }
@@ -5173,16 +5316,17 @@ impl AppState {
         self.new_chat_panes.get(&self.new_chat_key()?)
     }
 
-    /// Which new-chat screen's panes are on screen: a project's, or the Chat area's.
+    /// Which new-chat screen's panes are on screen: a project's, No project's, or the Chat area's.
     fn new_chat_key(&self) -> Option<String> {
         match &self.selection {
             Selection::NewChat(project) => Some(project.clone()),
+            Selection::NewChatNoProject => Some(NO_PROJECT_PANES.to_string()),
             Selection::NewChatArea => Some(CHAT_AREA_PANES.to_string()),
             _ => None,
         }
     }
 
-    /// Changes the panes on `Screen::NewChat` for the selected project.
+    /// Changes the panes on `Screen::NewChat` for the selected project (or No project).
     pub fn change_new_chat_layout<R>(
         &mut self,
         cx: &mut Context<Self>,
@@ -5199,6 +5343,13 @@ impl AppState {
                         project.command(CommandKind::Run).map(str::to_string),
                         cx,
                     );
+                    panes.set_cargo_cleaner(self.cargo_cleaner.clone());
+                    panes
+                }
+                None if project_id == NO_PROJECT_PANES => {
+                    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
+                    let mut panes = ChatPanes::new(Layout::default(), home);
+                    panes.set_cargo_cleaner(self.cargo_cleaner.clone());
                     panes
                 }
                 // The Chat area's new chat has only the browser: no folder, terminal or commands.

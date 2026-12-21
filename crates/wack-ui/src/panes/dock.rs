@@ -186,6 +186,7 @@ pub fn kind_icon(kind: PaneKind) -> Icon {
         PaneKind::Browser => Icon::Globe,
         PaneKind::Canvas => Icon::Board,
         PaneKind::Plan => Icon::Brain,
+        PaneKind::CargoCleaner => Icon::Cargo,
     }
 }
 
@@ -286,7 +287,7 @@ fn stack_view(place: &StackPlace, stack: &Stack, frame: &Frame, theme: &Theme, c
             .group(group.clone())
             .relative()
             .flex_none()
-            .max_w(px(200.))
+            .max_w(px(236.))
             .h(px(TAB_HEIGHT))
             .pl(px(9.))
             .pr(px(1.))
@@ -368,6 +369,7 @@ fn stack_view(place: &StackPlace, stack: &Stack, frame: &Frame, theme: &Theme, c
                 PaneKind::Browser => "pane-tab-browser",
                 PaneKind::Canvas => "pane-tab-canvas",
                 PaneKind::Plan => "pane-tab-plan",
+                PaneKind::CargoCleaner => "pane-tab-cargo-cleaner",
             })
     });
     let round = |id: &'static str, icon: Icon, tip: &'static str| {
@@ -426,6 +428,7 @@ fn stack_view(place: &StackPlace, stack: &Stack, frame: &Frame, theme: &Theme, c
         Some(PaneModel::Browser(model)) => model.clone().into_any_element(),
         Some(PaneModel::Canvas(model)) => model.clone().into_any_element(),
         Some(PaneModel::Plan(model)) => model.clone().into_any_element(),
+        Some(PaneModel::CargoCleaner(model)) => model.clone().into_any_element(),
         None => div().into_any_element(),
     };
     // The pane in front arrives from the side its dock opens on.
@@ -462,6 +465,7 @@ fn pane_menu(frame: &Frame, theme: &Theme) -> impl IntoElement {
             PaneKind::Changes => Some("⌘⇧G"),
             PaneKind::Terminal => Some("⌃`"),
             PaneKind::Plan => Some("⌘⇧P"),
+            PaneKind::CargoCleaner => Some("⌘⇧C"),
             _ => None,
         };
         div()

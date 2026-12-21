@@ -108,6 +108,8 @@ pub enum Icon {
     Shuffle,
     /// Developer diagnostics and live telemetry.
     Activity,
+    /// Optional Cargo Cleaner side panel: Rust build artifacts.
+    Cargo,
 }
 
 /// Every icon file, by asset path. One list, so a missing file fails the test below.
@@ -173,6 +175,7 @@ const FILES: &[(&str, &[u8])] = &[
     ("icons/hand.svg", include_bytes!("../assets/icons/hand.svg")),
     ("icons/shuffle.svg", include_bytes!("../assets/icons/shuffle.svg")),
     ("icons/activity.svg", include_bytes!("../assets/icons/activity.svg")),
+    ("icons/cargo.svg", include_bytes!("../assets/icons/cargo.svg")),
 ];
 
 impl Icon {
@@ -239,6 +242,7 @@ impl Icon {
             Icon::Hand => "icons/hand.svg",
             Icon::Shuffle => "icons/shuffle.svg",
             Icon::Activity => "icons/activity.svg",
+            Icon::Cargo => "icons/cargo.svg",
         }
     }
 
@@ -328,6 +332,7 @@ mod tests {
             Icon::Comment,
             Icon::Shuffle,
             Icon::Activity,
+            Icon::Cargo,
         ] {
             let bytes = Assets.load(icon.path()).unwrap();
             assert!(bytes.is_some_and(|bytes| bytes.starts_with(b"<svg")), "{icon:?}");

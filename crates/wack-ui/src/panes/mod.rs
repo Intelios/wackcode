@@ -13,6 +13,7 @@
 pub mod agents;
 pub mod browser;
 pub mod canvas;
+pub mod cargo_cleaner;
 pub mod changes;
 pub mod dock;
 pub mod grid;
@@ -31,6 +32,7 @@ use wack_core::{CommandKind, CommandSession, CommandStatus, Runner, agents::Agen
 pub use agents::AgentsPane;
 pub use browser::BrowserPane;
 pub use canvas::CanvasPane;
+pub use cargo_cleaner::{CargoCleanerPane, CargoCleanerState};
 pub use changes::ChangesPane;
 pub use layout::{Axis, Dock, Edge, Layout, Node, Pane, PaneId, PaneKind, Stack, Target};
 pub use plan::PlanPane;
@@ -50,6 +52,7 @@ pub enum PaneModel {
     Browser(Entity<BrowserPane>),
     Canvas(Entity<CanvasPane>),
     Plan(Entity<PlanPane>),
+    CargoCleaner(Entity<CargoCleanerPane>),
 }
 
 impl PaneModel {
@@ -63,6 +66,7 @@ impl PaneModel {
             PaneModel::Browser(pane) => pane.read(cx).focus.clone(),
             PaneModel::Canvas(pane) => pane.read(cx).focus.clone(),
             PaneModel::Plan(pane) => pane.read(cx).focus.clone(),
+            PaneModel::CargoCleaner(pane) => pane.read(cx).focus.clone(),
         }
     }
 }
@@ -89,6 +93,8 @@ pub struct ChatPanes {
     /// loses them.
     plans: Vec<crate::conversation::PlanDoc>,
     selected_plan: Option<crate::conversation::PlanDocId>,
+    /// Shared app-wide Cargo Cleaner state, handed in from `AppState`.
+    cargo_cleaner: Option<Entity<CargoCleanerState>>,
     models: HashMap<PaneId, (PaneModel, Subscription)>,
 }
 
@@ -108,6 +114,7 @@ impl ChatPanes {
             canvases: None,
             plans: Vec::new(),
             selected_plan: None,
+            cargo_cleaner: None,
             models: HashMap::new(),
         }
     }
@@ -145,6 +152,10 @@ impl ChatPanes {
 
     pub fn set_canvases(&mut self, canvases: wack_canvas::Canvases) {
         self.canvases = Some(canvases);
+    }
+
+    pub fn set_cargo_cleaner(&mut self, state: Entity<CargoCleanerState>) {
+        self.cargo_cleaner = Some(state);
     }
 
     /// The chat's canvases, if this tree was given them.
@@ -379,6 +390,13 @@ impl ChatPanes {
                     let selected = self.selected_plan;
                     PaneModel::Plan(cx.new(|cx| PlanPane::new(plans, selected, cx)))
                 }
+                PaneKind::CargoCleaner => {
+                    let state = self
+                        .cargo_cleaner
+                        .clone()
+                        .unwrap_or_else(|| cx.new(|_| CargoCleanerState::new(Vec::new(), Vec::new())));
+                    PaneModel::CargoCleaner(cx.new(|cx| CargoCleanerPane::new(state, cx)))
+                }
             };
             let subscription = match &model {
                 PaneModel::Changes(entity) => {
@@ -410,6 +428,10 @@ impl ChatPanes {
                     cx.observe(entity, move |owner, _, cx| on_change(owner, cx))
                 }
                 PaneModel::Plan(entity) => {
+                    let on_change = on_change.clone();
+                    cx.observe(entity, move |owner, _, cx| on_change(owner, cx))
+                }
+                PaneModel::CargoCleaner(entity) => {
                     let on_change = on_change.clone();
                     cx.observe(entity, move |owner, _, cx| on_change(owner, cx))
                 }
@@ -460,6 +482,7 @@ impl ChatPanes {
             PaneModel::Browser(entity) => cx.observe(entity, |_, _, cx| cx.notify()),
             PaneModel::Canvas(entity) => cx.observe(entity, |_, _, cx| cx.notify()),
             PaneModel::Plan(entity) => cx.observe(entity, |_, _, cx| cx.notify()),
+            PaneModel::CargoCleaner(entity) => cx.observe(entity, |_, _, cx| cx.notify()),
         };
         self.models.insert(id, (model, subscription));
     }
@@ -504,6 +527,7 @@ impl ChatPanes {
             (PaneKind::Browser, _) => "Browser".into(),
             (PaneKind::Canvas, _) => "Canvas".into(),
             (PaneKind::Plan, _) => "Plan".into(),
+            (PaneKind::CargoCleaner, _) => "Cargo Cleaner".into(),
         }
     }
 
@@ -513,6 +537,7 @@ impl ChatPanes {
             Some(PaneModel::Changes(changes)) => changes.read(cx).count().filter(|count| *count > 0).map(|count| count.to_string().into()),
             Some(PaneModel::Tasks(tasks)) => Some(tasks.read(cx).running()).filter(|count| *count > 0).map(|count| count.to_string().into()),
             Some(PaneModel::Agents(agents)) => Some(agents.read(cx).working()).filter(|count| *count > 0).map(|count| count.to_string().into()),
+            Some(PaneModel::CargoCleaner(cleaner)) => cleaner.read(cx).badge(cx),
             _ => None,
         }
     }

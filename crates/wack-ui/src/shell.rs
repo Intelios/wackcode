@@ -52,7 +52,7 @@ use crate::{
         CloseModelSuggestions, RefreshCatalog, FetchModels, TickAllFetched, AddFetchedModels, CloseFetchedModels, PickModelSuggestion, ToggleFetchedModel,
         NewChat, NewChatIn, SelectDraft, CloseDraft, NewTerminal, NewTerminalWith, TogglePaneMenu, ClosePaneMenu, HideSidePanel, ToggleSidePanel, RevealProject, OpenPaneKind, NextTab, OpenEffortMenu, OpenModelMenu, OpenSettings,
         OpenSettingsSection, PinProject, PreviousTab, RecoverFresh, RemoveConnection, RemovePicture, ShowCommandOutput, ShowPicture, ShuffleBackdrop, ToggleBackdropShuffle, ToggleModelLogos, RemoveProject, ResetDockSize,
-        PickCommand, RetryFailedTurn, RetryNow, RetryWorkspaceFiles, SelectChat, Send, Stop, StopCommand, ToggleAutoRetry, MoveToBackground, ToggleTasks, ToggleTasksPane, StopTask, ShowTask, ToggleAgentsPane, ShowTeam, ToggleBrowserPane, ToggleCanvasPane, ShowCanvas, TogglePlanPane, ShowPlan, SavePlanDoc, WriteInComposer, ShowAgent, StopAgent, ShowChanges, ToggleChanges, ToggleProject, ToggleSidebar, ToggleTerminal, TriggerProjectCommand, Unqueue,
+        PickCommand, RetryFailedTurn, RetryNow, RetryWorkspaceFiles, SelectChat, Send, Stop, StopCommand, ToggleAutoRetry, MoveToBackground, ToggleTasks, ToggleTasksPane, StopTask, ShowTask, ToggleAgentsPane, ShowTeam, ToggleBrowserPane, ToggleCanvasPane, ShowCanvas, TogglePlanPane, ToggleCargoCleaner, ToggleCargoCleanerPane, CargoCleanerAddFolder, CargoCleanerAddWorkspaceProjects, CargoCleanerRemoveFolder, CargoCleanerClearFolders, CargoCleanerRescan, CargoCleanerStop, CargoCleanerRevealTarget, ShowPlan, SavePlanDoc, WriteInComposer, ShowAgent, StopAgent, ShowChanges, ToggleChanges, ToggleProject, ToggleSidebar, ToggleTerminal, TriggerProjectCommand, Unqueue,
         ToggleAutoTitles, ToggleTitleModels, ChooseTitleModel, ToggleStepSummaries, ToggleSummaryModels, ChooseSummaryModel, ToggleAutocomplete, TogglePersonalization, ToggleAutocompleteModels, ChooseAutocompleteModel, RenameChat, RenameChatAt, CancelRename, ToggleProjectPicker, CloseProjectPicker, ChooseNewChatProject, OpenChatMenu, CloseChatMenu, ChatMenuPick, ChatPick, AdoptProject, DismissAdoption, OpenPromptMenu, ClosePromptMenu, CopyPrompt, EditPrompt, CancelEdit, SendEdit, RewindPrompt, RetryPrompt, CancelRewind, ToggleRewindFile, ToggleRewindFiles, ConfirmRewind, UndoRewind, ToggleModelReasoning, ToggleModelRow, ToggleModelVision, AttachPictures, AttachFiles, AttachTerminalSelection, RemoveAttachment, InsertFile, RemoveFile, SteerQueued, RemoveQueued, OpenPicture, ClosePicture, StepPicture,
         StartSuggestion, DismissSuggestion, CopySuggestion, OpenChat,
         ArchiveChat, ArchiveCurrentChat, ClearSearch, RevealScratchpadFile, DeleteAllArchived, DeleteArchivedChat, ToggleArchived, UnarchiveChat,
@@ -212,6 +212,8 @@ pub struct Shell {
     /// A scene's panes and sidebar preference; the app's come from the chat and the store.
     scene_panes: Option<ChatPanes>,
     scene_sidebar_hidden: bool,
+    /// A scene's Cargo Cleaner toggle (Settings › Tools); the app's comes from the store.
+    scene_cargo_cleaner_enabled: bool,
     /// A scene's open chat menu: where, and what it lists.
     scene_chat_menu: Option<(gpui::Point<Pixels>, crate::context_menu::ChatFacts)>,
     scene_prompt_menu: Option<(gpui::Point<Pixels>, crate::context_menu::PromptFacts)>,
@@ -363,6 +365,7 @@ impl Shell {
             scene_archived_shown: None,
             scene_panes: None,
             scene_sidebar_hidden: false,
+            scene_cargo_cleaner_enabled: false,
             scene_chat_menu: None,
             scene_prompt_menu: None,
             scene_backdrop: None,
@@ -423,6 +426,7 @@ impl Shell {
             scene_archived_shown: None,
             scene_panes: None,
             scene_sidebar_hidden: false,
+            scene_cargo_cleaner_enabled: false,
             scene_chat_menu: None,
             scene_prompt_menu: None,
             scene_backdrop: None,
@@ -481,6 +485,12 @@ impl Shell {
     pub fn with_panes(mut self, panes: ChatPanes, sidebar_hidden: bool) -> Self {
         self.scene_panes = Some(panes);
         self.scene_sidebar_hidden = sidebar_hidden;
+        self
+    }
+
+    /// A scene with the optional Cargo Cleaner side panel switched on.
+    pub fn with_cargo_cleaner_enabled(mut self, enabled: bool) -> Self {
+        self.scene_cargo_cleaner_enabled = enabled;
         self
     }
 
@@ -605,6 +615,26 @@ impl Shell {
                 && !paths.is_empty()
             {
                 app.update(cx, |app, cx| app.add_projects(&paths, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn cargo_cleaner_add_folder(&mut self, _: &CargoCleanerAddFolder, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(app) = self.app() else {
+            return;
+        };
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: true,
+            prompt: Some("Add".into()),
+        });
+        cx.spawn(async move |_, cx| {
+            if let Ok(Ok(Some(paths))) = paths.await
+                && !paths.is_empty()
+            {
+                app.update(cx, |app, cx| app.cargo_cleaner_add_folders(&paths, cx));
             }
         })
         .detach();
@@ -777,10 +807,20 @@ impl Shell {
         }
     }
 
+    fn cargo_cleaner_enabled(&self, cx: &App) -> bool {
+        match &self.source {
+            Source::Live(app) => app.read(cx).store().cargo_cleaner().enabled,
+            _ => self.scene_cargo_cleaner_enabled,
+        }
+    }
+
     /// Whether the screen on view may show a pane of `kind`: the Chat area has no project, so
-    /// only the browser and its canvases.
+    /// only the browser and its canvases, and Cargo Cleaner is available in Code only when enabled.
     fn pane_allowed(&self, kind: PaneKind, cx: &App) -> bool {
         let chat_area = self.app().is_some_and(|app| app.read(cx).area() == wack_core::ChatKind::Chat);
+        if kind == PaneKind::CargoCleaner {
+            return !chat_area && self.cargo_cleaner_enabled(cx);
+        }
         !chat_area || matches!(kind, PaneKind::Browser | PaneKind::Canvas)
     }
 
@@ -1354,15 +1394,24 @@ impl Render for Shell {
                     let (x, y) = to_solver(f32::from(mouse.x), f32::from(mouse.y));
                     (pane, point(px(x), px(y)))
                 }),
-                addable: [PaneKind::Changes, PaneKind::Terminal, PaneKind::Plan, PaneKind::Tasks, PaneKind::Agents, PaneKind::Browser, PaneKind::Canvas]
+                addable: [PaneKind::Changes, PaneKind::Terminal, PaneKind::Plan, PaneKind::Tasks, PaneKind::Agents, PaneKind::Browser, PaneKind::Canvas, PaneKind::CargoCleaner]
                     .into_iter()
                     .filter(|&kind| self.pane_allowed(kind, cx))
                     .collect(),
                 menu_open: self.pane_menu,
             };
             let docks = dock::docks(&frame, &theme, cx);
+            let cargo_cleaner_enabled = self.cargo_cleaner_enabled(cx);
             let words = match &screen {
-                Screen::Chat { composer, .. } => Some(PaneWords { chat_area: composer.chat_area, ..PaneWords::read(panes, cx) }),
+                Screen::Chat { composer, .. } => Some(PaneWords {
+                    chat_area: composer.chat_area,
+                    cargo_cleaner_enabled,
+                    ..PaneWords::read(panes, cx)
+                }),
+                Screen::NewChat { .. } => Some(PaneWords {
+                    cargo_cleaner_enabled,
+                    ..PaneWords::read(panes, cx)
+                }),
                 _ => None,
             };
             (solution, docks, words)
@@ -1584,7 +1633,7 @@ impl Render for Shell {
                 let ground = (clearness > 0.).then_some(Hsla { a: theme.cover(), ..theme.window });
                 composer.surface = CardSurface::Glass { blur: over_picture };
                 composer.sent_at = None;
-                let body = new_chat(project, no_project, composer, &strip, viewport, notice, ground, &theme).into_any_element();
+                let body = new_chat(project, no_project, composer, &strip, &words.unwrap_or_default(), viewport, notice, ground, &theme).into_any_element();
                 (tab_strip(&strip, &tray, &theme), arrive(id, body))
             }
             Screen::ChatHero { greeting, ideas, mut composer, notice } => {
@@ -2081,6 +2130,27 @@ impl Render for Shell {
                 .on_action(cx.listener(|shell, _: &ToggleWebFetch, _, cx| {
                     shell.with_app(cx, |app, cx| app.toggle_web_fetch(cx))
                 }))
+                .on_action(cx.listener(|shell, _: &ToggleCargoCleaner, _, cx| {
+                    shell.with_app(cx, |app, cx| app.toggle_cargo_cleaner(cx))
+                }))
+                .on_action(cx.listener(Self::cargo_cleaner_add_folder))
+                .on_action(cx.listener(|shell, _: &CargoCleanerAddWorkspaceProjects, _, cx| {
+                    shell.with_app(cx, |app, cx| app.cargo_cleaner_add_workspace_projects(cx))
+                }))
+                .on_action(cx.listener(|shell, action: &CargoCleanerRemoveFolder, _, cx| {
+                    let path = action.path.clone();
+                    shell.with_app(cx, |app, cx| app.cargo_cleaner_remove_folder(&path, cx));
+                }))
+                .on_action(cx.listener(|shell, _: &CargoCleanerClearFolders, _, cx| {
+                    shell.with_app(cx, |app, cx| app.cargo_cleaner_clear_folders(cx))
+                }))
+                .on_action(cx.listener(|shell, _: &CargoCleanerRescan, _, cx| {
+                    shell.with_app(cx, |app, cx| app.cargo_cleaner.update(cx, |state, cx| state.start_scan(cx)))
+                }))
+                .on_action(cx.listener(|shell, _: &CargoCleanerStop, _, cx| {
+                    shell.with_app(cx, |app, cx| app.cargo_cleaner.update(cx, |state, cx| state.stop(cx)))
+                }))
+                .on_action(cx.listener(|_, action: &CargoCleanerRevealTarget, _, _| crate::memory_page::reveal(&action.path)))
                 .on_action(cx.listener(|shell, _: &ToggleWebSearch, _, cx| shell.with_app(cx, |app, cx| app.toggle_web_search(cx))))
                 .on_action(cx.listener(|shell, _: &ToggleRouteFetch, _, cx| shell.with_app(cx, |app, cx| app.toggle_route_fetch(cx))))
                 .on_action(cx.listener(|shell, action: &ChooseSearchProvider, _, cx| {
@@ -2467,6 +2537,7 @@ impl Render for Shell {
                 .on_action(cx.listener(|shell, _: &ToggleBrowserPane, window, cx| shell.toggle_pane(PaneKind::Browser, window, cx)))
                 .on_action(cx.listener(|shell, _: &ToggleCanvasPane, window, cx| shell.toggle_pane(PaneKind::Canvas, window, cx)))
                 .on_action(cx.listener(|shell, _: &TogglePlanPane, window, cx| shell.toggle_pane(PaneKind::Plan, window, cx)))
+                .on_action(cx.listener(|shell, _: &ToggleCargoCleanerPane, window, cx| shell.toggle_pane(PaneKind::CargoCleaner, window, cx)))
                 .on_action(cx.listener(|shell, action: &ShowPlan, _, cx| {
                     if !shell.pane_allowed(PaneKind::Plan, cx) {
                         return;
@@ -2872,12 +2943,17 @@ impl Render for Shell {
                     shell.pane_menu = false;
                     let had_focus = shell.focused_pane(window, cx).is_some();
                     let chat_area = shell.app().is_some_and(|app| app.read(cx).area() == ChatKind::Chat);
+                    let no_project_new = shell.app().is_some_and(|app| *app.read(cx).selection() == Selection::NewChatNoProject);
                     shell.change_layout(cx, |layout| {
                         if layout.dock(Dock::Right).is_some() {
                             let hidden = layout.hidden(Dock::Right);
                             layout.set_hidden(Dock::Right, !hidden);
+                        } else if chat_area {
+                            layout.open(PaneKind::Browser);
+                        } else if no_project_new {
+                            layout.open(PaneKind::Terminal);
                         } else {
-                            layout.open(if chat_area { PaneKind::Browser } else { PaneKind::Changes });
+                            layout.open(PaneKind::Changes);
                         }
                     });
                     if had_focus {
@@ -3024,6 +3100,10 @@ pub struct PaneWords {
     pub plan: bool,
     /// A plan is currently awaiting review (shows an indicator dot when the Plan pane is hidden).
     pub plan_awaiting: bool,
+    /// Settings › Tools: optional Cargo Cleaner side panel is enabled.
+    pub cargo_cleaner_enabled: bool,
+    /// Cargo Cleaner pane is currently visible.
+    pub cargo_cleaner: bool,
     /// A Chat chat: no project, so no Changes or Terminal, and its scratchpad instead.
     pub chat_area: bool,
     /// Some other pane shows in the side panel (Tasks, Agents…).
@@ -3047,9 +3127,15 @@ impl PaneWords {
             has_plan: panes.has_plans() || panes.layout.first_of(PaneKind::Plan).is_some(),
             plan: visible.iter().any(|pane| pane.kind == PaneKind::Plan),
             plan_awaiting: panes.plan_awaiting(),
+            cargo_cleaner_enabled: false,
+            cargo_cleaner: visible.iter().any(|pane| pane.kind == PaneKind::CargoCleaner),
             chat_area: false,
             other_pane: panes.layout.shown(Dock::Right).is_some(),
         }
+    }
+
+    fn panel_on(&self) -> bool {
+        self.changes || self.terminal || self.browser || self.canvas || self.plan || self.cargo_cleaner || self.other_pane
     }
 }
 
@@ -3300,6 +3386,7 @@ fn live_view(app: &AppState, window: &Window, cx: &App) -> (SidebarData, Screen,
                     unrestricted_planning: store.planning_unrestricted(),
                     confirming: app.confirming_unrestricted,
                     web_fetch: store.web_fetch_enabled(),
+                    cargo_cleaner: store.cargo_cleaner().enabled,
                 },
                 prompts: app.prompts.data(store.prompts(), store.planning_unrestricted(), cx),
                 memory: app.memory.data(cx),
@@ -3963,12 +4050,16 @@ fn welcome(notice: Option<SharedString>, unconfigured: bool, ground: Option<Hsla
 /// The new-chat screen. Over the clear picture its smaller words sit on frosted pills (`ground`,
 /// [`on_ground`]); the project's name stands on the picture. With no project (`no_project`) the
 /// line under the name explains where the files go instead of a path.
+///
+/// Floating top-right controls give direct access to Terminal, Cargo Cleaner (when enabled) and
+/// the side panel without adding a full top bar.
 #[allow(clippy::too_many_arguments)]
 fn new_chat(
     project: ProjectInfo,
     no_project: bool,
     composer: ComposerData,
     strip: &StripData,
+    words: &PaneWords,
     viewport: Size<Pixels>,
     notice: Option<SharedString>,
     ground: Option<Hsla>,
@@ -3981,7 +4072,7 @@ fn new_chat(
             .child(div().text_color(theme.text_dim).child(keys))
             .child(div().text_color(theme.text_faint).child(what))
     };
-    centred(
+    let page = centred(
         div()
             .relative()
             .w_full()
@@ -4025,7 +4116,74 @@ fn new_chat(
                 )),
             )
             .child(notice_line(notice, ground, theme)),
-    )
+    );
+    div()
+        .relative()
+        .size_full()
+        .child(page)
+        .child(
+            div()
+                .absolute()
+                .top(px(11.))
+                .right(px(12.))
+                .child(new_chat_controls(words, ground, theme)),
+        )
+}
+
+/// Floating top-right buttons on Code new-chat screens: Terminal, optional Cargo Cleaner, and the
+/// side-panel toggle — aligned with `chat_header`'s controls, with no full top bar.
+fn new_chat_controls(words: &PaneWords, ground: Option<Hsla>, theme: &Theme) -> impl IntoElement {
+    let segment_inner = div()
+        .flex_none()
+        .h(px(HEADER_CONTROL))
+        .p(px(2.))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .gap(px(2.))
+        .when(ground.is_none(), |segment| {
+            segment.bg(Hsla { a: 0.45, ..theme.sidebar }).border_1().border_color(theme.glass_edge)
+        })
+        .child(pane_toggle_pill(
+            "toggle-terminal",
+            Icon::Terminal,
+            "Terminal ⌃`",
+            None,
+            words.terminal,
+            Box::new(ToggleTerminal),
+            theme,
+        ))
+        .when(words.cargo_cleaner_enabled, |segment| {
+            segment.child(pane_toggle_pill(
+                "toggle-cargo-cleaner",
+                Icon::Cargo,
+                "Cargo Cleaner ⌘⇧C",
+                None,
+                words.cargo_cleaner,
+                Box::new(ToggleCargoCleanerPane),
+                theme,
+            ))
+        });
+
+    let segment: gpui::AnyElement = match ground {
+        Some(ground) => glass(HEADER_CONTROL / 2., GLASS_BLUR, ground, theme.border, segment_inner).into_any_element(),
+        None => segment_inner.into_any_element(),
+    };
+
+    let panel_on = words.panel_on();
+    let panel_inner = side_panel_button(panel_on, ground.is_none(), theme);
+    let panel: gpui::AnyElement = match ground {
+        Some(ground) => glass(HEADER_CONTROL / 2., GLASS_BLUR, ground, theme.border, panel_inner).into_any_element(),
+        None => panel_inner.into_any_element(),
+    };
+
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .child(segment)
+        .child(panel)
+        .tag("new-chat-controls")
 }
 
 /// The New Chat screen's project name, which is also its project picker, after version 2's pill:
@@ -4699,25 +4857,7 @@ fn chat_header(
             commands.iter().map(|button| run_button::split_button(button, strip.command_editor.as_ref(), compact, viewport, theme)),
         )
     });
-    let panel_on = words.changes || words.terminal || words.browser || words.canvas || words.other_pane;
-    let panel_button = div()
-        .id("toggle-side-panel")
-        .occlude()
-        .flex_none()
-        .size(px(HEADER_CONTROL))
-        .rounded_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .border_1()
-        .border_color(if panel_on { theme.border_strong } else { theme.border })
-        .when(panel_on, |button| button.bg(Hsla { a: 0.6, ..theme.hover }))
-        .hover(|button| button.bg(theme.hover).border_color(theme.border_strong))
-        .cursor_pointer()
-        .tooltip(crate::tooltip::tip(if panel_on { "Hide panel  ⌥⌘B" } else { "Show panel  ⌥⌘B" }))
-        .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleSidePanel), cx))
-        .child(Icon::PanelRight.view(px(13.), if panel_on { theme.text } else { theme.text_soft }))
-        .tag("toggle-side-panel");
+    let panel_button = side_panel_button(words.panel_on(), true, theme);
     div()
         .flex_none()
         .w_full()
@@ -4803,33 +4943,69 @@ fn chat_header(
         .tag("chat-header")
 }
 
+/// One icon toggle pill inside `pane_toggles` or `new_chat_controls`.
+fn pane_toggle_pill(
+    id: &'static str,
+    icon: Icon,
+    label: &'static str,
+    count: Option<usize>,
+    on: bool,
+    action: Box<dyn gpui::Action>,
+    theme: &Theme,
+) -> impl IntoElement {
+    let count = count.filter(|count| *count > 0);
+    div()
+        .id(id)
+        .occlude()
+        .flex_none()
+        .h(px(HEADER_CONTROL - 4.))
+        .min_w(px(28.))
+        .px(px(8.))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(4.))
+        .when(on, |toggle| toggle.bg(theme.accent_wash).border_1().border_color(theme.accent_line))
+        .when(!on, |toggle| toggle.hover(|toggle| toggle.bg(Hsla { a: 0.6, ..theme.hover })))
+        .cursor_pointer()
+        .tooltip(crate::tooltip::tip(label))
+        .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+        .child(icon.view(px(13.), if on { theme.accent_text } else { theme.text_dim }))
+        .when_some(count, |toggle, count| {
+            toggle.child(div().typography(Type::Small).text_color(if on { theme.accent_text } else { theme.text_faint }).child(count.to_string()))
+        })
+        .tag(id)
+}
+
+/// Round button that hides or shows the right-hand side panel (`⌥⌘B`).
+fn side_panel_button(panel_on: bool, bordered: bool, theme: &Theme) -> impl IntoElement {
+    div()
+        .id("toggle-side-panel")
+        .occlude()
+        .flex_none()
+        .size(px(HEADER_CONTROL))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(bordered, |button| {
+            button.border_1().border_color(if panel_on { theme.border_strong } else { theme.border })
+        })
+        .when(panel_on, |button| button.bg(Hsla { a: 0.6, ..theme.hover }))
+        .hover(|button| {
+            let button = button.bg(theme.hover);
+            if bordered { button.border_color(theme.border_strong) } else { button }
+        })
+        .cursor_pointer()
+        .tooltip(crate::tooltip::tip(if panel_on { "Hide panel  ⌥⌘B" } else { "Show panel  ⌥⌘B" }))
+        .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleSidePanel), cx))
+        .child(Icon::PanelRight.view(px(13.), if panel_on { theme.text } else { theme.text_soft }))
+        .tag("toggle-side-panel")
+}
+
 /// The toggles for a chat's panes, as one segment of icons; the open ones lit in the accent.
 fn pane_toggles(words: &PaneWords, theme: &Theme) -> impl IntoElement {
-    let toggle = |id: &'static str, icon: Icon, label: &'static str, count: Option<usize>, on: bool, action: Box<dyn gpui::Action>| {
-        let count = count.filter(|count| *count > 0);
-        div()
-            .id(id)
-            .occlude()
-            .flex_none()
-            .h(px(HEADER_CONTROL - 4.))
-            .min_w(px(28.))
-            .px(px(8.))
-            .rounded_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .gap(px(4.))
-            .when(on, |toggle| toggle.bg(theme.accent_wash).border_1().border_color(theme.accent_line))
-            .when(!on, |toggle| toggle.hover(|toggle| toggle.bg(Hsla { a: 0.6, ..theme.hover })))
-            .cursor_pointer()
-            .tooltip(crate::tooltip::tip(label))
-            .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
-            .child(icon.view(px(13.), if on { theme.accent_text } else { theme.text_dim }))
-            .when_some(count, |toggle, count| {
-                toggle.child(div().typography(Type::Small).text_color(if on { theme.accent_text } else { theme.text_faint }).child(count.to_string()))
-            })
-            .tag(id)
-    };
     div()
         .flex_none()
         .h(px(HEADER_CONTROL))
@@ -4843,22 +5019,22 @@ fn pane_toggles(words: &PaneWords, theme: &Theme) -> impl IntoElement {
         .border_color(theme.glass_edge)
         .when(!words.chat_area, |segment| {
             segment
-                .child(toggle("toggle-changes", Icon::Branch, "Changes ⌘⇧G", words.changed_files, words.changes, Box::new(ToggleChanges)))
-                .child(toggle("toggle-terminal", Icon::Terminal, "Terminal ⌃`", None, words.terminal, Box::new(ToggleTerminal)))
+                .child(pane_toggle_pill("toggle-changes", Icon::Branch, "Changes ⌘⇧G", words.changed_files, words.changes, Box::new(ToggleChanges), theme))
+                .child(pane_toggle_pill("toggle-terminal", Icon::Terminal, "Terminal ⌃`", None, words.terminal, Box::new(ToggleTerminal), theme))
         })
         .when(words.chat_area, |segment| {
-            segment.child(toggle("reveal-scratchpad", Icon::Folder, "Scratchpad", None, false, Box::new(RevealScratchpad)))
+            segment.child(pane_toggle_pill("reveal-scratchpad", Icon::Folder, "Scratchpad", None, false, Box::new(RevealScratchpad), theme))
         })
-        .child(toggle("toggle-browser", Icon::Globe, "Browser", None, words.browser, Box::new(ToggleBrowserPane)))
+        .child(pane_toggle_pill("toggle-browser", Icon::Globe, "Browser", None, words.browser, Box::new(ToggleBrowserPane), theme))
         .when(words.has_canvas, |segment| {
-            segment.child(toggle("toggle-canvas", Icon::Board, "Canvas", None, words.canvas, Box::new(ToggleCanvasPane)))
+            segment.child(pane_toggle_pill("toggle-canvas", Icon::Board, "Canvas", None, words.canvas, Box::new(ToggleCanvasPane), theme))
         })
         .when(!words.chat_area && words.has_plan, |segment| {
             let dot = words.plan_awaiting && !words.plan;
             segment.child(
                 div()
                     .relative()
-                    .child(toggle("toggle-plan", Icon::Brain, "Plan ⌘⇧P", None, words.plan, Box::new(TogglePlanPane)))
+                    .child(pane_toggle_pill("toggle-plan", Icon::Brain, "Plan ⌘⇧P", None, words.plan, Box::new(TogglePlanPane), theme))
                     .when(dot, |wrap| {
                         wrap.child(
                             div()
@@ -4871,6 +5047,17 @@ fn pane_toggles(words: &PaneWords, theme: &Theme) -> impl IntoElement {
                         )
                     }),
             )
+        })
+        .when(!words.chat_area && words.cargo_cleaner_enabled, |segment| {
+            segment.child(pane_toggle_pill(
+                "toggle-cargo-cleaner",
+                Icon::Cargo,
+                "Cargo Cleaner ⌘⇧C",
+                None,
+                words.cargo_cleaner,
+                Box::new(ToggleCargoCleanerPane),
+                theme,
+            ))
         })
 }
 

@@ -9,7 +9,7 @@ use gpui::{
 use wack_ui::{
     actions::{
         AddFolder, ArchiveCurrentChat, CloseTab, CopyScratchpadPath, EnterChatArea, EnterCodeArea, NewChat, NewTerminal, NextTab, OpenSettings, PreviousTab, RenameChat,
-        RevealScratchpad, ToggleChanges, TogglePlanPane, ToggleSidebar, ToggleTerminal,
+        RevealScratchpad, ToggleCargoCleanerPane, ToggleChanges, TogglePlanPane, ToggleSidebar, ToggleTerminal,
     },
     app::AppState,
     shell::{Shell, TRAFFIC_LIGHTS},
@@ -80,6 +80,7 @@ fn main() {
                 MenuItem::action("Sidebar", ToggleSidebar),
                 MenuItem::action("Changes", ToggleChanges),
                 MenuItem::action("Plan", TogglePlanPane),
+                MenuItem::action("Cargo Cleaner", ToggleCargoCleanerPane),
                 MenuItem::action("Terminal", ToggleTerminal),
                 MenuItem::action("New Terminal", NewTerminal),
                 MenuItem::separator(),

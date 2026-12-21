@@ -39,6 +39,8 @@ pub enum PaneKind {
     Canvas,
     /// The chat's implementation plan, for wide-format reading and revision switching.
     Plan,
+    /// Optional app-wide Cargo Cleaner utility for reclaiming Rust `target/` disk space.
+    CargoCleaner,
 }
 
 impl PaneKind {
@@ -53,12 +55,24 @@ impl PaneKind {
             PaneKind::Browser => "Browser",
             PaneKind::Canvas => "Canvas",
             PaneKind::Plan => "Plan",
+            PaneKind::CargoCleaner => "Cargo Cleaner",
         }
     }
 
     /// One per chat: opening it again shows the one there is.
     pub fn single(self) -> bool {
-        matches!(self, PaneKind::Changes | PaneKind::Build | PaneKind::Run | PaneKind::Tasks | PaneKind::Agents | PaneKind::Browser | PaneKind::Canvas | PaneKind::Plan)
+        matches!(
+            self,
+            PaneKind::Changes
+                | PaneKind::Build
+                | PaneKind::Run
+                | PaneKind::Tasks
+                | PaneKind::Agents
+                | PaneKind::Browser
+                | PaneKind::Canvas
+                | PaneKind::Plan
+                | PaneKind::CargoCleaner
+        )
     }
 
     /// Where a new pane of this kind opens: beside the transcript, as a tab of the right dock.
@@ -698,10 +712,10 @@ pub(crate) mod tests {
                 layout.add(PaneKind::Terminal);
             }
             1 => {
-                layout.open([PaneKind::Changes, PaneKind::Build, PaneKind::Run, PaneKind::Browser, PaneKind::Canvas, PaneKind::Plan][random.below(6)]);
+                layout.open([PaneKind::Changes, PaneKind::Build, PaneKind::Run, PaneKind::Browser, PaneKind::Canvas, PaneKind::Plan, PaneKind::CargoCleaner][random.below(7)]);
             }
             2 => {
-                layout.toggle([PaneKind::Changes, PaneKind::Terminal, PaneKind::Build, PaneKind::Run, PaneKind::Browser, PaneKind::Canvas, PaneKind::Plan][random.below(7)]);
+                layout.toggle([PaneKind::Changes, PaneKind::Terminal, PaneKind::Build, PaneKind::Run, PaneKind::Browser, PaneKind::Canvas, PaneKind::Plan, PaneKind::CargoCleaner][random.below(8)]);
             }
             3 => {
                 if let Some(id) = any(random) {

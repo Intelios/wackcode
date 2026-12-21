@@ -146,6 +146,7 @@ fn mark(label: &str) -> Option<Icon> {
         "Step summaries" => Icon::Check,
         "Web Fetch" => Icon::Link,
         "Web Search" => Icon::Search,
+        "Cargo Cleaner" => Icon::Cargo,
         "Remove Plan / Ultra Plan read-only restrictions" => Icon::Lock,
         "WackCode as co-author" => Icon::Commit,
         "Record TokenTrail usage" => Icon::Plug,

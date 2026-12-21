@@ -1906,29 +1906,24 @@ fn thought_body(blocks: &Rc<Vec<markdown::Block>>, live: bool, key: &SharedStrin
     if live && follow.get() {
         scroll.scroll_to_bottom();
     }
-    // Up leaves the end, so the words stay where the reader is; reaching the end again picks the
-    // newest back up. The wheel stays in the body while it can move (`nested_scroll`).
+    // Up leaves the end, so the words stay where the reader is; scrolling back down to the end
+    // picks the newest back up (zero-delta gesture endings never re-engage follow). The wheel
+    // stays in the body while it can move (`nested_scroll`).
     let scrolled: crate::nested_scroll::Scrolled = Rc::new(move |dy, at_end| {
         if dy > 0. {
             follow.set(false);
-        } else if at_end {
+        } else if dy < 0. && at_end {
             follow.set(true);
         }
     });
-    div()
-        .relative()
-        .child(
-            div()
-                .id(SharedString::from(format!("{key}-body")))
-                .pl(px(INDENT - 1.))
-                .pr(px(12.))
-                .max_h(px(THOUGHT_BODY))
-                .overflow_y_scroll()
-                .track_scroll(&scroll)
-                .child(paragraphs),
-        )
-        .child(crate::nested_scroll::capture(key, scroll, Some(scrolled)))
-        .into_any_element()
+    let area = div()
+        .id(SharedString::from(format!("{key}-body")))
+        .pl(px(INDENT - 1.))
+        .pr(px(12.))
+        .max_h(px(THOUGHT_BODY))
+        .overflow_y_scroll()
+        .child(paragraphs);
+    crate::nested_scroll::wrap(key, scroll, area, Some(scrolled)).into_any_element()
 }
 
 /// A scroll area inside the transcript that keeps the wheel to itself (`nested_scroll`). `area`

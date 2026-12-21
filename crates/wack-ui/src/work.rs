@@ -41,9 +41,26 @@ pub struct ReplyCache {
     pieces: HashMap<(usize, usize), Parsed>,
     /// Expanded compaction summaries, keyed by card toggle key.
     compactions: HashMap<String, Parsed>,
+    /// Opened thoughts (live or settled), parsed incrementally across top-level paragraph
+    /// boundaries so a fast-streaming thought shows its full reasoning from the beginning without
+    /// reparsing the whole buffer on every token.
+    thoughts: HashMap<String, CachedThought>,
     /// What each live group's line is showing, by group key, so its words stay up long enough
     /// to read across rebuilds ([`hold_line`]). A group drops out as it settles.
     lines: HashMap<String, LineHold>,
+}
+
+struct CachedThought {
+    /// Trimmed source text that produced `blocks`.
+    text: String,
+    /// Shared copy of `text` for `Detail::Thought`, reused across redraws when unchanged.
+    shared: SharedString,
+    /// Byte offset into `text` up to which `settled` blocks were parsed at a safe boundary.
+    settled_len: usize,
+    /// Blocks parsed from `&text[..settled_len]`.
+    settled: Vec<markdown::Block>,
+    /// All blocks for `text` (`settled` + blocks parsed from `&text[settled_len..]`).
+    blocks: Rc<Vec<markdown::Block>>,
 }
 
 impl ReplyCache {
@@ -69,6 +86,48 @@ impl ReplyCache {
                 blocks
             }
         }
+    }
+
+    /// An opened thought's full text and Markdown blocks, parsed incrementally as it streams so
+    /// already-finished paragraphs are never reparsed and the beginning is never truncated.
+    pub fn thought(&mut self, key: &str, text: &str) -> (SharedString, Rc<Vec<markdown::Block>>) {
+        if let Some(entry) = self.thoughts.get_mut(key) {
+            if entry.text == text {
+                return (entry.shared.clone(), entry.blocks.clone());
+            }
+            if text.starts_with(&entry.text) {
+                let tail = &text[entry.settled_len..];
+                let advance = safe_markdown_split(tail);
+                if advance > 0 {
+                    entry.settled.extend(markdown::parse(&tail[..advance]));
+                    entry.settled_len += advance;
+                }
+                let mut all = entry.settled.clone();
+                all.extend(markdown::parse(&text[entry.settled_len..]));
+                let old_len = entry.text.len();
+                entry.text.push_str(&text[old_len..]);
+                entry.shared = entry.text.clone().into();
+                entry.blocks = Rc::new(all);
+                return (entry.shared.clone(), entry.blocks.clone());
+            }
+        }
+        let settled_len = safe_markdown_split(text);
+        let settled = if settled_len > 0 { markdown::parse(&text[..settled_len]) } else { Vec::new() };
+        let mut all = settled.clone();
+        all.extend(markdown::parse(&text[settled_len..]));
+        let shared: SharedString = text.to_string().into();
+        let blocks = Rc::new(all);
+        self.thoughts.insert(
+            key.to_string(),
+            CachedThought { text: text.to_string(), shared: shared.clone(), settled_len, settled, blocks: blocks.clone() },
+        );
+        (shared, blocks)
+    }
+
+    /// The last parsed version of a thought, if it was opened before — reused while the row folds
+    /// shut so closing it never flashes blank and never reparses new deltas.
+    fn cached_thought(&self, key: &str) -> Option<(SharedString, Rc<Vec<markdown::Block>>)> {
+        self.thoughts.get(key).map(|entry| (entry.shared.clone(), entry.blocks.clone()))
     }
 
     /// A live line is showing words held past their time, with newer ones waiting: the live turn
@@ -502,7 +561,7 @@ fn turn_work_items(
                         // The thought the model is having now: the last step of a live group, with
                         // its thinking stream still open and no words after it yet.
                         let thinking_now = group_live && turn.is_thinking() && Some(*step_index) == last_step && turn.reply.trim().is_empty();
-                        step_row(step, &format!("{key}-{step_index}"), cwd, group_live, thinking_now, open, agents, now)
+                        step_row(step, &format!("{key}-{step_index}"), cwd, group_live, thinking_now, open, agents, now, cache)
                     })
                     .collect();
                 // In-project files read by name alone, except where a collision or a generic
@@ -1094,9 +1153,10 @@ fn step_row(
     open: &HashSet<String>,
     agents: &HashMap<String, AgentInfo>,
     now: u64,
+    cache: &mut ReplyCache,
 ) -> WorkRow {
     let mut row = match step {
-        Step::Thought(thought) => thought_row(thought, key, thinking_now, now),
+        Step::Thought(thought) => thought_row(thought, key, thinking_now, open.contains(key), now, cache),
         Step::Note(text) => WorkRow {
             key: key.to_string().into(),
             verb: "".into(),
@@ -1136,16 +1196,31 @@ fn step_row(
     row
 }
 
-/// The newest reasoning a live thought's line carries, and the most its open body lays out:
-/// a long thought is never laid out whole on every word it streams.
+/// The newest reasoning a live thought's folded one-line stream carries.
 const STREAM_CHARS: usize = 240;
-const LIVE_BODY_CHARS: usize = 4_000;
 
 /// A thought's row. While the model is having it: "Thinking", how long so far, and its newest
-/// words running into a caret. Settled: "Thought for 12s" and its first line; open, the whole
-/// of it in a body of capped height.
-fn thought_row(thought: &crate::conversation::Thought, key: &str, now_thinking: bool, now: u64) -> WorkRow {
+/// words running into a caret. Settled: "Thought for 12s" and its first line. Opened (live or
+/// settled), the whole thought from the beginning in a body of capped height — parsed lazily and
+/// incrementally via [`ReplyCache::thought`] so closed rows do zero Markdown work and open live
+/// rows never drop the beginning of the reasoning.
+fn thought_row(
+    thought: &crate::conversation::Thought,
+    key: &str,
+    now_thinking: bool,
+    is_open: bool,
+    now: u64,
+    cache: &mut ReplyCache,
+) -> WorkRow {
     let text = thought.text.trim();
+    let detail = (!text.is_empty()).then(|| {
+        let (shown, blocks) = if is_open {
+            cache.thought(key, text)
+        } else {
+            cache.cached_thought(key).unwrap_or_default()
+        };
+        Detail::Thought { text: shown, blocks, live: now_thinking }
+    });
     if now_thinking {
         return WorkRow {
             key: key.to_string().into(),
@@ -1156,10 +1231,7 @@ fn thought_row(thought: &crate::conversation::Thought, key: &str, now_thinking: 
                 Some(started) => Meta::Thinking { started, at: now },
                 None => Meta::Running,
             },
-            detail: (!text.is_empty()).then(|| {
-                let tail = tail_chars(text, LIVE_BODY_CHARS);
-                Detail::Thought { blocks: Rc::new(markdown::parse(&tail)), text: tail.into(), live: true }
-            }),
+            detail,
             open: false,
             agent: None,
             pictures: Vec::new(),
@@ -1175,7 +1247,7 @@ fn thought_row(thought: &crate::conversation::Thought, key: &str, now_thinking: 
         .into(),
         target: Target::Thought(first_line(text).into()),
         meta: Meta::None,
-        detail: (!text.is_empty()).then(|| Detail::Thought { text: text.to_string().into(), blocks: Rc::new(markdown::parse(text)), live: false }),
+        detail,
         open: false,
         agent: None,
         pictures: Vec::new(),
@@ -1309,22 +1381,88 @@ fn last_chars(text: &str, max: usize) -> String {
     }
 }
 
-/// The last `max` characters of a text, from the start of a line when one is near.
-fn tail_chars(text: &str, max: usize) -> String {
-    if max == 0 {
-        return String::new();
+/// Byte offset of the last top-level blank-line boundary in `text` where Markdown blocks before
+/// and after parse independently (outside fenced code blocks, indented continuations, loose lists,
+/// quotes, and tables). Returns `0` when no safe boundary exists yet.
+fn safe_markdown_split(text: &str) -> usize {
+    let mut fence: Option<(u8, usize)> = None;
+    let mut last_safe = 0usize;
+    let mut after_blank = false;
+    let mut pos = 0usize;
+
+    for raw_line in text.split_inclusive('\n') {
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        let trimmed = line.trim_start();
+        let indent = line.len() - trimmed.len();
+
+        if let Some((ch, len)) = fence {
+            if indent <= 3 && is_closing_fence(trimmed, ch, len) {
+                fence = None;
+            }
+            after_blank = false;
+            pos += raw_line.len();
+            continue;
+        }
+
+        if trimmed.is_empty() {
+            after_blank = pos > 0;
+            pos += raw_line.len();
+            continue;
+        }
+
+        if after_blank && is_independent_block_start(line) {
+            last_safe = pos;
+        }
+        after_blank = false;
+
+        if indent <= 3
+            && let Some(opened) = opening_fence(trimmed)
+        {
+            fence = Some(opened);
+        }
+        pos += raw_line.len();
     }
-    let Some((start, _)) = text.char_indices().rev().nth(max - 1) else {
-        return text.to_string();
+    last_safe
+}
+
+fn opening_fence(trimmed: &str) -> Option<(u8, usize)> {
+    let first = *trimmed.as_bytes().first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let count = trimmed.bytes().take_while(|&b| b == first).count();
+    if count < 3 {
+        return None;
+    }
+    // CommonMark: backtick fence info strings cannot contain backticks.
+    if first == b'`' && trimmed.as_bytes()[count..].contains(&b'`') {
+        return None;
+    }
+    Some((first, count))
+}
+
+fn is_closing_fence(trimmed: &str, ch: u8, min_len: usize) -> bool {
+    let count = trimmed.bytes().take_while(|&b| b == ch).count();
+    count >= min_len && trimmed[count..].bytes().all(|b| b == b' ' || b == b'\t')
+}
+
+fn is_independent_block_start(line: &str) -> bool {
+    let Some(first) = line.as_bytes().first().copied() else {
+        return false;
     };
-    if start == 0 {
-        return text.to_string();
+    if matches!(first, b' ' | b'\t' | b'-' | b'+' | b'>' | b'|' | b'=' | b'[') {
+        return false;
     }
-    let tail = &text[start..];
-    match tail.find('\n') {
-        Some(at) if at < 400 => tail[at + 1..].to_string(),
-        _ => tail.to_string(),
+    if first == b'*' && (line.starts_with("* ") || line == "*" || line.bytes().all(|b| b == b'*' || b == b' ')) {
+        return false;
     }
+    if first.is_ascii_digit() {
+        let rest = line.trim_start_matches(|c: char| c.is_ascii_digit());
+        if rest.starts_with(". ") || rest.starts_with(") ") || rest == "." || rest == ")" {
+            return false;
+        }
+    }
+    true
 }
 
 /// What a settled group did, in one sentence, naming what it touched where that is short, as
@@ -4368,7 +4506,7 @@ mod tests {
     }
 
     #[test]
-    fn stream_tail_and_tail_chars_match_full_scan_and_stay_fast_on_long_thoughts() {
+    fn stream_tail_matches_full_scan_and_stays_fast_on_long_thoughts() {
         fn reference_stream_tail(text: &str, max: usize) -> String {
             let flat = text
                 .split("\n\n")
@@ -4390,18 +4528,6 @@ mod tests {
             if count <= max { flat } else { flat.chars().skip(count - max).collect() }
         }
 
-        fn reference_tail_chars(text: &str, max: usize) -> String {
-            let count = text.chars().count();
-            if count <= max {
-                return text.to_string();
-            }
-            let tail: String = text.chars().skip(count - max).collect();
-            match tail.find('\n') {
-                Some(at) if at < 400 => tail[at + 1..].to_string(),
-                _ => tail,
-            }
-        }
-
         let cases = [
             "",
             "   \n\n  ",
@@ -4420,9 +4546,6 @@ mod tests {
             for max in [0, 1, 5, 24, 60, STREAM_CHARS] {
                 assert_eq!(stream_tail(case, max), reference_stream_tail(case, max), "stream_tail mismatch for max={max}");
             }
-            for max in [0, 1, 10, 50, LIVE_BODY_CHARS] {
-                assert_eq!(tail_chars(case, max), reference_tail_chars(case, max), "tail_chars mismatch for max={max}");
-            }
         }
 
         // A 200 KB thought (realistic long reasoning turn) must still take sub-millisecond time
@@ -4433,15 +4556,59 @@ mod tests {
         }
         assert!(long_thought.len() > 180_000);
         assert_eq!(stream_tail(&long_thought, STREAM_CHARS), reference_stream_tail(&long_thought, STREAM_CHARS));
-        assert_eq!(tail_chars(&long_thought, LIVE_BODY_CHARS), reference_tail_chars(&long_thought, LIVE_BODY_CHARS));
 
         let start = std::time::Instant::now();
         for _ in 0..50 {
             let _ = std::hint::black_box(stream_tail(&long_thought, STREAM_CHARS));
-            let _ = std::hint::black_box(tail_chars(&long_thought, LIVE_BODY_CHARS));
         }
         // 50 calls on a >150 KB thought used to take ~1,000 ms in debug; O(max) takes a few ms.
         assert!(start.elapsed() < std::time::Duration::from_millis(200), "50 tail extractions took {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn open_live_thought_keeps_its_beginning_and_parses_incrementally() {
+        let mut conversation = Conversation::default();
+        conversation.send("go", 1_000);
+        let opening = "**Step 0:** Start from the very beginning of the reasoning.\n\n";
+        let mut full = String::from(opening);
+        for i in 1..120 {
+            full.push_str(&format!("## Step {i}\n- Inspect **module_{i}** and `fn_{i}()` carefully.\n\n"));
+        }
+        assert!(full.len() > 7_000, "must exceed the old 4,000-char tail cap");
+
+        let mut cache = ReplyCache::default();
+        let mut open = HashSet::new();
+        open.insert("turn-1".to_string());
+        open.insert("turn-1-0".to_string());
+
+        // Stream the thought in chunks and check that every open rebuild preserves the beginning
+        // and matches a full markdown::parse of the whole text so far.
+        let mut offset = 0;
+        while offset < full.len() {
+            let next = (offset + 512).min(full.len());
+            conversation.apply(&wack_core::Event::Thinking(full[offset..next].to_string()), 2_000);
+            offset = next;
+            let built = items(&conversation, Path::new("/w"), &open, 3_000, &mut cache);
+            let Some(Item::Work(work)) = built.get(1) else { panic!("{built:?}") };
+            let Some(Detail::Thought { text, blocks, live: true }) = &work.rows[0].detail else {
+                panic!("expected live thought detail: {:?}", work.rows[0].detail);
+            };
+            assert!(text.starts_with("**Step 0:** Start from the very beginning"), "beginning must never be dropped");
+            assert_eq!(blocks.as_ref(), &markdown::parse(text.as_ref()));
+        }
+
+        // Incremental cache handles fenced code blocks containing blank lines, loose lists,
+        // and replaced text cleanly.
+        let tricky = "Intro paragraph.\n\n```rust\nfn a() {}\n\nfn b() {}\n```\n\n- item 1\n\n- item 2\n\n**Final** note.";
+        let mut tricky_cache = ReplyCache::default();
+        let mut pos = 0;
+        for step in [18, 35, 55, 72, tricky.len()] {
+            pos = step.max(pos);
+            let (_, blocks) = tricky_cache.thought("k", &tricky[..pos]);
+            assert_eq!(blocks.as_ref(), &markdown::parse(&tricky[..pos]));
+        }
+        let (_, replaced) = tricky_cache.thought("k", "Completely different thought.");
+        assert_eq!(replaced.as_ref(), &markdown::parse("Completely different thought."));
     }
 
     #[test]

@@ -1671,7 +1671,7 @@ pub fn all() -> Vec<Scene> {
         },
         Scene {
             name: "asked-record",
-            description: "A finished interview opened in the log: the question card, settled, a pick lit and an answer in the user's own words.",
+            description: "A finished interview opened in the log: the question card, settled, a pick lit and a two-line answer in the user's own words.",
             size: WINDOW,
             build: |_, cx| chat_scene(fixtures::asked_record(), cx),
         },

@@ -11,7 +11,9 @@
 //!   later call in the same run gets the wrap-up instruction back without a card, so an eager
 //!   model cannot keep interviewing. A run's tools are built fresh, so the next message lifts it.
 //! - The transcript marks the user's picks from the result text (`parse_answers`), so
-//!   `format_answers` and `parse_answers` must stay each other's inverse.
+//!   `format_answers` and `parse_answers` must stay each other's inverse. A multi-line
+//!   custom answer is written as an indented block under `Other:` so no line can be mistaken
+//!   for an option or the next question; legacy unindented answers still parse.
 
 use std::{collections::HashSet, sync::{Arc, Mutex}};
 
@@ -165,7 +167,12 @@ pub fn format_answers(questions: &[Question], answers: &[QuestionAnswer]) -> Str
         lines.push(format!("**{}** — {}", question.header, question.question));
         lines.extend(answer.selected.iter().map(|selected| format!("- {selected}")));
         if let Some(custom) = &answer.custom {
-            lines.push(format!("- Other: {custom}"));
+            if custom.contains('\n') {
+                lines.push("- Other:".to_string());
+                lines.extend(custom.split('\n').map(|line| format!("  {line}")));
+            } else {
+                lines.push(format!("- Other: {custom}"));
+            }
         }
     }
     lines.join("\n")
@@ -180,25 +187,39 @@ pub fn parse_answers(questions: &[Question], result: &str) -> Option<Vec<Questio
     }
     let mut answers: Vec<QuestionAnswer> = Vec::new();
     let mut current: Option<&Question> = None;
-    for line in lines {
+    let mut indented_custom = false;
+    let mut lines = lines.peekable();
+    while let Some(line) = lines.next() {
         if let Some(question) = questions.iter().find(|question| line == format!("**{}** — {}", question.header, question.question)) {
             answers.push(QuestionAnswer { question_id: question.id.clone(), ..QuestionAnswer::default() });
             current = Some(question);
+            indented_custom = false;
             continue;
         }
         let (Some(question), Some(answer)) = (current, answers.last_mut()) else {
             continue;
         };
-        if let Some(item) = line.strip_prefix("- ") {
-            if question.options.iter().any(|option| option.label == item) {
+        if indented_custom {
+            let part = line.strip_prefix("  ").unwrap_or(line);
+            if let Some(custom) = &mut answer.custom {
+                push_custom_line(custom, part);
+            }
+        } else if let Some(custom) = &mut answer.custom {
+            // A legacy free-form answer runs over unindented lines up to the next question.
+            push_custom_line(custom, line);
+        } else if let Some(item) = line.strip_prefix("- ") {
+            let indented_block = item == "Other:" && lines.peek().is_some_and(|next| next.starts_with("  "));
+            if indented_block {
+                answer.custom = Some(String::new());
+                indented_custom = true;
+            } else if question.options.iter().any(|option| option.label == item) {
                 answer.selected.push(item.to_string());
+            } else if item == "Other:" {
+                answer.custom = Some(String::new());
+                indented_custom = true;
             } else if let Some(custom) = item.strip_prefix("Other: ") {
                 answer.custom = Some(custom.to_string());
             }
-        } else if let Some(custom) = &mut answer.custom {
-            // A free-form answer may run over several lines.
-            custom.push('\n');
-            custom.push_str(line);
         }
     }
     for answer in &mut answers {
@@ -207,6 +228,13 @@ pub fn parse_answers(questions: &[Question], result: &str) -> Option<Vec<Questio
         }
     }
     Some(answers)
+}
+
+fn push_custom_line(custom: &mut String, line: &str) {
+    if !custom.is_empty() {
+        custom.push('\n');
+    }
+    custom.push_str(line);
 }
 
 fn cancelled(message: &str) -> String {
@@ -509,11 +537,72 @@ mod tests {
         let text = format_answers(&questions, &answers);
         assert_eq!(
             text,
-            "The user answered your questions:\n\n**Scope** — How far should this go?\n- Other: Only the parser,\nnot the lexer\n\n**Targets** — Which platforms?\n- macOS\n- CLI"
+            "The user answered your questions:\n\n**Scope** — How far should this go?\n- Other:\n  Only the parser,\n  not the lexer\n\n**Targets** — Which platforms?\n- macOS\n- CLI"
         );
         let parsed = parse_answers(&questions, &text).unwrap();
         assert_eq!(parsed, answers);
         assert_eq!(parse_answers(&questions, WRAP_UP_INSTRUCTION), None);
+    }
+
+    #[test]
+    fn single_line_custom_answers_keep_their_wire_format() {
+        let questions = normalize(&input()).unwrap();
+        let answers = vec![
+            QuestionAnswer { question_id: "scope".into(), selected: vec![], custom: Some("Only the parser".into()) },
+            QuestionAnswer { question_id: "targets".into(), selected: vec!["CLI".into()], custom: None },
+        ];
+        let text = format_answers(&questions, &answers);
+        assert_eq!(
+            text,
+            "The user answered your questions:\n\n**Scope** — How far should this go?\n- Other: Only the parser\n\n**Targets** — Which platforms?\n- CLI"
+        );
+        assert_eq!(parse_answers(&questions, &text), Some(answers));
+    }
+
+    #[test]
+    fn multi_line_custom_answers_keep_every_line_verbatim() {
+        let questions = normalize(&input()).unwrap();
+        let custom = "First line\n\n  indented line\n- bullet\nmacOS\n**Targets** — Which platforms?\nlast";
+        let answers = vec![
+            QuestionAnswer { question_id: "scope".into(), selected: vec![], custom: Some(custom.into()) },
+            QuestionAnswer { question_id: "targets".into(), selected: vec!["CLI".into()], custom: None },
+        ];
+        let text = format_answers(&questions, &answers);
+        assert!(text.contains("- Other:\n  First line\n  \n    indented line\n  - bullet\n  macOS\n  **Targets** — Which platforms?\n  last"));
+        let parsed = parse_answers(&questions, &text).unwrap();
+        assert_eq!(parsed, answers);
+        assert!(parsed[0].selected.is_empty(), "a custom answer never picks a preset");
+    }
+
+    #[test]
+    fn legacy_custom_answers_keep_continuation_lines_after_other_starts() {
+        let questions = normalize(&input()).unwrap();
+        let text = "The user answered your questions:\n\n**Scope** — How far should this go?\n- Other: First line\n- second line\nmacOS\nThird line\n\n**Targets** — Which platforms?\n- CLI";
+        let parsed = parse_answers(&questions, text).unwrap();
+        assert_eq!(parsed[0].custom.as_deref(), Some("First line\n- second line\nmacOS\nThird line"));
+        assert!(parsed[0].selected.is_empty());
+        assert_eq!(parsed[1].selected, ["CLI"]);
+    }
+
+    #[test]
+    fn an_option_named_other_is_distinct_from_a_multiline_custom_block() {
+        let mut data = input();
+        data["questions"][0]["options"][0]["label"] = json!("Other:");
+        let questions = normalize(&data).unwrap();
+        let picked = vec![
+            QuestionAnswer { question_id: "scope".into(), selected: vec!["Other:".into()], custom: None },
+            QuestionAnswer { question_id: "targets".into(), selected: vec!["CLI".into()], custom: None },
+        ];
+        let text = format_answers(&questions, &picked);
+        assert_eq!(parse_answers(&questions, &text), Some(picked));
+
+        let custom = "line one\nline two";
+        let answered = vec![
+            QuestionAnswer { question_id: "scope".into(), selected: vec![], custom: Some(custom.into()) },
+            QuestionAnswer { question_id: "targets".into(), selected: vec!["CLI".into()], custom: None },
+        ];
+        let text = format_answers(&questions, &answered);
+        assert_eq!(parse_answers(&questions, &text), Some(answered));
     }
 
     #[tokio::test]

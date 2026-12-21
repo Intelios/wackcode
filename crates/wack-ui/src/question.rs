@@ -419,7 +419,8 @@ pub fn asked(questions: &[Question], answers: Option<&[QuestionAnswer]>) -> Vec<
 }
 
 /// Draws the record: the question card, settled. Each question under its header, its options in
-/// the card's rows with the picks lit and the rest faded, and an "Other" answer as a row of its own.
+/// the card's rows with the picks lit and the rest faded, and an "Other" answer in the user's
+/// own words as a row of its own.
 pub fn asked_view(asked: &[Asked], theme: &Theme) -> impl IntoElement {
     let tone = Tone::of(false, theme);
     div()
@@ -467,7 +468,7 @@ pub fn asked_view(asked: &[Asked], theme: &Theme) -> impl IntoElement {
                     .into_any_element()
             });
             let custom = question.custom.clone().map(|custom| {
-                option_row(SharedString::from(format!("asked-tick-{number}-other")), custom, Some("Your own answer".into()), true, false, &tone, true, theme).into_any_element()
+                custom_row(SharedString::from(format!("asked-tick-{number}-other")), custom, &tone, true, theme).into_any_element()
             });
             div().flex().flex_col().gap(px(6.)).child(head.mb(px(4.))).children(rows).children(custom)
         }))
@@ -498,6 +499,25 @@ impl Tone {
 /// a bordered row, a marker that fills with a tick, the row tinted when picked.
 #[allow(clippy::too_many_arguments)]
 fn option_row(marker_id: SharedString, label: SharedString, description: Option<SharedString>, selected: bool, multi: bool, tone: &Tone, still: bool, theme: &Theme) -> gpui::Div {
+    let content = div()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .child(div().typography(Type::UiStrong).text_color(theme.text).child(label))
+        .children(description.filter(|text| !text.is_empty()).map(|text| div().typography(Type::Small).text_color(theme.text_dim).child(text)))
+        .into_any_element();
+    answer_row(marker_id, selected, multi, tone, still, theme, content)
+}
+
+/// A written answer: the same ticked row, with the user's words as body copy and no caption.
+fn custom_row(marker_id: SharedString, custom: SharedString, tone: &Tone, still: bool, theme: &Theme) -> gpui::Div {
+    let content = div().w_full().typography(Type::Ui).text_color(theme.text).child(custom).into_any_element();
+    answer_row(marker_id, true, false, tone, still, theme, content)
+}
+
+/// The bordered row shell shared by preset options and a written answer.
+#[allow(clippy::too_many_arguments)]
+fn answer_row(marker_id: SharedString, selected: bool, multi: bool, tone: &Tone, still: bool, theme: &Theme, content: gpui::AnyElement) -> gpui::Div {
     div()
         .px(px(10.))
         .py(px(9.))
@@ -509,16 +529,7 @@ fn option_row(marker_id: SharedString, label: SharedString, description: Option<
         .border_color(if selected { tone.line } else { theme.border })
         .bg(if selected { tone.wash } else { theme.surface })
         .child(marker(marker_id, selected, multi, tone, still, theme))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(div().typography(Type::UiStrong).text_color(theme.text).child(label))
-                .children(description.filter(|text| !text.is_empty()).map(|text| div().typography(Type::Small).text_color(theme.text_dim).child(text))),
-        )
+        .child(div().flex_1().min_w_0().flex().flex_col().child(content))
 }
 
 /// A choice's marker: a ring (a rounded square when several can be picked) that fills with a
@@ -673,5 +684,15 @@ mod tests {
         assert_eq!(record[0].options.iter().map(|option| option.picked).collect::<Vec<_>>(), vec![false, true, false]);
         let unanswered = asked(&questions, None);
         assert!(unanswered[0].options.iter().all(|option| !option.picked));
+    }
+
+    #[test]
+    fn the_record_keeps_a_written_answer_exactly() {
+        let questions = vec![question("one", false)];
+        let custom = "In the Keychain,\nencrypted";
+        let answers = vec![QuestionAnswer { question_id: "one".into(), selected: Vec::new(), custom: Some(custom.into()) }];
+        let record = asked(&questions, Some(&answers));
+        assert_eq!(record[0].custom.as_deref(), Some(custom));
+        assert!(record[0].options.iter().all(|option| !option.picked));
     }
 }

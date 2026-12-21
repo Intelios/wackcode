@@ -3199,6 +3199,19 @@ mod tests {
     }
 
     #[test]
+    fn a_written_answer_reads_back_in_full_without_marking_a_preset() {
+        let input = json!({ "questions": [{
+            "id": "store", "header": "Storage", "question": "Where should drafts live?",
+            "options": [{ "label": "Disk", "description": "Survives restarts" }, { "label": "Memory", "description": "Simpler" }]
+        }] });
+        let result = "The user answered your questions:\n\n**Storage** — Where should drafts live?\n- Other:\n  In the Keychain,\n  encrypted";
+        let row = tool_row(&tool("ask_user_question", input, Some((result, false))), Path::new("/"), false);
+        let Some(Detail::Asked(asked)) = &row.detail else { panic!("no record") };
+        assert_eq!(asked[0].custom.as_deref(), Some("In the Keychain,\nencrypted"));
+        assert!(asked[0].options.iter().all(|option| !option.picked));
+    }
+
+    #[test]
     fn a_log_is_thinking_while_its_last_step_is_a_thought_and_no_reply_has_come() {
         // Opened, so the finished turn's work still shows.
         let open = HashSet::from(["turn-1-fold".to_string()]);

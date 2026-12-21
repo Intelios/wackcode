@@ -1394,7 +1394,7 @@ pub fn question_turn(working: bool) -> Vec<Item> {
 }
 
 /// A finished planning turn whose interview is opened in its log: the question card, settled,
-/// one answer picked and one given in the user's own words.
+/// one answer picked and one given in the user's own words over two lines.
 pub fn asked_record() -> Vec<Item> {
     let mut conversation = Conversation::default();
     let now = START + 60_000;
@@ -1410,10 +1410,10 @@ pub fn asked_record() -> Vec<Item> {
             { "id": "store", "header": "Storage", "question": "Where should a draft be kept while you type?",
               "options": [{ "label": "Beside the chat", "description": "One small file per chat in the session folder." },
                           { "label": "In state.json", "description": "With the other chat settings." }] }] }),
-        Some("The user answered your questions:\n\n**Scope** — Should drafts of new chats survive too?\n- Every draft\n\n**Storage** — Where should a draft be kept while you type?\n- Other: In the Keychain, encrypted"),
+        Some("The user answered your questions:\n\n**Scope** — Should drafts of new chats survive too?\n- Every draft\n\n**Storage** — Where should a draft be kept while you type?\n- Other:\n  In the Keychain, encrypted\n  with a small index beside the chat"),
         now - 9_000,
     );
-    conversation.apply(&Event::Text("Drafts of every chat will be kept in the Keychain, encrypted. Here's the plan.".into()), now - 5_000);
+    conversation.apply(&Event::Text("Drafts live in the Keychain, with an index beside the chat. Here's the plan.".into()), now - 5_000);
     conversation.finish(&Ok(Outcome::Done), now - 4_000);
     items(&conversation, &["turn-1-fold", "turn-1", "ask-1"], now)
 }

@@ -302,10 +302,17 @@ pub fn team_summary(agents: &Agents) -> Option<String> {
     let tokens = |usage: &wack_llm::Usage| usage.input + usage.output + usage.cache_read + usage.cache_write;
     let mut lines = vec!["agents:".to_string()];
     let mut totals = [0u64; 2];
+    let mut any_tier = false;
     for child in &list {
         let spent = tokens(&child.spent);
-        let tier = child.tier.map_or("?", |tier| tier.as_str());
-        totals[usize::from(tier == "crew")] += spent;
+        let label = match child.tier {
+            Some(tier) => {
+                any_tier = true;
+                totals[usize::from(tier.as_str() == "crew")] += spent;
+                format!("{} · {}", tier.as_str(), child.model)
+            }
+            None => child.model.clone(),
+        };
         let status = match &child.status {
             AgentStatus::Done => "done".to_string(),
             AgentStatus::Failed { message } => format!("failed ({message})"),
@@ -315,9 +322,11 @@ pub fn team_summary(agents: &Agents) -> Option<String> {
             AgentStatus::Running => "running".to_string(),
         };
         let changed = if child.changed.is_empty() { String::new() } else { format!(" · changed {}", child.changed.join(", ")) };
-        lines.push(format!("  {} {} [{tier} · {}] {status} · {} tool calls · {spent} tokens{changed}", child.id, child.role, child.model, child.tool_calls));
+        lines.push(format!("  {} {} [{label}] {status} · {} tool calls · {spent} tokens{changed}", child.id, child.role, child.tool_calls));
     }
-    lines.push(format!("  crew tokens {} · lead-model agents' tokens {}", totals[1], totals[0]));
+    if any_tier {
+        lines.push(format!("  crew tokens {} · lead-model agents' tokens {}", totals[1], totals[0]));
+    }
     Some(lines.join("\n"))
 }
 

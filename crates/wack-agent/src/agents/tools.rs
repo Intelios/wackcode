@@ -7,10 +7,11 @@
 //!   before its next step; a finished one works another round in its own session, with all it
 //!   learned, under its role's rules as they are now (access revoked since is not kept), on the
 //!   tier it started on.
-//! - `model` picks the tier (`lead` or `crew`) and `files` names what the child owns. Both are in
-//!   the schema whether or not the chat's Team is on, so the tool list never changes with it.
-//!   `lead` can't move a role that makes no edits off a cheaper default: it runs on the model
-//!   its role names.
+//! - `model` picks the Team tier (`lead` or `crew`) and `files` names what the child owns. Both
+//!   are in the schema whether or not the chat's Team is on, so the tool list never changes with
+//!   it. Outside Team mode, `model` is ignored and every role runs on the model its file names
+//!   (with `tier: None`). `lead` can't move a role that makes no edits off a cheaper default: it
+//!   always runs on the model its role names.
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -69,8 +70,8 @@ impl Shared {
         }
     }
 
-    /// The tier a call gets: what it asked, but `lead` can't move a role that makes no edits off
-    /// a cheaper default.
+    /// The tier a call gets: what it asked while Team is on, or the role's default outside Team
+    /// mode. `lead` can't move a role that makes no edits off a cheaper default.
     fn tier_for(&self, def: &AgentDef, requested: Option<Tier>) -> Result<Tier, String> {
         let default = self.default_tier(def);
         if requested == Some(Tier::Lead) && !def.edits() && default == Tier::Crew {
@@ -78,6 +79,9 @@ impl Shared {
                 "{} makes no edits, so it runs on the cheaper model its role names, not yours. Leave out model. If part of the task needs your judgment, do that part yourself after its report.",
                 def.name
             ));
+        }
+        if !self.setup.team() {
+            return Ok(default);
         }
         Ok(requested.unwrap_or(default))
     }
@@ -235,7 +239,7 @@ impl Tool for AgentTool {
                     "agent": { "type": "string", "enum": names, "description": "Which agent to start. Not needed with with_conversation." },
                     "description": { "type": "string", "description": "A short label for the task, three to five words, shown to the user." },
                     "prompt": { "type": "string", "description": "The complete brief: the goal, the context and paths it needs, and the report you want back. A fresh agent sees nothing else. With with_conversation, a directive: what to do now." },
-                    "model": { "type": "string", "enum": ["lead", "crew"], "description": "Which model runs a role that edits files. lead: your own, for hard or judgment-heavy changes. crew: the cheaper model beside yours, for well-specified work. Roles that make no edits always run on their own model. Leave it out for the role's own." },
+                    "model": { "type": "string", "enum": ["lead", "crew"], "description": "In Team mode, which model runs a role that edits files. lead: your own, for hard or judgment-heavy changes. crew: the cheaper model beside yours, for well-specified work. Roles that make no edits always run on their own model. Omit outside Team mode or for the role's default." },
                     "todo_id": { "type": "integer", "description": "In Team mode, the id of the existing todo this worker is assigned to. Omit for work outside the plan." },
                     "files": { "type": "array", "items": { "type": "string" }, "description": "The files (or folders) this agent owns: the ones it may change. Shown to the user and to agents working beside it. Give agents working at the same time separate files." },
                     "background": { "type": "boolean", "description": "Return at once and let the agent work while you do other things. Its report arrives as a message when it ends. Leave this out when your next step needs the report." },
@@ -292,7 +296,7 @@ impl Tool for AgentTool {
             call_id: context.call_id.clone(),
             model: model.settings.model.clone(),
             edits: def.edits(),
-            tier,
+            tier: shared.setup.team().then_some(tier),
             // Invalid or stale display metadata must never prevent delegation.
             todo_id: input["todo_id"].as_u64().filter(|id| shared.setup.team() && shared.todo.list().visible().any(|task| task.id == *id)),
             files,

@@ -14,7 +14,7 @@ use std::{
 use tokio::sync::Notify;
 
 use super::{
-    Agents, AgentsSetup, Child, Spec, Status, Tier,
+    Agents, AgentsSetup, Child, Spec, Status,
     child::{self, Launch, Start},
     child_tools, children_folder, now_millis,
 };
@@ -413,7 +413,7 @@ impl Director {
                 call_id: format!("{}-{name}", b.key),
                 model: b.model.clone(),
                 edits: def.edits(),
-                tier: Tier::Lead,
+                tier: None,
                 todo_id: None,
                 files: m.files.clone(),
             };

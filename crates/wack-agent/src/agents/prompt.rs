@@ -67,7 +67,7 @@ pub fn guidelines(on_request: bool) -> Vec<String> {
         "A sub-agent's report describes what it believes it did. Check claims that matter (read the diff, run the test) before you rely on them or pass them on.".to_string(),
         "To run agents at the same time, start them in one reply. Set `background` when you have other work to do meanwhile: the call returns at once and the agent's report arrives as a message when it finishes. Never poll, sleep or guess an agent's result; if the user asks, say it's still working.".to_string(),
         "Give agents that edit files separate files from each other and from your own work, and name them in `files`; don't redo work you delegated.".to_string(),
-        "`model` matters only for roles that edit files: `lead` (your model) for hard, judgment-heavy changes, `crew` (the cheaper model) for well-specified ones. Roles that make no edits always run on their own model; leave `model` out for them.".to_string(),
+        "In Team mode, `model` matters only for roles that edit files: `lead` (your model) for hard, judgment-heavy changes, `crew` (the cheaper model) for well-specified ones. Outside Team mode, and for roles that make no edits, agents always run on their own model; leave `model` out.".to_string(),
     ]
 }
 

@@ -16,10 +16,12 @@
 //!   the files it was given and the ones it changed), queues them past [`MAX_RUNNING`], holds the
 //!   reports of those in the background until the model is told ([`AgentsFeature`]), and stops
 //!   them.
-//! - **Tiers** ([`Tier`]): a child runs on the lead's model (the chat's own) or the crew's (the
-//!   chat's Team crew, else Settings › Sub-agents' helper). A child keeps its tier through every
-//!   round, so a follow-up never moves it to another model. A role that makes no edits can't be
-//!   moved to the lead's model off a cheaper default: it always runs where its file puts it.
+//! - **Tiers** ([`Tier`]): in Team mode, a child runs on the lead's model (the chat's own) or the
+//!   crew's (the chat's Team crew), recorded in `tier`. Outside Team mode, each role runs on its
+//!   own configured model (`chat` or Settings › Sub-agents' helper) and `tier` is `None`. A child
+//!   keeps its tier through every round, so a follow-up never moves it to another model. A role
+//!   that makes no edits can't be moved to the lead's model off a cheaper default: it always runs
+//!   where its file puts it.
 //!
 //! Invariants:
 //! - A child's report reaches its parent exactly once. Whether it is the waiting call's result or
@@ -223,7 +225,7 @@ pub struct AgentInfo {
     pub context_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<Activity>,
-    /// Which model it runs on; `None` for a child saved before tiers existed.
+    /// In a Team, which model it runs on (`lead` or `crew`); `None` outside a Team.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier: Option<Tier>,
     /// Existing plan task the lead explicitly delegated to this worker.
@@ -737,7 +739,7 @@ impl Agents {
             round_call_id: String::new(),
             model,
             edits,
-            tier: Some(tier),
+            tier,
             todo_id,
             files,
             started: Instant::now(),
@@ -860,7 +862,7 @@ pub(crate) struct Spec {
     pub call_id: String,
     pub model: String,
     pub edits: bool,
-    pub tier: Tier,
+    pub tier: Option<Tier>,
     pub todo_id: Option<u64>,
     pub files: Vec<String>,
 }
@@ -890,7 +892,7 @@ mod tests {
             call_id: "c1".into(),
             model: "m".into(),
             edits: false,
-            tier: Tier::Crew,
+            tier: None,
             todo_id: None,
             files: Vec::new(),
         };

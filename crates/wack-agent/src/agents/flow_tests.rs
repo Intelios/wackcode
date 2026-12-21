@@ -873,8 +873,8 @@ async fn in_a_team_roles_run_on_the_crew_and_review_on_the_lead() {
 }
 
 #[tokio::test]
-async fn outside_a_team_the_crew_is_the_helper_and_roles_keep_their_own_models() {
-    let child = ScriptedProvider::new([say("explored"), say("built"), say("built cheaply")]);
+async fn outside_a_team_roles_keep_their_own_models_and_carry_no_team_tier() {
+    let child = ScriptedProvider::new([say("explored"), say("built"), say("still on chat model")]);
     let mut parent = team_parent(
         vec![task("p1", "explore", json!({})), task("p2", "general", json!({})), task("p3", "general", json!({ "model": "crew" })), say("ok")],
         child.clone(),
@@ -882,7 +882,9 @@ async fn outside_a_team_the_crew_is_the_helper_and_roles_keep_their_own_models()
     );
     parent.run("Go", &Control::new()).await.unwrap();
     let models: Vec<String> = child.requests().iter().map(|request| request.model.clone()).collect();
-    assert_eq!(models, ["helper-model", "chat-model", "helper-model"]);
+    assert_eq!(models, ["helper-model", "chat-model", "chat-model"]);
+    let tiers: Vec<Option<Tier>> = parent.agents.list().iter().map(|info| info.tier).collect();
+    assert_eq!(tiers, [None, None, None]);
     // Nothing about a team reached anyone.
     assert!(!format!("{:?}", parent.provider.requests()).contains(TEAM_MARKER));
     assert_eq!(child.requests()[1].messages[0].text(), "Do the general part.");

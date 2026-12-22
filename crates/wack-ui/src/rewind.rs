@@ -250,6 +250,19 @@ pub fn card(card: &Card, theme: &Theme) -> AnyElement {
                     .tag("rewind-canvas-note"),
             )
         })
+        .when(card.preview.as_ref().is_some_and(|preview| preview.plan_changed), |column| {
+            column.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .typography(Type::Small)
+                    .text_color(theme.text_dim)
+                    .child(Icon::Brain.view(px(12.), theme.ultra))
+                    .child("Living plan files and comments also go back to how they were before this message.")
+                    .tag("rewind-plan-note"),
+            )
+        })
         .when_some(card.error.clone(), |column, error| column.child(div().typography(Type::Small).text_color(theme.danger).child(error)))
         .child(buttons)
         .tag("rewind-card")
@@ -366,12 +379,22 @@ fn tick(tick: Tick, theme: &Theme) -> impl IntoElement {
 
 /// The row a rewind leaves at the end of the transcript until anything runs: Undo brings back
 /// what it took away.
-pub fn rewound(files: bool, canvas: bool, theme: &Theme) -> AnyElement {
-    let subtitle = match (files, canvas) {
-        (true, true) => "Undo brings back the messages after this point, and the files and canvases as they were.",
-        (true, false) => "Undo brings back the messages after this point, and the files as they were.",
-        (false, true) => "Undo brings back the messages after this point, and the canvases as they were.",
-        (false, false) => "Undo brings back the messages after this point.",
+pub fn rewound(files: bool, canvas: bool, plan: bool, theme: &Theme) -> AnyElement {
+    let mut extras = Vec::new();
+    if files {
+        extras.push("files");
+    }
+    if canvas {
+        extras.push("canvases");
+    }
+    if plan {
+        extras.push("plan");
+    }
+    let subtitle = match extras.as_slice() {
+        [] => "Undo brings back the messages after this point.".to_string(),
+        [one] => format!("Undo brings back the messages after this point, and the {one} as they were."),
+        [a, b] => format!("Undo brings back the messages after this point, and the {a} and {b} as they were."),
+        _ => "Undo brings back the messages after this point, and the files, canvases, and plan as they were.".to_string(),
     };
     div()
         .w_full()

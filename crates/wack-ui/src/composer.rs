@@ -94,7 +94,7 @@ pub struct ComposerData {
     /// A Team's workers on this message, while any of them works: the tab's crew segment stays up for
     /// them even while the lead waits.
     pub crew_at_work: Option<CrewAtWork>,
-    /// Build, Plan or Ultra Plan.
+    /// Build or Plan.
     pub mode: AgentMode,
     /// Whose composer this is (a chat's id, or the new chat's), so switching chats never plays
     /// the toggle's slide.
@@ -149,6 +149,9 @@ pub struct ComposerData {
     /// Comments drafted on a canvas, which go with the next message: how many, and the canvas
     /// the chip opens.
     pub comments: Option<(usize, String)>,
+    /// Inline comments drafted on the living plan, which go with the next message: how many, plus
+    /// the plan slug and document the chip opens.
+    pub plan_comments: Option<(usize, String, String)>,
     /// When a message last left a composer: for a moment after, it lifts and a glint crosses it.
     pub sent_at: Option<Instant>,
     /// How the composer card's ground is drawn: solid in a chat, frosted glass on New Chat, or
@@ -384,7 +387,7 @@ impl RenderOnce for Composer {
         // Pictures or files alone make a message; a missing model, pictures this model can't take,
         // overflowing files, or a crew that is gone hold Send back. So do comments drafted on a canvas.
         let crew_missing = data.crew.as_ref().filter(|crew| crew.missing).and_then(|crew| crew.problem.clone());
-        let has_text = (has_text || !data.attachments.is_empty() || !data.files.is_empty() || data.comments.is_some())
+        let has_text = (has_text || !data.attachments.is_empty() || !data.files.is_empty() || data.comments.is_some() || data.plan_comments.is_some())
             && data.model_missing.is_none()
             && data.pictures_refused.is_none()
             && data.files_refused.is_none()
@@ -402,7 +405,7 @@ impl RenderOnce for Composer {
             Input::Drawn { .. } => None,
         };
 
-        let ultra_plan = data.mode == AgentMode::UltraPlan;
+        let plan_mode = data.mode.planning();
         let glassiness = data.surface.glassiness();
         let pill_hover = Hsla { a: theme.hover.a * (1. - 0.35 * glassiness), ..theme.hover };
         let field_height = match data.launch {
@@ -529,8 +532,15 @@ impl RenderOnce for Composer {
             .rounded(px(CARD_RADIUS))
             .when(solid, |card| card.bg(theme.surface))
             // Keep the 1pt border box on glass/solidifying too so switching to solid never shifts layout by 1px.
-            .when(!ultra_plan, |card| card.border_1().border_color(if solid { theme.border } else { clear_border }))
-            .when_some(data.comments.clone(), |card, (count, canvas)| card.child(comments_chip(count, canvas, data.model_missing.is_none(), &theme)))
+            .when(!plan_mode, |card| card.border_1().border_color(if solid { theme.border } else { clear_border }))
+            .when(data.comments.is_some() || data.plan_comments.is_some(), |card| {
+                card.child(comment_chips(
+                    data.plan_comments.clone(),
+                    data.comments.clone(),
+                    data.model_missing.is_none(),
+                    &theme,
+                ))
+            })
             .when(!data.attachments.is_empty() || !data.files.is_empty(), |card| card.child(tray(&data.attachments, &data.files, &theme)))
             .when_some(data.model_missing.clone(), |card, missing| {
                 card.child(
@@ -656,9 +666,9 @@ impl RenderOnce for Composer {
         let card: AnyElement = if solid {
             div().rounded(px(CARD_RADIUS)).child(card).into_any_element()
         } else {
-            CardGround { surface: data.surface, border: !ultra_plan, theme: theme.clone(), child: card.into_any_element() }.into_any_element()
+            CardGround { surface: data.surface, border: !plan_mode, theme: theme.clone(), child: card.into_any_element() }.into_any_element()
         };
-        let card = if ultra_plan { prism_edge(CARD_RADIUS, glassiness, card, &theme).into_any_element() } else { card };
+        let card = if plan_mode { prism_edge(CARD_RADIUS, glassiness, card, &theme).into_any_element() } else { card };
         // A message leaving: during first-send solidification the shell's Launch clock owns the
         // glint so the light band stays locked pixel-for-pixel to the glass-to-solid wipe (with no
         // upward lift fighting the downward glide); follow-up sends in a chat use `sent_at`.
@@ -710,7 +720,7 @@ impl RenderOnce for Composer {
                 .absolute()
                 .size_full(),
             )
-            .children(moment.map(|moment| send_glint(moment, solidifying, ultra_plan, &theme)))
+            .children(moment.map(|moment| send_glint(moment, solidifying, plan_mode, &theme)))
             .children(tab.filter(|_| tab_in > 0.001).map(|tab| {
                 div()
                     .absolute()
@@ -1799,15 +1809,42 @@ const PICKER_GAP: f32 = 6.;
 /// A thumbnail's side in the tray.
 const THUMB: f32 = 56.;
 
-/// Comments drafted on a canvas, waiting for the next message: a click shows them on the
-/// canvas, and Send now sends them alone.
-fn comments_chip(count: usize, canvas: String, can_send: bool, theme: &Theme) -> impl IntoElement {
-    let words = if count == 1 { "1 comment on the canvas".to_string() } else { format!("{count} comments on the canvas") };
-    div()
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .child(
+/// Comments drafted on the living plan and/or a canvas, waiting for the next message: clicking a
+/// chip jumps right to them, and Send now sends them with no extra message.
+fn comment_chips(
+    plan: Option<(usize, String, String)>,
+    canvas: Option<(usize, String)>,
+    can_send: bool,
+    theme: &Theme,
+) -> impl IntoElement {
+    let mut row = div().flex().flex_wrap().items_center().gap(px(8.));
+    if let Some((count, plan_slug, doc)) = plan {
+        let words = if count == 1 { "1 comment on the plan".to_string() } else { format!("{count} comments on the plan") };
+        row = row.child(
+            div()
+                .id("composer-plan-comments")
+                .h(px(28.))
+                .pl(px(8.))
+                .pr(px(12.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .bg(Hsla { a: 0.13, ..theme.ultra })
+                .border_1()
+                .border_color(Hsla { a: 0.30, ..theme.ultra })
+                .cursor_pointer()
+                .hover(|chip| chip.bg(Hsla { a: 0.20, ..theme.ultra }))
+                .tooltip(tip("They go with your next message. Show them in the Plan pane"))
+                .on_click(dispatch(crate::actions::ShowPlanDoc { plan: plan_slug, doc }))
+                .child(Icon::Comment.view(px(12.), theme.ultra))
+                .child(div().typography(Type::Small).text_color(theme.ultra).child(words))
+                .tag("composer-plan-comments"),
+        );
+    }
+    if let Some((count, canvas)) = canvas {
+        let words = if count == 1 { "1 comment on the canvas".to_string() } else { format!("{count} comments on the canvas") };
+        row = row.child(
             div()
                 .id("composer-comments")
                 .h(px(28.))
@@ -1825,29 +1862,30 @@ fn comments_chip(count: usize, canvas: String, can_send: bool, theme: &Theme) ->
                 .child(Icon::Comment.view(px(12.), theme.accent_text))
                 .child(div().typography(Type::Small).text_color(theme.accent_text).child(words))
                 .tag("composer-comments"),
-        )
-        .child(
-            div()
-                .id("composer-send-comments")
-                .h(px(28.))
-                .px(px(12.))
-                .rounded_full()
-                .flex()
-                .items_center()
-                .border_1()
-                .border_color(theme.border)
-                .typography(Type::Small)
-                .when(can_send, |send| {
-                    send.cursor_pointer()
-                        .hover(|send| send.bg(theme.hover))
-                        .text_color(theme.text_soft)
-                        .tooltip(tip("Send the comments with no message"))
-                        .on_click(dispatch(crate::actions::Send))
-                })
-                .when(!can_send, |send| send.opacity(0.45).text_color(theme.text_dim))
-                .child("Send now")
-                .tag("composer-send-comments"),
-        )
+        );
+    }
+    row.child(
+        div()
+            .id("composer-send-comments")
+            .h(px(28.))
+            .px(px(12.))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .border_1()
+            .border_color(theme.border)
+            .typography(Type::Small)
+            .when(can_send, |send| {
+                send.cursor_pointer()
+                    .hover(|send| send.bg(theme.hover))
+                    .text_color(theme.text_soft)
+                    .tooltip(tip("Send the comments with no message"))
+                    .on_click(dispatch(crate::actions::Send))
+            })
+            .when(!can_send, |send| send.opacity(0.45).text_color(theme.text_dim))
+            .child("Send now")
+            .tag("composer-send-comments"),
+    )
 }
 
 /// What is attached to the message: each picture with its remove button, and each text file
@@ -3071,28 +3109,23 @@ impl RenderOnce for CrewPicker {
     }
 }
 
-/// The mode ⇧Tab moves to: Build → Plan → Ultra Plan → Build.
+/// The mode ⇧Tab moves to: Build ↔ Plan.
 pub fn next_mode(mode: AgentMode) -> AgentMode {
     match mode {
         AgentMode::Build => AgentMode::Plan,
-        AgentMode::Plan => AgentMode::UltraPlan,
-        AgentMode::UltraPlan => AgentMode::Build,
+        AgentMode::Plan => AgentMode::Build,
     }
 }
 
-/// What clicking Plan does: from Plan it goes on to Ultra Plan; from anywhere else, to Plan.
-pub fn plan_button_target(mode: AgentMode) -> AgentMode {
-    match mode {
-        AgentMode::Plan => AgentMode::UltraPlan,
-        _ => AgentMode::Plan,
-    }
+/// Clicking Plan always selects Plan mode.
+pub fn plan_button_target(_mode: AgentMode) -> AgentMode {
+    AgentMode::Plan
 }
 
 /// The toggle's options, in points: wide enough for each word and its icon, so the pill can
 /// slide between known places without measuring text.
 const BUILD_WIDTH: f32 = 66.;
 const PLAN_WIDTH: f32 = 60.;
-const ULTRA_PLAN_WIDTH: f32 = 96.;
 const TRACK_PAD: f32 = 2.;
 const OPTION_HEIGHT: f32 = 24.;
 /// How long the pill takes to slide, and the icon's nudge.
@@ -3104,7 +3137,6 @@ fn pill_place(mode: AgentMode) -> (f32, f32) {
     match mode {
         AgentMode::Build => (TRACK_PAD, BUILD_WIDTH),
         AgentMode::Plan => (TRACK_PAD + BUILD_WIDTH, PLAN_WIDTH),
-        AgentMode::UltraPlan => (TRACK_PAD + BUILD_WIDTH, ULTRA_PLAN_WIDTH),
     }
 }
 
@@ -3144,23 +3176,20 @@ impl RenderOnce for ModeToggle {
             (shown.from, shown.switches)
         });
         let planning = mode.planning();
-        let ultra = mode == AgentMode::UltraPlan;
         let tooltip = if self.locked {
             "Wait for the current run"
         } else {
             match mode {
-                AgentMode::Plan => "Click Plan again for Ultra Plan (⇧Tab)",
-                AgentMode::UltraPlan => "Click to go back to Plan (⇧Tab)",
-                AgentMode::Build => "Switch mode (⇧Tab)",
+                AgentMode::Plan => "Plan mode active — switch back to Build (⇧Tab)",
+                AgentMode::Build => "Switch to Plan mode (⇧Tab)",
             }
         };
 
-        // The pill: plain for Build, the accent's wash for Plan, the prism's for Ultra Plan.
+        // The pill: plain for Build, refined prism tint + hairline for Plan.
         let build_pill = Hsla { a: theme.surface.a * (1. - 0.22 * glassiness), ..theme.surface };
         let (pill_ground, pill_line) = match mode {
             AgentMode::Build => (build_pill, None),
-            AgentMode::Plan => (theme.accent_wash, None),
-            AgentMode::UltraPlan => (Hsla { a: 0.14, ..theme.ultra }, Some(Hsla { a: 0.34, ..theme.ultra })),
+            AgentMode::Plan => (Hsla { a: 0.14, ..theme.ultra }, Some(Hsla { a: 0.34, ..theme.ultra })),
         };
         let (to_left, to_width) = pill_place(mode);
         let (from_left, from_width) = pill_place(from);
@@ -3185,8 +3214,7 @@ impl RenderOnce for ModeToggle {
             .into_any_element()
         };
 
-        // Only a switch the user just made nudges, and only into Build or Plan.
-        let nudge = (switches > 0 && !self.locked).then_some(mode).filter(|mode| *mode != AgentMode::UltraPlan);
+        let nudge = (switches > 0 && !self.locked && !cx.reduce_motion()).then_some(mode);
         let ink = |active: bool| if active { theme.text } else { theme.text_dim };
 
         let build_icon = Icon::Hammer.view(px(12.), ink(mode == AgentMode::Build));
@@ -3199,10 +3227,8 @@ impl RenderOnce for ModeToggle {
         } else {
             build_icon.into_any_element()
         };
-        let plan_icon = if ultra {
-            UltraMark::new("mode-ultra-mark", px(12.)).animated(!self.locked).into_any_element()
-        } else {
-            let brain = Icon::Brain.view(px(12.), if planning { theme.accent_text } else { theme.text_dim });
+        let plan_icon = {
+            let brain = Icon::Brain.view(px(12.), if planning { theme.ultra } else { theme.text_dim });
             if nudge == Some(AgentMode::Plan) {
                 brain
                     .with_animation(("mode-nudge", switches), gpui::Animation::new(NUDGE), |icon, t| {
@@ -3244,18 +3270,15 @@ impl RenderOnce for ModeToggle {
             .child(div().typography(Type::Small).text_color(ink(mode == AgentMode::Build)).child("Build"))
             .when(!self.locked && mode != AgentMode::Build, |option| option.hover(move |option| option.bg(pill_hover)))
             .tag("mode-build");
-        let plan = option("mode-plan", if ultra { ULTRA_PLAN_WIDTH } else { PLAN_WIDTH }, plan_button_target(mode))
-            .when(nudge == Some(AgentMode::Plan), |option| option.child(wash(Hsla { a: 0.26, ..theme.accent })))
+        let plan = option("mode-plan", PLAN_WIDTH, plan_button_target(mode))
+            .when(nudge == Some(AgentMode::Plan), |option| option.child(wash(Hsla { a: 0.26, ..theme.ultra })))
             .child(plan_icon)
-            .child(if ultra {
-                UltraLabel::new("mode-ultra-label", "Ultra Plan", Type::Small).enabled(!self.locked).into_any_element()
-            } else {
+            .child(
                 div()
                     .typography(Type::Small)
-                    .text_color(if planning { theme.accent_text } else { theme.text_dim })
-                    .child("Plan")
-                    .into_any_element()
-            })
+                    .text_color(if planning { theme.ultra } else { theme.text_dim })
+                    .child("Plan"),
+            )
             .when(!self.locked && !planning, |option| option.hover(move |option| option.bg(pill_hover)))
             .tag("mode-plan");
 
@@ -3377,13 +3400,11 @@ mod tests {
     }
 
     #[test]
-    fn shift_tab_cycles_all_three_and_plan_toggles_ultra() {
+    fn shift_tab_toggles_build_and_plan() {
         assert_eq!(next_mode(AgentMode::Build), AgentMode::Plan);
-        assert_eq!(next_mode(AgentMode::Plan), AgentMode::UltraPlan);
-        assert_eq!(next_mode(AgentMode::UltraPlan), AgentMode::Build);
+        assert_eq!(next_mode(AgentMode::Plan), AgentMode::Build);
         assert_eq!(plan_button_target(AgentMode::Build), AgentMode::Plan);
-        assert_eq!(plan_button_target(AgentMode::Plan), AgentMode::UltraPlan);
-        assert_eq!(plan_button_target(AgentMode::UltraPlan), AgentMode::Plan);
+        assert_eq!(plan_button_target(AgentMode::Plan), AgentMode::Plan);
     }
 
     #[test]

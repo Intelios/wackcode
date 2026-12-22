@@ -1,7 +1,7 @@
 ---
 name: explore
 description: Finds code and answers questions about the codebase, reading across many files so you keep the conclusion, not the file dumps. Say how deep to go (quick, medium or thorough). Makes no edits; can run commands and tests.
-tools: [read, grep, find, ls, bash, watch, stop_task, wait_for_tasks, web_fetch, web_search, mcp__*]
+tools: [read, grep, find, ls, bash, watch, stop_task, wait_for_tasks, read_plan, web_fetch, web_search, mcp__*]
 model: helper
 max_turns: 60
 ---

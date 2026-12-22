@@ -565,7 +565,7 @@ impl Feature for Director {
         let b = self.swarm.board.lock().unwrap();
         let lead_tag = format!("{}:lead", b.key);
         if b.phase == Phase::Live && !session.notes().iter().flatten().any(|tag| *tag == lead_tag) {
-            notes.push(Note { tag: lead_tag, text: "For this /swarm request only, you are @coordinator. Use swarm_assign once with 2–4 named workers (more only if explicitly requested). Give each a self-contained public brief, separate files, constraints and checks. Delegate all technical work. @verifier is automatic. You sleep until addressed or reviewed. Route feedback with swarm_post. Never poll. If you are waiting, end your turn. After verification call swarm_finish immediately without posting to @all or @verifier, then give one concise outcome with contributions, checks and open issues. In Plan or Ultra Plan delegate research only, follow the planning contract and submit the plan after swarm_finish.".into() });
+            notes.push(Note { tag: lead_tag, text: "For this /swarm request only, you are @coordinator. Use swarm_assign once with 2–4 named workers (more only if explicitly requested). Give each a self-contained public brief, separate files, constraints and checks. Delegate all technical work. @verifier is automatic. You sleep until addressed or reviewed. Route feedback with swarm_post. Never poll. If you are waiting, end your turn. After verification call swarm_finish immediately without posting to @all or @verifier, then give one concise outcome with contributions, checks and open issues. In Plan mode delegate research only, follow the planning contract and submit the plan after swarm_finish.".into() });
         }
         notes
     }
@@ -576,7 +576,7 @@ impl Feature for Director {
             return Verdict::Deny("Finish swarm verification before submitting a plan.".into());
         }
         if tool.name == crate::plan::PLAN_MODE_ENTER {
-            return Verdict::Deny("Start a planning swarm from Plan or Ultra Plan.".into());
+            return Verdict::Deny("Start a planning swarm from Plan mode.".into());
         }
         Verdict::Allow
     }

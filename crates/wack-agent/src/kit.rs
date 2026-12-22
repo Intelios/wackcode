@@ -3,8 +3,8 @@
 //! both build their agent from this, so a chat behaves the same in either.
 //!
 //! A kit is built from the session at the start of a run and dropped at its end: what must
-//! outlast the run is in the session's state lines, and what must not (Ultra Plan's "Write the
-//! plan now") goes with the kit. Memory's index is read here, once per run, so the system prompt
+//! outlast the run is in the session's state lines (or the chat's `Plans` folder), and what must
+//! not (Plan mode's "Finalize plan now") goes with the kit. Memory's index is read here, once per run, so the system prompt
 //! stays fixed for the run while a save made during it shows from the next one. Skills work the
 //! same way: the engine loads the catalogue as the run starts, and its index joins the prompt.
 
@@ -71,9 +71,15 @@ impl Kit {
         }
     }
 
-    /// Replaces the built-in Plan and Ultra Plan prompts (Settings › Prompts).
+    /// Attaches the chat's living plan store (`v3/plans/<chat>/`).
+    pub fn with_plans(mut self, plans: crate::plan::Plans) -> Self {
+        self.plan = self.plan.with_plans(plans);
+        self
+    }
+
+    /// Replaces the built-in Plan and Team prompts (Settings › Prompts).
     pub fn with_prompts(mut self, prompts: &crate::prompt::PromptOverrides) -> Self {
-        self.plan = self.plan.with_prompts(prompts.plan.clone(), prompts.ultra_plan.clone());
+        self.plan = self.plan.with_prompt(prompts.plan.clone());
         self.team = self.team.clone().with_prompt(prompts.team.clone());
         self
     }
@@ -124,7 +130,13 @@ impl Kit {
                 crate::agents::swarm::is_tool(&spec.name)
                     || matches!(
                         spec.name.as_str(),
-                        crate::ask::ASK_USER_QUESTION | crate::ask::WAIT_FOR_USER_ANSWER | crate::plan::PLAN_MODE_COMPLETE | crate::plan::READ_PLAN | crate::todo::TODO
+                        crate::ask::ASK_USER_QUESTION
+                            | crate::ask::WAIT_FOR_USER_ANSWER
+                            | crate::plan::PLAN_WRITE
+                            | crate::plan::PLAN_EDIT
+                            | crate::plan::PLAN_MODE_COMPLETE
+                            | crate::plan::READ_PLAN
+                            | crate::todo::TODO
                     )
             });
         }
@@ -146,7 +158,7 @@ impl Kit {
     /// The tools these features add to a chat's own, in the order the model is shown them.
     pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
         let plan = self.plan.clone();
-        let interviewing = Arc::new(move || plan.mode() == AgentMode::UltraPlan);
+        let interviewing = Arc::new(move || plan.mode().planning());
         let mut tools: Vec<Arc<dyn Tool>> = vec![Arc::new(AskUserQuestion::new(interviewing)), Arc::new(crate::ask::WaitForUserAnswer), self.todo.tool()];
         tools.extend(self.plan.tools());
         if let Some((memory, _)) = &self.memory {

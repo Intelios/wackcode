@@ -17,7 +17,7 @@ use wack_agent::{
     PromptOverrides,
     agents::{prompt::CHILD_PROMPT, team::TEAM_PROMPT},
     compaction::SUMMARY_FORMAT,
-    plan::prompt::{default_plan_prompt, default_ultra_plan_prompt},
+    plan::prompt::default_plan_prompt,
     prompt::{CHAT_PROMPT, CODE_PROMPT, ULTRA_PROMPT},
 };
 
@@ -33,7 +33,6 @@ pub enum PromptId {
     Code,
     Chat,
     Plan,
-    UltraPlan,
     Ultra,
     Compaction,
     Subagent,
@@ -64,18 +63,17 @@ impl PromptGroup {
     pub fn prompts(self) -> &'static [PromptId] {
         match self {
             PromptGroup::Chats => &[PromptId::Code, PromptId::Chat],
-            PromptGroup::Planning => &[PromptId::Plan, PromptId::UltraPlan, PromptId::Ultra],
+            PromptGroup::Planning => &[PromptId::Plan, PromptId::Ultra],
             PromptGroup::Background => &[PromptId::Compaction, PromptId::Subagent, PromptId::Team, PromptId::Title, PromptId::StepSummary],
         }
     }
 }
 
 impl PromptId {
-    pub const ALL: [PromptId; 10] = [
+    pub const ALL: [PromptId; 9] = [
         PromptId::Code,
         PromptId::Chat,
         PromptId::Plan,
-        PromptId::UltraPlan,
         PromptId::Ultra,
         PromptId::Compaction,
         PromptId::Subagent,
@@ -90,7 +88,6 @@ impl PromptId {
             PromptId::Code => "code",
             PromptId::Chat => "chat",
             PromptId::Plan => "plan",
-            PromptId::UltraPlan => "ultra-plan",
             PromptId::Ultra => "ultra",
             PromptId::Compaction => "compaction",
             PromptId::Subagent => "subagent",
@@ -106,7 +103,6 @@ impl PromptId {
             "code" | "coding" | "default" | "system" => PromptId::Code,
             "chat" | "chat-mode" => PromptId::Chat,
             "plan" | "plan-mode" => PromptId::Plan,
-            "ultra-plan" | "ultraplan" => PromptId::UltraPlan,
             "ultra" => PromptId::Ultra,
             "compaction" | "compact" | "summary" => PromptId::Compaction,
             "subagent" | "sub-agent" | "subagents" | "sub-agents" | "child" => PromptId::Subagent,
@@ -122,7 +118,6 @@ impl PromptId {
             PromptId::Code => "Default coding prompt",
             PromptId::Chat => "Chat mode",
             PromptId::Plan => "Plan mode",
-            PromptId::UltraPlan => "Ultra Plan",
             PromptId::Ultra => "Ultra",
             PromptId::Compaction => "Compaction",
             PromptId::Subagent => "Sub-agent core",
@@ -135,22 +130,21 @@ impl PromptId {
     pub fn group(self) -> PromptGroup {
         match self {
             PromptId::Code | PromptId::Chat => PromptGroup::Chats,
-            PromptId::Plan | PromptId::UltraPlan | PromptId::Ultra => PromptGroup::Planning,
+            PromptId::Plan | PromptId::Ultra => PromptGroup::Planning,
             PromptId::Compaction | PromptId::Subagent | PromptId::Team | PromptId::Title | PromptId::StepSummary => PromptGroup::Background,
         }
     }
 
     /// Whether this prompt belongs to Ultra's fixed prism look rather than the theme's accent.
     pub fn is_ultra(self) -> bool {
-        matches!(self, PromptId::UltraPlan | PromptId::Ultra)
+        matches!(self, PromptId::Ultra)
     }
 
     pub fn description(self) -> &'static str {
         match self {
             PromptId::Code => "The core instructions every coding chat opens with: how to work, act with care, verify changes and communicate. Project instructions, memory and skills follow it.",
             PromptId::Chat => "The persona every chat in the Chat area opens with, replacing the coding prompt entirely.",
-            PromptId::Plan => "The contract steering a coding chat while Plan mode is on: explore read-only, ask, and submit a decision-ready plan.",
-            PromptId::UltraPlan => "The contract steering a coding chat while Ultra Plan is on: interview one question at a time until every branch is settled.",
+            PromptId::Plan => "The contract steering a coding chat while Plan mode is on: explore read-only, ask adaptive questions, maintain a living PLAN.md and supporting docs, and submit for approval.",
             PromptId::Ultra => "Added to the end of a chat’s system prompt while its reasoning effort is set to Ultra, in both Code and Chat.",
             PromptId::Compaction => "The summary headings and rules sent when an older part of a conversation is compacted.",
             PromptId::Subagent => "The shared core instructions every fresh sub-agent starts with before its own role’s prompt.",
@@ -165,8 +159,7 @@ impl PromptId {
         match self {
             PromptId::Code => "WackCode adds # This chat after this text from the tools switched on: today’s date, Git status, commit attribution (when Settings › Git is on), the untrusted-content rule, and the tool list, followed by AGENTS.md / CLAUDE.md, memory and skills.",
             PromptId::Chat => "WackCode adds a short # This chat guide after this text from the tools switched on: today’s date, how the private scratchpad works, and the untrusted-content rule.",
-            PromptId::Plan => "WackCode adds one [WACKCODE PLAN MODE CONTRACT v1: PLAN] marker line above this text to recognise the contract. Active planning chats pick up edits from their next message.",
-            PromptId::UltraPlan => "WackCode adds one [WACKCODE PLAN MODE CONTRACT v1: ULTRAPLAN] marker line above this text to recognise the contract. Active planning chats pick up edits from their next message.",
+            PromptId::Plan => "WackCode adds one [WACKCODE PLAN MODE CONTRACT v2: PLAN] marker line above this text to recognise the contract. Active planning chats pick up edits from their next message.",
             PromptId::Ultra => "Ultra also asks the provider for the model’s highest reasoning level; this text is the extra instruction appended at the end of the system prompt.",
             PromptId::Compaction => "WackCode keeps the one-line summariser system role, wraps the transcript in <conversation> and any earlier summary in <previous-summary>, and carries the user’s quoted messages and read/changed file lists in code.",
             PromptId::Subagent => "Prepended before # Your role and the role’s own instructions (Settings › Sub-agents) on fresh sub-agents. Sub-agents started from a copy of the conversation keep their parent’s prompt so the prompt cache holds.",
@@ -182,7 +175,6 @@ impl PromptId {
             PromptId::Code => Cow::Borrowed(CODE_PROMPT),
             PromptId::Chat => Cow::Borrowed(CHAT_PROMPT),
             PromptId::Plan => Cow::Owned(default_plan_prompt()),
-            PromptId::UltraPlan => Cow::Owned(default_ultra_plan_prompt()),
             PromptId::Ultra => Cow::Borrowed(ULTRA_PROMPT),
             PromptId::Compaction => Cow::Borrowed(SUMMARY_FORMAT),
             PromptId::Subagent => Cow::Borrowed(CHILD_PROMPT),
@@ -204,8 +196,6 @@ pub struct PromptConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ultra_plan: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ultra: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction: Option<String>,
@@ -225,7 +215,6 @@ impl PromptConfig {
             PromptId::Code => self.code.as_deref(),
             PromptId::Chat => self.chat.as_deref(),
             PromptId::Plan => self.plan.as_deref(),
-            PromptId::UltraPlan => self.ultra_plan.as_deref(),
             PromptId::Ultra => self.ultra.as_deref(),
             PromptId::Compaction => self.compaction.as_deref(),
             PromptId::Subagent => self.subagent.as_deref(),
@@ -240,7 +229,6 @@ impl PromptConfig {
             PromptId::Code => &mut self.code,
             PromptId::Chat => &mut self.chat,
             PromptId::Plan => &mut self.plan,
-            PromptId::UltraPlan => &mut self.ultra_plan,
             PromptId::Ultra => &mut self.ultra,
             PromptId::Compaction => &mut self.compaction,
             PromptId::Subagent => &mut self.subagent,
@@ -276,7 +264,6 @@ impl PromptConfig {
             code: self.code.clone(),
             chat: self.chat.clone(),
             plan: self.plan.clone(),
-            ultra_plan: self.ultra_plan.clone(),
             ultra: self.ultra.clone(),
             compaction: self.compaction.clone(),
             subagent: self.subagent.clone(),
@@ -347,7 +334,7 @@ mod tests {
             assert_eq!(PromptId::from_slug(id.slug()), Some(id));
             assert!(!id.title().is_empty() && !id.description().is_empty() && !id.wrapper_note().is_empty());
         }
-        assert_eq!(PromptId::from_slug("ultraplan"), Some(PromptId::UltraPlan));
+        assert_eq!(PromptId::from_slug("plan-mode"), Some(PromptId::Plan));
         assert_eq!(PromptId::from_slug("sub-agents"), Some(PromptId::Subagent));
         assert_eq!(PromptId::from_slug("titles"), Some(PromptId::Title));
         assert_eq!(PromptId::from_slug("unknown"), None);
@@ -358,7 +345,6 @@ mod tests {
         assert_eq!(PromptId::Code.default_text(), CODE_PROMPT);
         assert_eq!(PromptId::Chat.default_text(), CHAT_PROMPT);
         assert_eq!(PromptId::Plan.default_text(), default_plan_prompt());
-        assert_eq!(PromptId::UltraPlan.default_text(), default_ultra_plan_prompt());
         assert_eq!(PromptId::Ultra.default_text(), ULTRA_PROMPT);
         assert_eq!(PromptId::Compaction.default_text(), SUMMARY_FORMAT);
         assert_eq!(PromptId::Subagent.default_text(), CHILD_PROMPT);
@@ -387,12 +373,16 @@ mod tests {
         assert!(store.prompts().is_empty());
 
         store.set_prompt(PromptId::Code, Some("Custom coding core.")).unwrap();
-        store.set_prompt(PromptId::UltraPlan, Some("Custom interview rules.")).unwrap();
+        store.set_prompt(PromptId::Plan, Some("Custom planning rules.")).unwrap();
         assert_eq!(store.prompts().customised_count(), 2);
 
         let reopened = Store::open(folder.path()).unwrap();
         assert_eq!(reopened.prompts().get(PromptId::Code), Some("Custom coding core."));
-        assert_eq!(reopened.prompts().get(PromptId::UltraPlan), Some("Custom interview rules."));
+        assert_eq!(reopened.prompts().get(PromptId::Plan), Some("Custom planning rules."));
+        // Legacy state.json carrying an old ultra_plan key deserializes cleanly without error.
+        let legacy: PromptConfig = serde_json::from_str(r#"{"ultra_plan":"old text","code":"keep"}"#).unwrap();
+        assert_eq!(legacy.code.as_deref(), Some("keep"));
+        assert_eq!(legacy.plan, None);
         assert_eq!(reopened.prompts().get(PromptId::Chat), None);
         assert_eq!(reopened.prompts().effective(PromptId::Chat), CHAT_PROMPT);
 

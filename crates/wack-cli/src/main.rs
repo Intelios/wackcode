@@ -36,7 +36,7 @@ const HELP: &str = "wack: the WackCode agent without the app
       --connection <name>      Which connection to use (needed when there are several).
       --model <id>             Defaults to the connection's first model.
       --effort off|minimal|low|medium|high|xhigh|max|ultra
-      --mode build|plan|ultraplan   Plan and Ultra Plan only read, ask, and end with a plan.
+      --mode build|plan             Plan mode explores read-only, builds a living PLAN.md, and asks questions before approval.
                                A resumed run keeps its mode unless you give one.
       --crew <model id>        Turn Team on: this run's model leads, and a crew on this model
                                does most of the reading and typing.
@@ -488,7 +488,7 @@ async fn agent(args: &mut Args, folder: &Path) -> Result<ExitCode, String> {
         None => None,
     };
     let mode = match args.value("--mode")? {
-        Some(mode) => Some(AgentMode::parse(&mode).ok_or("The mode must be build, plan or ultraplan.")?),
+        Some(mode) => Some(AgentMode::parse(&mode).ok_or("The mode must be build or plan.")?),
         None => None,
     };
     let cwd = args.value("--cwd")?;
@@ -575,9 +575,12 @@ async fn agent(args: &mut Args, folder: &Path) -> Result<ExitCode, String> {
     // folder of this session's own.
     let stem = session.path().file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_else(|| "run".into());
     let tasks_folder = store.sessions_folder().parent().map(|data| data.join("tasks").join(format!("cli-{stem}"))).unwrap_or_else(|| std::env::temp_dir().join(&stem));
+    let plans_folder = store.sessions_folder().parent().map(|data| data.join("plans").join(format!("cli-{stem}"))).unwrap_or_else(|| std::env::temp_dir().join(format!("plans-{stem}")));
     let tasks = Tasks::new(tasks_folder);
+    let plans = wack_agent::plan::Plans::new(plans_folder);
     let prompts = store.prompts().agent_overrides();
     let mut kit = Kit::new(&session, mode, store.planning_unrestricted(), store.memory_roots_for(session.cwd()))
+        .with_plans(plans)
         .with_prompts(&prompts)
         .with_skills(&store.skill_catalog())
         .with_tasks(&session, tasks.clone());

@@ -63,7 +63,7 @@ pub enum Entry {
     News(News),
     /// The user rewound the chat to here and nothing has run since, so it can be undone.
     /// `files`: the rewind put files back too.
-    Rewound { files: bool, canvas: bool },
+    Rewound { files: bool, canvas: bool, plan: bool },
 }
 
 /// A compaction boundary in the conversation: what the summary carried into the model's context.
@@ -318,7 +318,7 @@ pub enum ProposalStatus {
     AwaitingReview,
     /// Approved by the user and active (or carried out) in Build mode.
     Approved,
-    /// Currently being revised in Plan or Ultra Plan mode before a replacement lands.
+    /// Currently being revised in Plan mode before a replacement lands.
     Revising,
     /// Superseded by a newer plan revision in this chat.
     Revised,
@@ -355,7 +355,6 @@ pub struct PlanDoc {
     pub version: usize,
     pub title: String,
     pub markdown: String,
-    pub ultra: bool,
     pub status: ProposalStatus,
 }
 
@@ -393,8 +392,6 @@ pub fn plan_title(markdown: &str) -> String {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Proposal {
     pub text: String,
-    /// Proposed in Ultra Plan: drawn in the prism.
-    pub ultra: bool,
     pub status: ProposalStatus,
 }
 
@@ -701,8 +698,8 @@ impl Conversation {
         conversation.flush_notices();
         conversation.close_turn(None);
         Self::close_questions(&mut conversation.entries);
-        if let Some(HistoryEntry::Rewound { files, canvas }) = history.last() {
-            conversation.entries.push(Entry::Rewound { files: *files, canvas: *canvas });
+        if let Some(HistoryEntry::Rewound { files, canvas, plan }) = history.last() {
+            conversation.entries.push(Entry::Rewound { files: *files, canvas: *canvas, plan: *plan });
         }
         conversation
     }
@@ -795,14 +792,12 @@ impl Conversation {
                                 proposal.status = ProposalStatus::Revised;
                             }
                         }
-                        let ultra = state.mode == AgentMode::UltraPlan;
                         let index = self.entries.iter().rposition(|entry| matches!(entry, Entry::Turn(_)));
                         if let Some(index) = index
                             && let Entry::Turn(turn) = &mut self.entries[index]
                         {
                             turn.proposal = Some(Proposal {
                                 text: text.clone(),
-                                ultra,
                                 status: ProposalStatus::AwaitingReview,
                             });
                         }
@@ -892,7 +887,6 @@ impl Conversation {
                     version,
                     title: plan_title(&proposal.text),
                     markdown: proposal.text.clone(),
-                    ultra: proposal.ultra,
                     status: proposal.status,
                 });
             }
@@ -901,24 +895,23 @@ impl Conversation {
         let fallback = if let Some(text) = &self.plan.plan {
             let covered = self.awaiting.is_some()
                 && docs.iter().any(|doc| doc.status == ProposalStatus::AwaitingReview && doc.markdown == *text);
-            (!covered).then_some((text, ProposalStatus::AwaitingReview, self.plan.mode == AgentMode::UltraPlan))
+            (!covered).then_some((text, ProposalStatus::AwaitingReview))
         } else if let Some(text) = &self.plan.draft {
             let covered = docs.iter().any(|doc| doc.markdown == *text);
-            (!covered).then_some((text, ProposalStatus::Revising, self.plan.mode == AgentMode::UltraPlan))
+            (!covered).then_some((text, ProposalStatus::Revising))
         } else if let Some(text) = &self.plan.approved {
             let covered = docs.iter().any(|doc| doc.status == ProposalStatus::Approved && doc.markdown == *text);
-            (!covered).then_some((text, ProposalStatus::Approved, false))
+            (!covered).then_some((text, ProposalStatus::Approved))
         } else {
             None
         };
-        if let Some((text, status, ultra)) = fallback {
+        if let Some((text, status)) = fallback {
             let version = docs.len() + 1;
             docs.push(PlanDoc {
                 id: PlanDocId::Saved,
                 version,
                 title: plan_title(text),
                 markdown: text.clone(),
-                ultra,
                 status,
             });
         }
@@ -1394,16 +1387,16 @@ mod tests {
         assert_eq!(numbered, [(0, "one".into()), (1, "steered".into()), (2, "two".into()), (3, "three".into())]);
 
         // Rewinding message 2 leaves messages 0 and 1, and offers its undo last.
-        wack_core::rewind::rewind(&path, 2, None, None).unwrap();
+        wack_core::rewind::rewind(&path, 2, None, None, None).unwrap();
         let mut conversation = Conversation::from_history(&wack_core::history(&path).unwrap());
         assert_eq!(conversation.prompt_count(), 2);
         assert!(matches!(conversation.prompt(1), Some(Entry::Prompt { text, .. }) if text == "steered"));
-        assert_eq!(conversation.entries.last(), Some(&Entry::Rewound { files: false, canvas: false }));
+        assert_eq!(conversation.entries.last(), Some(&Entry::Rewound { files: false, canvas: false, plan: false }));
         assert!(conversation.forget_rewind());
         assert!(!matches!(conversation.entries.last(), Some(Entry::Rewound { .. })));
 
         // Rewinding the message sent while the agent worked keeps the turn up to it.
-        wack_core::rewind::rewind(&path, 1, None, None).unwrap();
+        wack_core::rewind::rewind(&path, 1, None, None, None).unwrap();
         let conversation = Conversation::from_history(&wack_core::history(&path).unwrap());
         assert_eq!(conversation.prompt_count(), 1);
         let Some(Entry::Turn(turn)) = conversation.entries.iter().rev().find(|entry| matches!(entry, Entry::Turn(_))) else {
@@ -1437,18 +1430,19 @@ mod tests {
     fn a_proposed_plan_awaits_review_until_a_new_message() {
         let mut conversation = Conversation::default();
         conversation.send("Plan the cache", 1);
+        // Legacy "ultraplan" mode state replays cleanly as Plan mode.
         conversation.apply(&plan_state("ultraplan", None), 2);
         conversation.apply(&plan_state("ultraplan", Some("1. Do it")), 3);
         conversation.finish(&Ok(Outcome::Done), 4);
         assert_eq!(conversation.awaiting, Some(1));
-        assert_eq!(conversation.awaiting_plan().map(|plan| (plan.text.as_str(), plan.ultra)), Some(("1. Do it", true)));
-        assert_eq!(conversation.plan.mode, AgentMode::UltraPlan);
+        assert_eq!(conversation.awaiting_plan().map(|plan| plan.text.as_str()), Some("1. Do it"));
+        assert_eq!(conversation.plan.mode, AgentMode::Plan);
 
         // The same state saved again changes nothing; a new message consumes it.
-        conversation.apply_state(PLAN_STATE, &json!({ "mode": "ultraplan", "plan": "1. Do it" }));
+        conversation.apply_state(PLAN_STATE, &json!({ "mode": "plan", "plan": "1. Do it" }));
         assert_eq!(conversation.awaiting, Some(1));
         conversation.send("Make it smaller", 5);
-        conversation.apply(&plan_state("ultraplan", None), 6);
+        conversation.apply(&plan_state("plan", None), 6);
         assert_eq!(conversation.awaiting, None);
         // The earlier proposal stays on its turn, inert.
         assert!(matches!(&conversation.entries[1], Entry::Turn(turn) if turn.proposal.is_some()));

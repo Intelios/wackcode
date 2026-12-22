@@ -82,7 +82,7 @@ impl ChatKit {
 
     /// The tools this kit adds to a Chat chat's own, in the order the model is shown them.
     pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
-        // There is no Ultra Plan interview here, so a question never belongs to one.
+        // Chat chats never run in Plan mode, so questions never offer Finalize plan now.
         let mut tools: Vec<Arc<dyn Tool>> = vec![Arc::new(AskUserQuestion::new(Arc::new(|| false))), Arc::new(crate::ask::WaitForUserAnswer)];
         if let Some((memory, _)) = &self.memory {
             tools.extend(memory.tools());
@@ -136,6 +136,8 @@ mod tests {
             "watch",
             "todo",
             "plan_mode_enter",
+            "plan_write",
+            "plan_edit",
             "plan_mode_complete",
             "read_plan",
             "agent",

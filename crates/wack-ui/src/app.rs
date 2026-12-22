@@ -76,19 +76,17 @@ const FILE_MENTION_LIMIT: usize = 20;
 /// The slash commands a Chat chat has: the app's own built-ins, including `/canvas`. Anything else
 /// goes as written.
 const CHAT_AREA_COMMANDS: [&str; 5] = ["new", "name", "copy", "compact", "canvas"];
-pub const PLAN_PLACEHOLDER: &str = "Describe the work — in Plan mode WackCode inspects and proposes a plan for your approval…";
-pub const ULTRA_PLAN_PLACEHOLDER: &str = "Describe the work — in Ultra Plan WackCode interviews you one question at a time…";
+pub const PLAN_PLACEHOLDER: &str = "Describe the work — in Plan mode WackCode drafts a living plan and research docs for your review…";
 
 /// What a new chat's empty composer says in Build: the project it will work in.
 pub fn new_chat_placeholder(project: &str) -> String {
     format!("Ask about {project}, or describe a task…")
 }
 
-/// What an empty composer says: the planning modes explain themselves.
+/// What an empty composer says: Plan mode explains itself.
 pub fn placeholder(mode: AgentMode, new_chat: bool) -> &'static str {
     match mode {
         AgentMode::Plan => PLAN_PLACEHOLDER,
-        AgentMode::UltraPlan => ULTRA_PLAN_PLACEHOLDER,
         AgentMode::Build if new_chat => NEW_CHAT_PLACEHOLDER,
         AgentMode::Build => crate::chat::FOLLOW_UP_PLACEHOLDER,
     }
@@ -3565,7 +3563,13 @@ impl AppState {
         };
         let plan = match id {
             Some(doc_id) => session.read(cx).plan_doc(doc_id).map(|doc| doc.markdown),
-            None => session.read(cx).awaiting_plan(),
+            None => session.read(cx).awaiting_plan().or_else(|| {
+                session
+                    .read(cx)
+                    .plans
+                    .resolve(None)
+                    .and_then(|folder| folder.main_doc().map(|doc| doc.content.clone()))
+            }),
         };
         let Some(plan) = plan else {
             return;
@@ -3580,12 +3584,58 @@ impl AppState {
                 .plan_doc(id.unwrap())
                 .is_some_and(|doc| doc.status == crate::conversation::ProposalStatus::AwaitingReview);
         session.update(cx, |session, cx| {
-            if on_awaiting {
+            if on_awaiting && session.awaiting_plan().is_some() {
                 session.plan_notice(notice, cx);
             } else {
                 session.set_plan_pane_notice(notice, cx);
             }
         });
+    }
+
+    /// Reveals a chat's living plan folder (`v3/plans/<chat>/<slug>/`) in Finder.
+    pub fn reveal_plan_folder(&self, plan: &str, cx: &App) {
+        let Some((_, session)) = self.chat_on_screen() else {
+            return;
+        };
+        let dir = session.read(cx).plans.plan_dir(plan);
+        let _ = std::fs::create_dir_all(&dir);
+        crate::memory_page::reveal(&dir);
+    }
+
+    /// Exports every Markdown document from a chat's living plan folder into `<project>/plans/<slug>/`.
+    pub fn export_plan_folder(&mut self, plan: &str, cx: &mut Context<Self>) {
+        let Selection::Chat(chat_id) = self.selection.clone() else {
+            return;
+        };
+        let (Some(session), Some(chat)) = (self.sessions.get(&chat_id).cloned(), self.store.chat(&chat_id)) else {
+            return;
+        };
+        let Some(project) = chat.project.as_deref().and_then(|id| self.store.project(id)).map(|project| project.path.clone()) else {
+            session.update(cx, |session, cx| {
+                session.set_plan_pane_notice("Attach a project folder before exporting the plan.".into(), cx);
+            });
+            return;
+        };
+        let Some(folder) = session.read(cx).plans.get(plan) else {
+            return;
+        };
+        let notice = match wack_core::export_plan_folder(&project, &folder) {
+            Ok(path) => format!("Exported plan folder to {}", shown_path(&path)),
+            Err(message) => message,
+        };
+        session.update(cx, |session, cx| session.set_plan_pane_notice(notice, cx));
+    }
+
+    /// Checks the active chat's living plan folder for edits made outside WackCode (e.g. after Reveal in Finder).
+    pub fn sync_active_plans_from_disk(&self, cx: &mut Context<Self>) {
+        let Some((_, session)) = self.chat_on_screen() else {
+            return;
+        };
+        let plans = session.read(cx).plans.clone();
+        cx.background_spawn(async move {
+            let _ = plans.sync_from_disk(None);
+        })
+        .detach();
     }
 
     /// Discards the plan awaiting review; the chat returns to Build.
@@ -3908,7 +3958,7 @@ impl AppState {
         self.memory_result(result, cx);
     }
 
-    /// ⇧Tab: Build → Plan → Ultra Plan → Build.
+    /// ⇧Tab: Build ↔ Plan.
     pub fn cycle_agent_mode(&mut self, cx: &mut Context<Self>) {
         if self.area() == ChatKind::Code && matches!(self.selection, Selection::Chat(_) | Selection::NewChat(_)) {
             let next = crate::composer::next_mode(self.mode_on_screen(cx).0);
@@ -3928,9 +3978,11 @@ impl AppState {
         let text = composer.read(cx).text().trim().to_string();
         let pictures = session.read(cx).attachments.clone();
         let files = session.read(cx).files.clone();
-        // Comments drafted on a canvas go with this message (`run`); alone, they send under a
-        // stand-in line, since a message needs words.
-        let comments = session.read(cx).canvases.draft_count() > 0;
+        // Comments drafted on a canvas or living plan go with this message (`run`); alone, they
+        // send under a stand-in line, since a message needs words.
+        let canvas_comments = session.read(cx).canvases.draft_count() > 0;
+        let plan_comments = session.read(cx).plans.draft_count() > 0;
+        let comments = canvas_comments || plan_comments;
         if text.is_empty() && pictures.is_empty() && files.is_empty() && !comments {
             return;
         }
@@ -3946,7 +3998,12 @@ impl AppState {
         let text = crate::attachments::compose(&text, &files);
         let mut text = text;
         if text.is_empty() && comments {
-            text = COMMENTS_ONLY.to_string();
+            text = match (plan_comments, canvas_comments) {
+                (true, true) => BOTH_COMMENTS_ONLY,
+                (true, false) => PLAN_COMMENTS_ONLY,
+                (false, _) => COMMENTS_ONLY,
+            }
+            .to_string();
         }
         let cwd = session.read(cx).cwd().to_path_buf();
         let chat_area = self.store.chat(chat).is_some_and(Chat::is_chat_area);
@@ -4371,16 +4428,17 @@ impl AppState {
                         let _ = tx.unbounded_send(event);
                     }),
                 });
-                // Snapshot canvases BEFORE `arm_drafts` turns drafted comments into sent comments,
-                // so rewinding to before this message restores the drafts back to the composer.
+                // Snapshot canvases and living plans BEFORE `arm_drafts` turns drafted comments
+                // into sent comments, so rewinding to before this message restores the drafts.
                 let user_message = matches!(job, Job::Prompt(_) | Job::Command { .. } | Job::Attached { .. });
                 if user_message {
                     setup.canvas_snapshot = session.read(cx).canvases.snapshot().ok();
+                    setup.plan_snapshot = session.read(cx).plans.snapshot().ok();
                 }
-                // Comments drafted on the chat's canvases go with the user's message: armed now,
-                // told in the note before it (`CanvasFeature`), with a picture of each element
-                // for a model that sees pictures.
+                // Comments drafted on the chat's canvases or living plan go with the user's message:
+                // armed now, told in the app note before it, with pictures of commented canvas elements.
                 let armed = if user_message {
+                    let _ = session.read(cx).plans.arm_drafts();
                     session.read(cx).canvases.arm_drafts()
                 } else {
                     Vec::new()
@@ -4620,9 +4678,10 @@ impl AppState {
         } else {
             wack_canvas::Canvases::new(self.store.canvases_folder(chat), Some(self.browser.clone()))
         };
+        let plans = wack_core::plan::Plans::new(self.store.plans_folder(chat));
         let computer = (!chat.is_chat_area()).then(|| self.computer.chat());
         let session = cx.new(|cx| {
-            let mut session = ChatSession::load(&chat.id, cwd, &path, layout, runner, commands, tasks_folder, tabs, canvases, cargo_cleaner, cx);
+            let mut session = ChatSession::load(&chat.id, cwd, &path, layout, runner, commands, tasks_folder, tabs, canvases, plans, cargo_cleaner, cx);
             if chat.is_chat_area() {
                 session.set_chat_area(cx);
             }
@@ -4689,7 +4748,7 @@ impl AppState {
                             });
                         }
                     }
-                    ChatEvent::PlanProposed => {
+                    ChatEvent::AgentStartedPlan | ChatEvent::PlanProposed => {
                         if let Some(session) = app.sessions.get(&id).cloned() {
                             session.update(cx, |session, cx| {
                                 session.change_layout(cx, |layout| {
@@ -5759,6 +5818,8 @@ fn after_run(done: bool, holding_plan: bool, steering: Vec<String>, queue: Vec<S
 
 /// What a message made of comments alone says.
 const COMMENTS_ONLY: &str = "I left comments on the canvas.";
+const PLAN_COMMENTS_ONLY: &str = "I left comments on the plan.";
+const BOTH_COMMENTS_ONLY: &str = "I left comments on the plan and canvas.";
 /// The most pictures of commented elements one message carries.
 const MOST_CROPS: usize = 6;
 
@@ -6089,23 +6150,29 @@ impl AppState {
         self.look_before_rewind(&chat, number, cx);
     }
 
-    /// The chat's file, folder, checkpoint store and canvases, for the engine to work on off the UI
-    /// thread.
-    fn rewind_parts(&self, chat: &str, cx: &App) -> Option<(PathBuf, PathBuf, wack_core::checkpoints::Checkpoints, wack_canvas::Canvases)> {
+    /// The chat's file, folder, checkpoint store, canvases and living plans, for the engine to
+    /// work on off the UI thread.
+    fn rewind_parts(&self, chat: &str, cx: &App) -> Option<(PathBuf, PathBuf, wack_core::checkpoints::Checkpoints, wack_canvas::Canvases, wack_core::plan::Plans)> {
         let listed = self.store.chat(chat)?;
         let session = self.sessions.get(chat)?.read(cx);
-        Some((session.session_path().to_path_buf(), session.cwd().to_path_buf(), self.store.checkpoints(listed), session.canvases.clone()))
+        Some((
+            session.session_path().to_path_buf(),
+            session.cwd().to_path_buf(),
+            self.store.checkpoints(listed),
+            session.canvases.clone(),
+            session.plans.clone(),
+        ))
     }
 
     /// Asks the engine what rewinding to before message `number` would find. An edit or a retry
     /// with no changed files to ask about goes straight on.
     fn look_before_rewind(&mut self, chat: &str, number: usize, cx: &mut Context<Self>) {
-        let Some((path, cwd, store, canvases)) = self.rewind_parts(chat, cx) else {
+        let Some((path, cwd, store, canvases, plans)) = self.rewind_parts(chat, cx) else {
             return;
         };
         let chat = chat.to_string();
         cx.spawn(async move |app, cx| {
-            let preview = cx.background_spawn(async move { wack_core::rewind::preview(&path, number, &store, &cwd, Some(&canvases)) }).await;
+            let preview = cx.background_spawn(async move { wack_core::rewind::preview(&path, number, &store, &cwd, Some(&canvases), Some(&plans)) }).await;
             let _ = app.update(cx, |app, cx| app.found_before_rewind(&chat, number, preview, cx));
         })
         .detach();
@@ -6198,7 +6265,7 @@ impl AppState {
         let Some(session) = self.sessions.get(chat).cloned() else {
             return;
         };
-        let Some((path, cwd, store, canvases)) = self.rewind_parts(chat, cx) else {
+        let Some((path, cwd, store, canvases, plans)) = self.rewind_parts(chat, cx) else {
             return;
         };
         let card = {
@@ -6229,7 +6296,7 @@ impl AppState {
             let result = cx
                 .background_spawn(async move {
                     let restore = restore.as_ref().map(|(checkpoint, paths)| wack_core::rewind::Restore { store: &store, cwd: &cwd, checkpoint, paths });
-                    wack_core::rewind::rewind(&path, number, restore, Some(&canvases))
+                    wack_core::rewind::rewind(&path, number, restore, Some(&canvases), Some(&plans))
                 })
                 .await;
             let _ = app.update(cx, |app, cx| app.rewound(&chat, number, purpose, result, cx));
@@ -6344,7 +6411,7 @@ impl AppState {
         let Some((chat, session)) = self.chat_on_screen() else {
             return;
         };
-        let Some((path, cwd, store, canvases)) = self.rewind_parts(&chat, cx) else {
+        let Some((path, cwd, store, canvases, plans)) = self.rewind_parts(&chat, cx) else {
             return;
         };
         if session.read(cx).running() || session.read(cx).rewinding {
@@ -6356,7 +6423,7 @@ impl AppState {
             cx.notify();
         });
         cx.spawn(async move |_, cx| {
-            let result = cx.background_spawn(async move { wack_core::rewind::undo(&path, &store, &cwd, Some(&canvases)) }).await;
+            let result = cx.background_spawn(async move { wack_core::rewind::undo(&path, &store, &cwd, Some(&canvases), Some(&plans)) }).await;
             session.update(cx, |session, cx| {
                 session.rewinding = false;
                 session.reload(cx);

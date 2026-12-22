@@ -166,7 +166,7 @@ actions!(
         TerminalEscape,
         /// ⇧Tab typed into a terminal, which goes to the shell rather than switching mode.
         TerminalBackTab,
-        /// ⇧Tab: Build → Plan → Ultra Plan → Build, for the chat on screen or the new chat.
+        /// ⇧Tab: Build ↔ Plan, for the chat on screen or the new chat.
         CycleAgentMode,
         /// The question card: the next question, or Submit on the last.
         NextQuestion,
@@ -1412,6 +1412,28 @@ pub struct ShowCanvas {
 #[action(namespace = wackcode, no_json)]
 pub struct ShowPlan {
     pub id: crate::conversation::PlanDocId,
+}
+
+/// Opens the Plan pane in the right dock directly to a specific living plan folder and document.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = wackcode, no_json)]
+pub struct ShowPlanDoc {
+    pub plan: String,
+    pub doc: String,
+}
+
+/// Reveals a living plan folder (`v3/plans/<chat>/<slug>/`) in Finder.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = wackcode, no_json)]
+pub struct RevealPlanFolder {
+    pub plan: String,
+}
+
+/// Exports a full multi-document plan folder to `<project>/plans/<slug>/`.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = wackcode, no_json)]
+pub struct ExportPlanFolder {
+    pub plan: String,
 }
 
 /// Writes a specific plan revision (from the Plan pane header) to `PLAN.md` in the project folder.

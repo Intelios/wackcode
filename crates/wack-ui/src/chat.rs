@@ -96,6 +96,8 @@ pub enum ChatEvent {
     BrowserTabsChanged(Vec<wack_browser::SavedTab>),
     /// The agent started a canvas: the Canvas pane opens for it.
     AgentStartedCanvas,
+    /// The agent created a live plan folder: the Plan pane opens beside the transcript.
+    AgentStartedPlan,
     /// A plan was submitted for review: the Plan pane opens beside the transcript.
     PlanProposed,
     /// The agent or a sub-agent opened a tab (Settings › Browser may show the pane).
@@ -282,7 +284,12 @@ pub struct ChatSession {
     /// Comments drafted on the canvases and not sent yet, by canvas: the composer's chip. Found
     /// when the canvases signal.
     pub comment_drafts: Vec<(String, usize)>,
+    /// The chat's living plans store (`v3/plans/<chat>/`), which outlives runs and the Plan pane.
+    pub plans: wack_core::plan::Plans,
+    /// Comments drafted on the living plan and not sent yet: `(plan_slug, comment)`.
+    pub plan_comment_drafts: Vec<(String, wack_core::plan::PlanComment)>,
     _canvases_watch: Task<()>,
+    _plans_watch: Task<()>,
     _tasks_watch: Task<()>,
     _agents_watch: Task<()>,
     _browser_watch: Task<()>,
@@ -390,6 +397,7 @@ impl ChatSession {
         tasks_folder: PathBuf,
         tabs: wack_browser::ChatTabs,
         canvases: wack_canvas::Canvases,
+        plans: wack_core::plan::Plans,
         cargo_cleaner: Entity<CargoCleanerState>,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -433,6 +441,8 @@ impl ChatSession {
         panes.set_browser(tabs.clone());
         let canvases_watch = watch_canvases(&canvases, cx);
         panes.set_canvases(canvases.clone());
+        let plans_watch = watch_plans(&plans, cx);
+        panes.set_live_plans(plans.clone());
         let list = ListState::new(0, ListAlignment::Top, px(800.));
         list.set_follow_mode(FollowMode::Tail);
         let mut chat = Self {
@@ -490,9 +500,12 @@ impl ChatSession {
             tabs,
             comment_drafts: canvases.drafts(),
             canvases,
+            plan_comment_drafts: plans.drafts(),
+            plans,
             canvas_faces: Default::default(),
             picture_originals: Default::default(),
             _canvases_watch: canvases_watch,
+            _plans_watch: plans_watch,
             _tasks_watch: tasks_watch,
             _agents_watch: agents_watch,
             _browser_watch: browser_watch,
@@ -674,6 +687,7 @@ impl ChatSession {
         setup.tasks = Some(self.tasks.clone());
         setup.browser = Some(self.tabs.clone());
         setup.canvases = Some(self.canvases.clone());
+        setup.plans = Some(self.plans.clone());
         // The Chat area never uses the computer, whatever it is handed.
         if !self.chat_area {
             setup.computer = self.computer.clone();
@@ -1077,6 +1091,8 @@ impl ChatSession {
         self.conversation = conversation;
         self.conversation.agents = self.agent_rows();
         self.comment_drafts = self.canvases.drafts();
+        self.plan_comment_drafts = self.plans.drafts();
+        self.panes.reload_plan(cx);
         self.canvas_faces.clear();
         self.cache = ReplyCache::default();
         self.refresh_from(0);
@@ -1407,7 +1423,8 @@ impl ChatSession {
         let field = self.composer.read(cx);
         (!self.running() && !self.rewinding && self.editing.is_none() && self.rewind_card.is_none()
             && self.queue.is_empty() && self.asking.is_none() && self.awaiting_plan().is_none()
-            && self.attachments.is_empty() && self.files.is_empty() && self.comment_drafts.is_empty()
+            && self.attachments.is_empty() && self.files.is_empty()
+            && self.comment_drafts.is_empty() && self.plan_comment_drafts.is_empty()
             && field.text().is_empty()).then(|| field.revision())
     }
 
@@ -1603,8 +1620,10 @@ impl ChatSession {
         if self.running() {
             return Err("Wait for the agent to finish first.".into());
         }
-        wack_core::discard_plan(&self.session_path)?;
+        wack_core::discard_plan(&self.session_path, Some(&self.plans))?;
         self.conversation.discard_plan();
+        self.plan_comment_drafts = self.plans.drafts();
+        self.panes.refresh_plan(false, cx);
         let plan_entries: Vec<usize> = self
             .conversation
             .entries
@@ -1862,8 +1881,21 @@ impl ChatSession {
     }
 
     fn fill_faces(&mut self, items: &mut [Item]) {
+        let live_doc_count = self
+            .conversation
+            .plan
+            .active_plan
+            .as_deref()
+            .and_then(|slug| self.plans.get(slug))
+            .or_else(|| self.plans.list().pop())
+            .map(|folder| folder.docs.len().max(1));
         for item in items {
             match item {
+                Item::Plan(card) => {
+                    if let Some(count) = live_doc_count {
+                        card.doc_count = count;
+                    }
+                }
                 Item::Canvas(card) => {
                     for board in &mut card.boards {
                         let key = (card.canvas.clone(), board.id.clone());
@@ -2010,6 +2042,62 @@ fn watch_canvases(canvases: &wack_canvas::Canvases, cx: &mut Context<ChatSession
                 }
                 chat.canvas_faces.clear();
                 chat.fill_canvas_cards(0);
+                cx.notify();
+            });
+            if kept.is_err() {
+                return;
+            }
+            cx.background_executor().timer(Duration::from_millis(100)).await;
+        }
+    })
+}
+
+/// Redraws the chat and Plan pane as the chat's living plan folder changes, and tells the app
+/// when the agent starts a new living plan so the Plan pane opens beside the transcript.
+fn watch_plans(plans: &wack_core::plan::Plans, cx: &mut Context<ChatSession>) -> Task<()> {
+    let (sender, mut receiver) = mpsc::unbounded::<wack_core::plan::PlanSignal>();
+    plans.set_observer(move |signal| {
+        let _ = sender.unbounded_send(signal);
+    });
+    cx.spawn(async move |this, cx| {
+        while let Some(first) = receiver.next().await {
+            let mut started = false;
+            let mut updated = false;
+            let mut reloaded = false;
+            let mut signal = Some(first);
+            let mut drained = 0usize;
+            while let Some(next) = signal {
+                match next {
+                    wack_core::plan::PlanSignal::Changed { created: true, .. } => {
+                        started = true;
+                        updated = true;
+                    }
+                    wack_core::plan::PlanSignal::Changed { created: false, .. } => {
+                        updated = true;
+                    }
+                    wack_core::plan::PlanSignal::Reloaded => reloaded = true,
+                    wack_core::plan::PlanSignal::ExternalEdit { .. }
+                    | wack_core::plan::PlanSignal::CommentsChanged { .. } => {}
+                }
+                drained += 1;
+                signal = if drained < MAX_EVENT_BATCH { receiver.try_recv().ok() } else { None };
+            }
+            let kept = this.update(cx, |chat, cx| {
+                if started && !reloaded {
+                    cx.emit(ChatEvent::AgentStartedPlan);
+                }
+                if reloaded {
+                    chat.panes.reload_plan(cx);
+                } else {
+                    chat.panes.refresh_plan(updated, cx);
+                }
+                chat.plan_comment_drafts = chat.plans.drafts();
+                if !chat.plan_comment_drafts.is_empty() {
+                    chat.composer.update(cx, TextField::invalidate_suggestion);
+                }
+                if updated || reloaded {
+                    chat.fill_canvas_cards(0);
+                }
                 cx.notify();
             });
             if kept.is_err() {

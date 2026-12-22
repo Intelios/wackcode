@@ -501,7 +501,7 @@ pub fn entry_items(conversation: &Conversation, index: usize, scratchpad: &Path,
             )));
         }
         Entry::Notice { text, failed } => items.push(Item::Notice { text: text.clone().into(), failed: *failed }),
-        Entry::Rewound { files, canvas } => items.push(Item::Rewound { files: *files, canvas: *canvas }),
+        Entry::Rewound { files, canvas, plan } => items.push(Item::Rewound { files: *files, canvas: *canvas, plan: *plan }),
         // A Chat chat has no background tasks or sub-agents to hear from.
         Entry::News(_) => {}
         Entry::Turn(turn) => turn_items(conversation, index, turn, scratchpad, open, now, cache, items),

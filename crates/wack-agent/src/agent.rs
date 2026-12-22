@@ -323,7 +323,7 @@ pub enum Event {
     Compacting,
     Compacted { usage: Option<Usage>, summary: Summary, tokens_before: u64, tokens_after: u64 },
     /// Append these questions to the card, replacing its submission ID. Answer with [`Control::answer`]. `wrap_up`
-    /// offers Ultra Plan's "Write the plan now".
+    /// offers Plan mode's "Finalize plan now".
     Question { id: String, questions: Vec<Question>, wrap_up: bool },
     /// No independent work remains until the user submits the card.
     QuestionWaiting,
@@ -2781,7 +2781,7 @@ mod tests {
                     _ => None,
                 });
                 if let Some((id, wrap_up)) = asked {
-                    assert!(!wrap_up, "only Ultra Plan offers to wrap up");
+                    assert!(wrap_up, "Plan mode offers Finalize plan now");
                     let picked = crate::ask::QuestionAnswer { question_id: "scope".into(), selected: vec!["Small".into()], custom: None };
                     answerer.answer(&id, Answer::Answered(vec![picked]));
                     return;
@@ -2928,11 +2928,11 @@ mod tests {
         drop(agent);
 
         // 4. Rewinding to before approval restores the awaiting-review state with no approved plan.
-        crate::session::rewind(&path, 1, None, None).unwrap();
+        crate::session::rewind(&path, 1, None, None, None).unwrap();
         let rewound = Session::open(&path).unwrap();
         assert_eq!(
             PlanState::from_value(rewound.state(PLAN_STATE).unwrap()),
-            Some(PlanState { mode: AgentMode::Plan, plan: Some(plan_text.into()), approved: None, draft: None })
+            Some(PlanState { mode: AgentMode::Plan, active_plan: None, plan: Some(plan_text.into()), approved: None, draft: None })
         );
     }
 
@@ -3004,7 +3004,7 @@ mod tests {
         assert_eq!(read_result, (format!("**Latest Submitted Plan Draft (revising in Plan mode)**\n\n{v1}"), false));
         assert_eq!(
             PlanState::from_value(agent.session().state(PLAN_STATE).unwrap()),
-            Some(PlanState { mode: AgentMode::Plan, plan: Some(v2.into()), approved: None, draft: None })
+            Some(PlanState { mode: AgentMode::Plan, active_plan: None, plan: Some(v2.into()), approved: None, draft: None })
         );
     }
 

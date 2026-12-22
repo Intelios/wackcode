@@ -7,7 +7,7 @@
 //!   becomes one note after the tool results, with a range for each call for replay.
 //! - Every outcome is an ordinary result, never an error: an invalid call, nobody to ask, and a
 //!   dismissed card each tell the model what to do instead.
-//! - In Ultra Plan the card also offers "Write the plan now". Once the user presses it, every
+//! - In Plan mode the card also offers "Finalize plan now". Once the user presses it, every
 //!   later call in the same run gets the wrap-up instruction back without a card, so an eager
 //!   model cannot keep interviewing. A run's tools are built fresh, so the next message lifts it.
 //! - The transcript marks the user's picks from the result text (`parse_answers`), so
@@ -58,12 +58,12 @@ pub enum Answer {
     Answered(Vec<QuestionAnswer>),
     /// Dismissed without answering, or the run was stopped.
     Cancelled,
-    /// Ultra Plan's "Write the plan now".
+    /// Plan mode's "Finalize plan now".
     WrapUp,
 }
 
 const CANCEL_ADVICE: &str = "Ask concisely in plain text or proceed only with a clearly stated low-risk assumption.";
-const WRAP_UP_INSTRUCTION: &str = "The user wants to stop answering questions and review the plan now. Do not call ask_user_question again this turn. Submit the complete plan with plan_mode_complete, resolving every open decision (including any you just asked about) with your recommended answer and listing those as explicit assumptions.";
+const WRAP_UP_INSTRUCTION: &str = "The user clicked Finalize plan now to stop answering questions and review the plan. Do not call ask_user_question again this turn. Update PLAN.md (with plan_edit/plan_write) to resolve every open decision using your recommended answers listed as explicit assumptions, then call plan_mode_complete alone.";
 
 fn schema() -> Value {
     json!({
@@ -242,7 +242,7 @@ fn cancelled(message: &str) -> String {
 }
 
 pub struct AskUserQuestion {
-    /// Whether Ultra Plan is on, which offers the wrap-up button.
+    /// Whether Plan mode is on, which offers the "Finalize plan now" wrap-up button.
     interviewing: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
@@ -264,7 +264,7 @@ impl Tool for AskUserQuestion {
             parallel_safe: false,
             hint: "ask the user structured multiple-choice questions when a decision is ambiguous".into(),
             guidelines: vec![
-                "Prefer wait_for_answer=false whenever you can continue useful work. In Plan and Ultra Plan keep investigating, in Build you may also make independent changes. Never act on an unresolved choice. Append new independent questions as you discover them. In Ultra Plan ask only one per call and wait before dependent follow-ups.".into(),
+                "Prefer wait_for_answer=false whenever you can continue useful work. In Plan mode keep researching or updating supporting docs; in Build you may also make independent changes. Never act on an unresolved choice. Ask 1 focused question for major product/architecture forks, or 1–3 concise independent questions together when they do not depend on each other.".into(),
                 "Answers arrive together automatically. When blocked, call wait_for_user_answer alone. Never poll, finish or submit a plan before incorporating the answers.".into(),
                 "Ask about decisions the code cannot resolve, with 2–4 options and your recommendation first. Never ask whether an agreed plan is OK.".into(),
                 "Use ask_user_question for important choices the codebase cannot answer: approach, scope, UX preferences. Each question needs 2-4 mutually exclusive options and must stand on its own, since the user may see only the question card rather than earlier text or tool output; the user can always answer with free-form text instead.".into(),

@@ -35,7 +35,6 @@ use crate::{
     tags::Tag,
     theme::Theme,
     typography::{Type, Typography},
-    ultra::UltraMark,
 };
 
 /// The card's key context: Esc cancels and ⌘↩ submits anywhere in it.
@@ -118,7 +117,7 @@ pub struct QuestionData {
     pub tab: usize,
     /// One per question. A live card's "Other" text is read from its field.
     pub drafts: Vec<Draft>,
-    /// Ultra Plan: the prism, and "Write the plan now".
+    /// Plan mode: refined prism styling and "Finalize plan now".
     pub wrap_up: bool,
     /// The "Other" field of the question on show.
     pub other: Input,
@@ -158,9 +157,9 @@ impl RenderOnce for QuestionCard {
         let draft = data.drafts.get(tab).cloned().unwrap_or_default();
         let all_answered = data.drafts.len() == count && data.drafts.iter().all(Draft::answered);
         let last = tab + 1 == count;
-        let ultra = data.wrap_up;
-        // The card's own colour: the accent, or the prism in Ultra Plan.
-        let tone = Tone::of(ultra, &theme);
+        let planning = data.wrap_up;
+        // Refined prism jazz in Plan mode; theme accent in Build mode.
+        let tone = Tone::of(planning, &theme);
         let (tone_text, wash, line) = (tone.text, tone.wash, tone.line);
         let still = cx.reduce_motion();
 
@@ -172,8 +171,8 @@ impl RenderOnce for QuestionCard {
             .gap(px(6.))
             .typography(Type::Small)
             .text_color(tone_text)
-            .when(ultra, |eyebrow| eyebrow.child(UltraMark::new("question-ultra-mark", px(10.))))
-            .child(if ultra { "Ultra Plan · Question" } else { "Question" })
+            .when(planning, |eyebrow| eyebrow.child(Icon::Brain.view(px(11.), tone_text)))
+            .child(if planning { "Plan · Question" } else { "Question" })
             .when(count > 5, |label| label.child(format!("{} of {count}", tab + 1)));
         let heading = div()
             .flex_1()
@@ -285,10 +284,10 @@ impl RenderOnce for QuestionCard {
 
         let answered = draft.answered();
         let mut actions = div().flex().items_center().justify_end().gap(px(8.));
-        if ultra {
+        if planning {
             actions = actions.child(
-                Button::new("question-wrap-up", "Write the plan now", Kind::Secondary)
-                    .tooltip("Stop the interview — the agent submits its plan using its recommended answers")
+                Button::new("question-wrap-up", "Finalize plan now", Kind::Secondary)
+                    .tooltip("Stop questioning — the agent folds its recommended answers into PLAN.md and submits for review")
                     .action(WrapUpQuestion),
             );
             actions = actions.child(div().flex_1());
@@ -297,7 +296,7 @@ impl RenderOnce for QuestionCard {
         if tab > 0 {
             actions = actions.child(Button::new("question-back", "Back", Kind::Secondary).action(PreviousQuestion));
         }
-        let primary = if ultra { Kind::Ultra } else { Kind::Primary };
+        let primary = if planning { Kind::Ultra } else { Kind::Primary };
         actions = actions.child(if last {
             Button::new("question-submit", "Submit", primary).enabled(all_answered).action(SubmitAnswers)
         } else {

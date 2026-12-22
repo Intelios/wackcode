@@ -52,7 +52,7 @@ use crate::{
         CloseModelSuggestions, RefreshCatalog, FetchModels, TickAllFetched, AddFetchedModels, CloseFetchedModels, PickModelSuggestion, ToggleFetchedModel,
         NewChat, NewChatIn, SelectDraft, CloseDraft, NewTerminal, NewTerminalWith, TogglePaneMenu, ClosePaneMenu, HideSidePanel, ToggleSidePanel, RevealProject, OpenPaneKind, NextTab, OpenEffortMenu, OpenModelMenu, OpenSettings,
         OpenSettingsSection, PinProject, PreviousTab, RecoverFresh, RemoveConnection, RemovePicture, ShowCommandOutput, ShowPicture, ShuffleBackdrop, ToggleBackdropShuffle, ToggleModelLogos, RemoveProject, ResetDockSize,
-        PickCommand, RetryFailedTurn, RetryNow, RetryWorkspaceFiles, SelectChat, Send, Stop, StopCommand, ToggleAutoRetry, MoveToBackground, ToggleTasks, ToggleTasksPane, StopTask, ShowTask, ToggleAgentsPane, ShowTeam, ToggleBrowserPane, ToggleCanvasPane, ShowCanvas, TogglePlanPane, ToggleCargoCleaner, ToggleCargoCleanerPane, CargoCleanerAddFolder, CargoCleanerAddWorkspaceProjects, CargoCleanerRemoveFolder, CargoCleanerClearFolders, CargoCleanerRescan, CargoCleanerStop, CargoCleanerRevealTarget, ShowPlan, SavePlanDoc, WriteInComposer, ShowAgent, StopAgent, ShowChanges, ToggleChanges, ToggleProject, ToggleSidebar, ToggleTerminal, TriggerProjectCommand, Unqueue,
+        PickCommand, RetryFailedTurn, RetryNow, RetryWorkspaceFiles, SelectChat, Send, Stop, StopCommand, ToggleAutoRetry, MoveToBackground, ToggleTasks, ToggleTasksPane, StopTask, ShowTask, ToggleAgentsPane, ShowTeam, ToggleBrowserPane, ToggleCanvasPane, ShowCanvas, TogglePlanPane, ToggleCargoCleaner, ToggleCargoCleanerPane, CargoCleanerAddFolder, CargoCleanerAddWorkspaceProjects, CargoCleanerRemoveFolder, CargoCleanerClearFolders, CargoCleanerRescan, CargoCleanerStop, CargoCleanerRevealTarget, ShowPlan, ShowPlanDoc, RevealPlanFolder, ExportPlanFolder, SavePlanDoc, WriteInComposer, ShowAgent, StopAgent, ShowChanges, ToggleChanges, ToggleProject, ToggleSidebar, ToggleTerminal, TriggerProjectCommand, Unqueue,
         ToggleAutoTitles, ToggleTitleModels, ChooseTitleModel, ToggleStepSummaries, ToggleSummaryModels, ChooseSummaryModel, ToggleAutocomplete, TogglePersonalization, ToggleAutocompleteModels, ChooseAutocompleteModel, RenameChat, RenameChatAt, CancelRename, ToggleProjectPicker, CloseProjectPicker, ChooseNewChatProject, OpenChatMenu, CloseChatMenu, ChatMenuPick, ChatPick, AdoptProject, DismissAdoption, OpenPromptMenu, ClosePromptMenu, CopyPrompt, EditPrompt, CancelEdit, SendEdit, RewindPrompt, RetryPrompt, CancelRewind, ToggleRewindFile, ToggleRewindFiles, ConfirmRewind, UndoRewind, ToggleModelReasoning, ToggleModelRow, ToggleModelVision, AttachPictures, AttachFiles, AttachTerminalSelection, RemoveAttachment, InsertFile, RemoveFile, SteerQueued, RemoveQueued, OpenPicture, ClosePicture, StepPicture,
         StartSuggestion, DismissSuggestion, CopySuggestion, OpenChat,
         ArchiveChat, ArchiveCurrentChat, ClearSearch, RevealScratchpadFile, DeleteAllArchived, DeleteArchivedChat, ToggleArchived, UnarchiveChat,
@@ -340,9 +340,10 @@ impl Shell {
         motion::follow_system(cx);
         crate::browser::attach(window, cx);
         crate::frames::keep_three(window);
-        let activation = cx.observe_window_activation(window, |_, window, cx| {
+        let activation = cx.observe_window_activation(window, |shell, window, cx| {
             if window.is_window_active() {
                 motion::follow_system(cx);
+                shell.with_app(cx, |app, cx| app.sync_active_plans_from_disk(cx));
             }
         });
         let last_window = crate::window_state::snapshot(window, cx);
@@ -2546,6 +2547,22 @@ impl Render for Shell {
                     shell.change_layout(cx, |layout| layout.open(PaneKind::Plan));
                     shell.with_session(cx, |session, cx| session.panes.show_plan(id, cx));
                 }))
+                .on_action(cx.listener(|shell, action: &ShowPlanDoc, _, cx| {
+                    if !shell.pane_allowed(PaneKind::Plan, cx) {
+                        return;
+                    }
+                    let (plan, doc) = (action.plan.clone(), action.doc.clone());
+                    shell.change_layout(cx, |layout| layout.open(PaneKind::Plan));
+                    shell.with_session(cx, |session, cx| session.panes.show_plan_doc(&plan, &doc, cx));
+                }))
+                .on_action(cx.listener(|shell, action: &RevealPlanFolder, _, cx| {
+                    let plan = action.plan.clone();
+                    shell.with_app(cx, |app, cx| app.reveal_plan_folder(&plan, cx));
+                }))
+                .on_action(cx.listener(|shell, action: &ExportPlanFolder, _, cx| {
+                    let plan = action.plan.clone();
+                    shell.with_app(cx, |app, cx| app.export_plan_folder(&plan, cx));
+                }))
                 .on_action(cx.listener(|shell, action: &SavePlanDoc, _, cx| {
                     let id = action.id;
                     shell.with_app(cx, |app, cx| app.save_plan_doc(Some(id), cx));
@@ -3355,6 +3372,7 @@ fn live_view(app: &AppState, window: &Window, cx: &App) -> (SidebarData, Screen,
                 pictures_refused: app.pictures_refused_for(resolved.as_ref(), app.draft_attachments.len()).map(Into::into),
                 files_refused: crate::attachments::files_problem(&app.draft_files).map(Into::into),
                 comments: None,
+                plan_comments: None,
                 sent_at: None,
                 surface: CardSurface::Solid,
                 launch: None,
@@ -3465,6 +3483,7 @@ fn live_view(app: &AppState, window: &Window, cx: &App) -> (SidebarData, Screen,
                     pictures_refused: app.pictures_refused_for(resolved.as_ref(), app.draft_attachments.len()).map(Into::into),
                     files_refused: crate::attachments::files_problem(&app.draft_files).map(Into::into),
                     comments: None,
+                    plan_comments: None,
                     sent_at: None,
                     surface: CardSurface::Solid,
                     launch: None,
@@ -3559,6 +3578,13 @@ fn live_view(app: &AppState, window: &Window, cx: &App) -> (SidebarData, Screen,
                     comments: {
                         let count: usize = state.comment_drafts.iter().map(|(_, n)| n).sum();
                         state.comment_drafts.first().map(|(canvas, _)| (count, canvas.clone()))
+                    },
+                    plan_comments: {
+                        let count = state.plan_comment_drafts.len();
+                        state
+                            .plan_comment_drafts
+                            .first()
+                            .map(|(plan, comment)| (count, plan.clone(), comment.anchor.doc.clone()))
                     },
                     sent_at: app.sent_at,
                     surface: CardSurface::Solid,

@@ -51,7 +51,7 @@ pub use cargo_cleaner::CargoCleanerConfig;
 pub use diagnostics::{DeveloperConfig, OverlayCorner, OverlayTab};
 pub use git::GitConfig;
 pub use prompts::{MAX_PROMPT_CHARS, PromptConfig, PromptGroup, PromptId};
-pub use run::{ChatParts, Job, RunEvent, RunSetup, chat_agent, discard_plan, run, save_plan};
+pub use run::{ChatParts, Job, RunEvent, RunSetup, chat_agent, discard_plan, export_plan_folder, run, save_plan};
 pub use title::AutoTitleConfig;
 pub use runner::{CommandEvent, CommandInfo, CommandSession, CommandStatus, Runner};
 pub use usage::{RunRecorder, UsageStatus, UsageWriter};
@@ -79,10 +79,13 @@ pub mod ask {
     pub use wack_agent::ask::{ASK_USER_QUESTION, WAIT_FOR_USER_ANSWER, PENDING, ANSWER_PREFIX, answer_results, Answer, MAX_ANSWER_LENGTH, Question, QuestionAnswer, QuestionOption, normalize, parse_answers};
 }
 
-/// Plan mode: the state the session saves and the names the transcript looks for.
+/// Plan mode: living plan folders, comments, state and tool names.
 pub mod plan {
     pub use wack_agent::plan::{
-        PLAN_MODE_COMPLETE, PLAN_MODE_ENTER, PLAN_STATE, PlanState, READ_PLAN, ReadablePlan, normalize_plan,
+        CommentAnchor, CommentState, EMPTY_SNAPSHOT, ExternalChanges, MAIN_DOC, MAX_DOC_CHARS, MAX_DOCS_PER_PLAN,
+        PLAN_EDIT, PLAN_MODE_COMPLETE, PLAN_MODE_ENTER, PLAN_STATE, PLAN_WRITE, PlanComment, PlanDocFile, PlanFolder,
+        PlanIndex, PlanSignal, PlanState, PlanStatus, Plans, READ_PLAN, ReadablePlan, ResolveInput, TextEdit,
+        normalize_plan,
         proposed::{Proposed, parse as parse_proposed},
     };
 }

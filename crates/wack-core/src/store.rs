@@ -1839,6 +1839,11 @@ impl Store {
         self.folder.join("canvases").join(&chat.id)
     }
 
+    /// Where a chat's living plans live (`v3/plans/<chat>/`), removed with the chat.
+    pub fn plans_folder(&self, chat: &Chat) -> PathBuf {
+        self.folder.join("plans").join(&chat.id)
+    }
+
     /// Marks a chat as just used, so it moves to the top of its project.
     pub fn touch_chat(&mut self, id: &str) -> Result<(), String> {
         if let Some(chat) = self.state.chats.iter_mut().find(|chat| chat.id == id) {
@@ -2288,6 +2293,7 @@ impl Store {
         self.save()?;
         let _ = fs::remove_dir_all(self.tasks_folder(&chat));
         let _ = fs::remove_dir_all(self.canvases_folder(&chat));
+        let _ = fs::remove_dir_all(self.plans_folder(&chat));
         let _ = fs::remove_dir_all(self.folder.join("checkpoints").join(&chat.id));
         let _ = fs::remove_dir_all(wack_agent::agents::children_folder(&self.session_path(&chat)));
         if chat.is_chat_area() {
@@ -3147,15 +3153,18 @@ mod tests {
         let mut store = Store::open(folder.path()).unwrap();
         let project = store.add_project(work.path()).unwrap();
         let choice = ModelChoice { effort: Some(Reasoning::Ultra), ..ModelChoice::default() };
-        let chat = store.create_chat(&project.id, "Plan it", choice, AgentMode::Plan, None).unwrap();
-        store.set_mode(&chat.id, AgentMode::UltraPlan).unwrap();
+        let chat = store.create_chat(&project.id, "Plan it", choice, AgentMode::Build, None).unwrap();
+        store.set_mode(&chat.id, AgentMode::Plan).unwrap();
         store.set_planning_unrestricted(true).unwrap();
 
         let store = Store::open(folder.path()).unwrap();
         let chat = store.chat(&chat.id).unwrap();
-        assert_eq!(chat.mode, AgentMode::UltraPlan);
+        assert_eq!(chat.mode, AgentMode::Plan);
         assert_eq!(chat.choice.effort, Some(Reasoning::Ultra));
         assert!(store.planning_unrestricted());
+        // Legacy "ultraplan" saved in state.json migrates cleanly to Plan.
+        let legacy_ultra: Chat = serde_json::from_str(r#"{"id":"u","project":"p","title":"t","session":"u.jsonl","created":1,"updated":1,"mode":"ultraplan"}"#).unwrap();
+        assert_eq!(legacy_ultra.mode, AgentMode::Plan);
 
         // Ultra is the top effort plus an instruction; the provider never hears the word.
         assert_eq!(Reasoning::Ultra.effort(), Some(Effort::Max));

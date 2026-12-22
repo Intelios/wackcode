@@ -142,7 +142,7 @@ async fn a_child_works_with_its_own_tools_and_its_report_comes_back() {
     assert_eq!(first.model, "helper-model");
     assert_eq!(first.messages[0].text(), "Where is the turn loop?");
     let tools: Vec<&str> = first.tools.iter().map(|tool| tool.name.as_str()).collect();
-    assert_eq!(tools, ["read"]);
+    assert_eq!(tools, ["read", "read_plan"]);
     assert!(first.system[0].text.starts_with("You are a sub-agent working inside WackCode"));
     assert!(first.system[0].text.contains("You are Explore"));
     // The parent saw the roster.

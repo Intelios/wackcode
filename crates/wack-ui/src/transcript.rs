@@ -146,9 +146,8 @@ pub enum Item {
     ChatFiles(Vec<crate::chat_transcript::ScratchFile>),
     /// The conversation was compacted here; clicking opens the summary.
     ChatTidied(crate::compaction_card::CompactionCard),
-    /// A rewind just made, which Undo takes back until anything runs. `files`: it put files
-    /// back too.
-    Rewound { files: bool, canvas: bool },
+    /// A rewind just made, which Undo takes back until anything runs.
+    Rewound { files: bool, canvas: bool, plan: bool },
 }
 
 /// An automatic retry in progress, drawn inline in the transcript so the user knows why the
@@ -840,7 +839,7 @@ pub fn item(item: &Item, previous: Option<&Item>, theme: &Theme, handlers: &Hand
                 .tag("prompt")
                 .into_any_element()
         }
-        Item::Rewound { files, canvas } => crate::rewind::rewound(*files, *canvas, theme),
+        Item::Rewound { files, canvas, plan } => crate::rewind::rewound(*files, *canvas, *plan, theme),
         Item::Work(work) => work_log(work, theme, handlers),
         Item::Earlier { key, label, open } => fold_line(key, label, *open, theme, handlers),
         Item::Commit(commit) => crate::commit::view(commit, theme, handlers),
@@ -2163,7 +2162,7 @@ fn freshen(text: &str, runs: Vec<TextRun>, accent: Hsla, strength: f32) -> Vec<T
 /// `fresh`: the block is the newest of a streaming reply, so its tail is fresh ink. `images` and
 /// `set` are the reply's resolved pictures and their distinct lightbox set, for `Pictures` blocks.
 #[allow(clippy::too_many_arguments)]
-fn block_view(
+pub(crate) fn block_view(
     block: &markdown::Block,
     key: &str,
     fresh: f32,

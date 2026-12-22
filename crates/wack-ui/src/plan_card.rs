@@ -1,10 +1,10 @@
 //! The plan card in the transcript: a compact summary & decision card that opens the full
 //! formatted plan in the Plan side pane (`PaneKind::Plan`).
 //!
-//! Only the proposal still awaiting a decision wears the hero card, halo, lit head, preview
-//! summary, and Approve / Save / Copy / Discard actions. Settled or earlier proposals (Approved,
-//! Revising, Revised, Discarded) collapse to a slim clickable reference card that opens that exact
-//! revision in the side pane. A plan from Ultra Plan wears the fixed prism and Ultra mark.
+//! Only the proposal still awaiting a decision wears the hero card, refined prism halo, lit head,
+//! preview summary, and Approve / Save / Copy / Discard actions. Settled or earlier proposals
+//! (Approved, Revising, Revised, Discarded) collapse to a slim clickable reference card that opens
+//! that exact revision in the side pane.
 
 use gpui::{BoxShadow, Hsla, SharedString, div, point, prelude::*, px};
 
@@ -18,7 +18,6 @@ use crate::{
     theme::Theme,
     tooltip::tip,
     typography::{Type, Typography},
-    ultra::UltraMark,
 };
 
 /// What Approve sends.
@@ -136,7 +135,8 @@ pub struct PlanCard {
     pub title: SharedString,
     pub excerpt: Option<SharedString>,
     pub sections: Vec<SharedString>,
-    pub ultra: bool,
+    /// Total number of Markdown docs in the plan folder (1 when only `PLAN.md`).
+    pub doc_count: usize,
     pub status: ProposalStatus,
     /// The proposal awaiting a decision.
     pub current: bool,
@@ -151,7 +151,8 @@ pub fn plan_card(card: &PlanCard, theme: &Theme) -> impl IntoElement {
         return settled_card(card, theme).into_any_element();
     }
 
-    let (tone, tone_text) = if card.ultra { (theme.ultra, theme.ultra) } else { (theme.accent, theme.accent_text) };
+    // Refined prism jazz: every finalized plan card wears the prism halo & lit head with Brain icon.
+    let (tone, tone_text) = (theme.ultra, theme.ultra);
     let line = Hsla { a: 0.48, ..tone };
     let open_id = card.id;
 
@@ -165,15 +166,14 @@ pub fn plan_card(card: &PlanCard, theme: &Theme) -> impl IntoElement {
         .bg(Hsla { a: 0.14, ..tone })
         .border_1()
         .border_color(Hsla { a: 0.3, ..tone })
-        .child(if card.ultra {
-            UltraMark::new(SharedString::from(format!("{}-mark", card.key)), px(15.)).animated(true).into_any_element()
-        } else {
-            Icon::Brain.view(px(17.), tone_text).into_any_element()
-        });
+        .child(Icon::Brain.view(px(17.), tone_text));
 
-    let mut meta_parts: Vec<String> = vec![if card.ultra { "Ultra Plan".into() } else { "Proposed plan".into() }];
+    let mut meta_parts: Vec<String> = vec!["Plan".into()];
     if card.total_versions > 1 {
         meta_parts.push(format!("v{}", card.version));
+    }
+    if card.doc_count > 1 {
+        meta_parts.push(format!("{} docs", card.doc_count));
     }
     if !card.sections.is_empty() {
         let count = card.sections.len();
@@ -291,7 +291,7 @@ pub fn plan_card(card: &PlanCard, theme: &Theme) -> impl IntoElement {
         .when(!card.sections.is_empty(), |body| body.child(chips))
         .tag("plan-open");
 
-    let primary = if card.ultra { Kind::Ultra } else { Kind::Primary };
+    let primary = Kind::Ultra;
     let footer = if card.confirming_discard {
         div()
             .flex()
@@ -372,7 +372,7 @@ pub fn plan_card(card: &PlanCard, theme: &Theme) -> impl IntoElement {
 /// Revised, Discarded). Clicking opens that exact revision in the Plan side pane.
 fn settled_card(card: &PlanCard, theme: &Theme) -> impl IntoElement {
     let open_id = card.id;
-    let (tone, tone_text) = if card.ultra { (theme.ultra, theme.ultra) } else { (theme.accent, theme.accent_text) };
+    let (tone, tone_text) = (theme.ultra, theme.ultra);
 
     let (badge_bg, badge_icon, status_label, status_colour) = match card.status {
         ProposalStatus::Approved => (
@@ -383,21 +383,13 @@ fn settled_card(card: &PlanCard, theme: &Theme) -> impl IntoElement {
         ),
         ProposalStatus::Revising => (
             Hsla { a: 0.14, ..tone },
-            if card.ultra {
-                UltraMark::new(SharedString::from(format!("{}-mark", card.key)), px(13.)).animated(false).into_any_element()
-            } else {
-                Icon::Brain.view(px(14.), tone_text).into_any_element()
-            },
+            Icon::Brain.view(px(14.), tone_text).into_any_element(),
             "Revising",
             tone_text,
         ),
         ProposalStatus::Revised => (
             theme.hover,
-            if card.ultra {
-                UltraMark::new(SharedString::from(format!("{}-mark", card.key)), px(13.)).animated(false).into_any_element()
-            } else {
-                Icon::Brain.view(px(14.), theme.text_dim).into_any_element()
-            },
+            Icon::Brain.view(px(14.), theme.text_dim).into_any_element(),
             "Revised",
             theme.text_dim,
         ),
@@ -418,10 +410,11 @@ fn settled_card(card: &PlanCard, theme: &Theme) -> impl IntoElement {
     let mut sub_parts: Vec<String> = Vec::new();
     if card.total_versions > 1 {
         sub_parts.push(format!("Plan v{}", card.version));
-    } else if card.ultra {
-        sub_parts.push("Ultra Plan".into());
     } else {
         sub_parts.push("Plan".into());
+    }
+    if card.doc_count > 1 {
+        sub_parts.push(format!("{} docs", card.doc_count));
     }
     if !card.sections.is_empty() {
         let count = card.sections.len();

@@ -1,8 +1,8 @@
 //! Answering the agent's questions on the terminal.
 //!
 //! A question prints with numbered options, one question at a time, and the next line typed is
-//! its answer: a number (`2`), several for a multi-select (`1,3`), `w` to stop an Ultra Plan
-//! interview and have the plan written, an empty line to dismiss the questions, or any other
+//! its answer: a number (`2`), several for a multi-select (`1,3`), `w` to finalize a Plan
+//! mode session now, an empty line to dismiss the questions, or any other
 //! text as a free-form answer. While a question waits, typed lines answer it rather than being
 //! sent to the agent as messages.
 
@@ -71,7 +71,7 @@ fn show(question: &Question, number: usize, total: usize, wrap_up: bool) {
         println!("  {} {} {}", paint("1", &format!("{}.", index + 1)), option.label, dim(&format!("— {}", option.description)));
     }
     let pick = if question.multi_select { "numbers separated by commas" } else { "a number" };
-    let stop = if wrap_up { ", w to have the plan written now" } else { "" };
+    let stop = if wrap_up { ", w to finalize the plan now" } else { "" };
     println!("{}", dim(&format!("Type {pick}, or your own answer{stop}. An empty line dismisses the question.")));
 }
 

@@ -147,7 +147,7 @@ fn mark(label: &str) -> Option<Icon> {
         "Web Fetch" => Icon::Link,
         "Web Search" => Icon::Search,
         "Cargo Cleaner" => Icon::Cargo,
-        "Remove Plan / Ultra Plan read-only restrictions" => Icon::Lock,
+        "Remove Plan mode read-only restrictions" => Icon::Lock,
         "WackCode as co-author" => Icon::Commit,
         "Record TokenTrail usage" => Icon::Plug,
         "Let the agent use your Mac’s apps" => Icon::Cursor,

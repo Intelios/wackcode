@@ -154,7 +154,7 @@ pub fn icon(id: PromptId) -> Icon {
         PromptId::Code => Icon::Spark,
         PromptId::Chat => Icon::Comment,
         PromptId::Plan => Icon::Brain,
-        PromptId::UltraPlan | PromptId::Ultra => Icon::Spark,
+        PromptId::Ultra => Icon::Spark,
         PromptId::Compaction => Icon::Archive,
         PromptId::Subagent => Icon::Duck,
         PromptId::Team => Icon::Duck,
@@ -168,7 +168,6 @@ fn row_tag(id: PromptId) -> &'static str {
         PromptId::Code => "prompt-row-code",
         PromptId::Chat => "prompt-row-chat",
         PromptId::Plan => "prompt-row-plan",
-        PromptId::UltraPlan => "prompt-row-ultra-plan",
         PromptId::Ultra => "prompt-row-ultra",
         PromptId::Compaction => "prompt-row-compaction",
         PromptId::Subagent => "prompt-row-subagent",
@@ -205,7 +204,8 @@ fn alpha(colour: Hsla, a: f32) -> Hsla {
     Hsla { a: (colour.a * a).clamp(0., 1.), ..colour }
 }
 
-/// The round mark at the left of a prompt row or head: Ultra's wildcard in the prism, or an icon.
+/// The round mark at the left of a prompt row or head: Ultra's wildcard in the prism for Ultra
+/// reasoning, Brain in the refined prism for Plan mode, or an accent icon for the rest.
 fn prompt_mark(id: PromptId, element_id: &'static str, theme: &Theme) -> gpui::Div {
     if id.is_ultra() {
         div()
@@ -219,6 +219,18 @@ fn prompt_mark(id: PromptId, element_id: &'static str, theme: &Theme) -> gpui::D
             .border_1()
             .border_color(alpha(theme.ultra, 0.34))
             .child(UltraMark::new(element_id, px(14.)))
+    } else if id == PromptId::Plan {
+        div()
+            .flex_none()
+            .size(px(30.))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(alpha(theme.ultra, 0.14))
+            .border_1()
+            .border_color(alpha(theme.ultra, 0.34))
+            .child(Icon::Brain.view(px(14.), theme.ultra))
     } else {
         div()
             .flex_none()
@@ -236,7 +248,8 @@ fn prompt_mark(id: PromptId, element_id: &'static str, theme: &Theme) -> gpui::D
 
 /// The `Default` or `Customised` pill beside a prompt's title.
 fn status_badge(id: PromptId, customised: bool, theme: &Theme) -> gpui::Div {
-    let (bg, border, ink, label) = match (customised, id.is_ultra()) {
+    let prism = id.is_ultra() || id == PromptId::Plan;
+    let (bg, border, ink, label) = match (customised, prism) {
         (false, _) => (theme.hover, None, theme.text_dim, "Default"),
         (true, true) => (alpha(theme.ultra, 0.16), Some(alpha(theme.ultra, 0.36)), theme.ultra, "Customised"),
         (true, false) => (theme.accent_wash, Some(theme.accent_line), theme.accent_text, "Customised"),
@@ -298,7 +311,7 @@ pub fn page(data: PromptsData, theme: &Theme) -> AnyElement {
                         .min_w_0()
                         .typography(Type::Small)
                         .text_color(theme.text_soft)
-                        .child("Planning read-only restrictions are off in Settings › Tools. WackCode adds current access guidance after the Plan and Ultra Plan prompts; plan review and approval still apply."),
+                        .child("Planning read-only restrictions are off in Settings › Tools. WackCode adds current access guidance after the Plan mode prompt; plan review and approval still apply."),
                 )
                 .tag("prompts-unrestricted-note"),
         );
@@ -360,7 +373,6 @@ fn prompt_row(id: PromptId, config: &PromptConfig, theme: &Theme) -> impl IntoEl
     let chars = effective.chars().count();
     let lines = effective.lines().count().max(1);
     let mark_id = match id {
-        PromptId::UltraPlan => "prompt-mark-ultra-plan",
         PromptId::Ultra => "prompt-mark-ultra",
         _ => "prompt-mark",
     };
@@ -455,7 +467,7 @@ fn editor_page(editor: &PromptEditorData, theme: &Theme) -> impl IntoElement {
         theme.danger
     } else if fill >= 0.9 {
         theme.warning
-    } else if id.is_ultra() {
+    } else if id.is_ultra() || id == PromptId::Plan {
         theme.ultra
     } else {
         theme.accent_text

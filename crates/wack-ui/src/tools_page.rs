@@ -1,5 +1,5 @@
-//! Settings › Tools: what the agent's tools may do. The Planning card has version 2's "Remove Plan /
-//! Ultra Plan read-only restrictions", which asks inside the card before it turns on: it lets a
+//! Settings › Tools: what the agent's tools may do. The Planning card has "Remove Plan mode
+//! read-only restrictions", which asks inside the card before it turns on: it lets a
 //! planning run change things. Turning it off needs no asking. The Web card switches Web Fetch.
 
 use gpui::{div, prelude::*, px};
@@ -19,7 +19,7 @@ use crate::{
 
 #[derive(Clone, Debug, Default)]
 pub struct ToolsData {
-    /// Plan and Ultra Plan may use every tool.
+    /// Plan mode may use every tool.
     pub unrestricted_planning: bool,
     /// Turning it on is waiting for the user to confirm.
     pub confirming: bool,
@@ -104,8 +104,8 @@ pub fn page(data: ToolsData, theme: &Theme) -> impl IntoElement {
             card(Some("Planning"), None, None, theme)
                 .child(
                     row(
-                        "Remove Plan / Ultra Plan read-only restrictions",
-                        Some("Both planning modes can use all enabled tools, including tools that change connected services. The interview, plan review and approval before implementation still apply."),
+                        "Remove Plan mode read-only restrictions",
+                        Some("Plan mode can use all enabled tools, including tools that change files or connected services. The living brief, plan review, and approval before implementation still apply."),
                     )
                     .control(control)
                     .view(theme),

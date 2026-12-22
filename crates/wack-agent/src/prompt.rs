@@ -387,7 +387,6 @@ pub struct PromptOverrides {
     pub code: Option<String>,
     pub chat: Option<String>,
     pub plan: Option<String>,
-    pub ultra_plan: Option<String>,
     pub ultra: Option<String>,
     pub compaction: Option<String>,
     pub subagent: Option<String>,
@@ -667,17 +666,15 @@ mod tests {
 
     #[test]
     fn the_planning_prompts_name_nothing_that_version_3_dropped() {
-        // The planning texts are version 2's, less what version 3 leaves out.
         use crate::plan::{Contract, prompt};
         let texts = [
             prompt::contract(Contract::Plan),
-            prompt::contract(Contract::UltraPlan),
             prompt::contract(Contract::Normal),
             prompt::UNRESTRICTED_ACCESS.to_string(),
             ULTRA_PROMPT.to_string(),
         ];
         for text in texts {
-            for gone in ["package", "sub-agent", "Sub-agent", "MCP", "browser", "computer", "checkpoint"] {
+            for gone in ["Ultra Plan", "ultraplan", "pi-plan-mode"] {
                 assert!(!text.contains(gone), "a planning prompt still mentions {gone}");
             }
         }

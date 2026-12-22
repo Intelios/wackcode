@@ -55,7 +55,7 @@ pub struct RunSetup {
     pub settings: Settings,
     /// Settings › Prompts: the user's overrides for the built-in system prompts.
     pub prompts: PromptOverrides,
-    /// Build, Plan or Ultra Plan, as the chat has it now.
+    /// Build or Plan, as the chat has it now.
     pub mode: AgentMode,
     /// Settings › Tools: planning may change things.
     pub unrestricted_planning: bool,
@@ -88,6 +88,8 @@ pub struct RunSetup {
     /// The chat's canvases, which outlive the run. `None` offers no canvas tools; the app hands
     /// the chat's own.
     pub canvases: Option<wack_canvas::Canvases>,
+    /// The chat's living plan folders (`v3/plans/<chat>/`), which outlive the run.
+    pub plans: Option<wack_agent::plan::Plans>,
     /// The chat's computer use (Settings › Computer use), which outlives the run: its grants
     /// and its access card. `None` offers no computer tools; the app hands a Code chat its own,
     /// and the Chat area and `wack run` never get one.
@@ -107,6 +109,9 @@ pub struct RunSetup {
     /// draft comments into sent comments). `None` takes one when the run starts if `canvases` is
     /// set.
     pub canvas_snapshot: Option<String>,
+    /// A plan snapshot already captured before the message (before `arm_drafts` turned draft plan
+    /// comments into sent comments). `None` takes one when the run starts if `plans` is set.
+    pub plan_snapshot: Option<String>,
 }
 
 pub enum Job {
@@ -225,12 +230,14 @@ impl Store {
             agents: self.agents_setup(children, crew, &chat.id, &cwd, wack_agent::Agents::new()),
             browser: None,
             canvases: None,
+            plans: Some(wack_agent::plan::Plans::new(self.plans_folder(chat))),
             computer: None,
             run_command: if projectless { None } else { chat.project.as_deref().and_then(|id| self.project(id)).and_then(|project| project.command(crate::store::CommandKind::Run)).map(str::to_string) },
             commands: None,
             projectless,
             checkpoints: Some(self.checkpoints(chat)),
             canvas_snapshot: None,
+            plan_snapshot: None,
         })
     }
 
@@ -278,12 +285,14 @@ impl Store {
             agents: None,
             browser: None,
             canvases: None,
+            plans: None,
             computer: None,
             run_command: None,
             commands: None,
             projectless: false,
             checkpoints: Some(self.checkpoints(chat)),
             canvas_snapshot: None,
+            plan_snapshot: None,
         })
     }
 }
@@ -412,9 +421,20 @@ pub async fn run(
         let canvases = setup.canvases.clone()?;
         tokio::task::spawn_blocking(move || canvases.snapshot()).await.ok()?.ok()
     };
-    let (mcp, tree, canvas_snap) = tokio::join!(servers, snapshot, canvas_snapshot);
-    if (tree.is_some() || canvas_snap.is_some())
-        && let Err(message) = session.checkpoint(tree.as_deref(), canvas_snap.as_deref())
+    let pre_plan = if user_message { setup.plan_snapshot.take() } else { None };
+    let plan_snapshot = async {
+        if !user_message {
+            return None;
+        }
+        if pre_plan.is_some() {
+            return pre_plan;
+        }
+        let plans = setup.plans.clone()?;
+        tokio::task::spawn_blocking(move || plans.snapshot()).await.ok()?.ok()
+    };
+    let (mcp, tree, canvas_snap, plan_snap) = tokio::join!(servers, snapshot, canvas_snapshot, plan_snapshot);
+    if (tree.is_some() || canvas_snap.is_some() || plan_snap.is_some())
+        && let Err(message) = session.checkpoint(tree.as_deref(), canvas_snap.as_deref(), plan_snap.as_deref())
     {
         return finished(Err(message), None);
     }
@@ -457,6 +477,9 @@ pub async fn run(
     let mut kit = Kit::new(&session, Some(setup.mode), setup.unrestricted_planning, setup.memory)
         .with_prompts(&setup.prompts)
         .with_skills(&catalog);
+    if let Some(plans) = setup.plans {
+        kit = kit.with_plans(plans);
+    }
     if let Some(tasks) = setup.tasks {
         kit = kit.with_tasks(&session, tasks);
     }
@@ -570,9 +593,14 @@ async fn drive(mut agent: Agent, job: Job, control: Control, events: Arc<dyn Fn(
 /// Abandons the plan awaiting review (and any in-revision draft) and returns the chat's session
 /// to Build, keeping any previously approved plan intact. Call it only while the chat is idle: a
 /// run owns the session file while it works.
-pub fn discard_plan(session_path: &Path) -> Result<(), String> {
+pub fn discard_plan(session_path: &Path, plans: Option<&wack_agent::plan::Plans>) -> Result<(), String> {
     let mut session = Session::open(session_path)?;
     let mut state = session.state(PLAN_STATE).and_then(PlanState::from_value).unwrap_or_default();
+    if let Some(plans) = plans
+        && let Some(folder) = plans.resolve(state.active_plan.as_deref())
+    {
+        let _ = plans.set_status(&folder.index.id, wack_agent::plan::PlanStatus::Discarded);
+    }
     state.mode = AgentMode::Build;
     state.plan = None;
     state.draft = None;
@@ -586,8 +614,27 @@ pub fn save_plan(project: &Path, plan: &str) -> Result<PathBuf, String> {
     if path.exists() {
         return Err("PLAN.md already exists in this project. Rename or remove it first.".to_string());
     }
-    std::fs::write(&path, format!("{plan}\n")).map_err(|error| format!("Could not write PLAN.md: {error}"))?;
+    std::fs::write(&path, format!("{}\n", plan.trim_end())).map_err(|error| format!("Could not write PLAN.md: {error}"))?;
     Ok(path)
+}
+
+/// Exports a full multi-document plan folder to `<project>/plans/<slug>/`, preserving relative
+/// links across `PLAN.md` and supporting documents. Never overwrites an existing folder.
+pub fn export_plan_folder(project: &Path, plan: &wack_agent::plan::PlanFolder) -> Result<PathBuf, String> {
+    let dest = project.join("plans").join(&plan.index.id);
+    if dest.exists() {
+        return Err(format!("plans/{} already exists in this project. Rename or remove it first.", plan.index.id));
+    }
+    std::fs::create_dir_all(&dest).map_err(|error| format!("Could not create export folder: {error}"))?;
+    for doc in &plan.docs {
+        let valid = wack_agent::plan::store::validate_doc_path(&doc.path)?;
+        let target = dest.join(&valid);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| format!("Could not create export subfolder: {error}"))?;
+        }
+        std::fs::write(&target, &doc.content).map_err(|error| format!("Could not write {}: {error}", doc.path))?;
+    }
+    Ok(dest)
 }
 
 #[cfg(test)]
@@ -637,12 +684,14 @@ mod tests {
             agents: None,
             browser: None,
             canvases: None,
+            plans: None,
             computer: None,
             run_command: None,
             commands: None,
             projectless: false,
             checkpoints: None,
             canvas_snapshot: None,
+            plan_snapshot: None,
         }
     }
 
@@ -831,14 +880,14 @@ mod tests {
         assert_eq!(provider.requests().len(), 1);
         let names: Vec<String> = provider.requests()[0].tools.iter().map(|tool| tool.name.clone()).collect();
         // The picture tools are deferred, so tool_search closes the list.
-        assert_eq!(names[10..], ["ask_user_question", "wait_for_user_answer", "todo", "plan_mode_enter", "plan_mode_complete", "read_plan", "suggest_task", "tool_search"]);
+        assert_eq!(names[10..], ["ask_user_question", "wait_for_user_answer", "todo", "plan_mode_enter", "plan_write", "plan_edit", "plan_mode_complete", "read_plan", "suggest_task", "tool_search"]);
         assert!(!names.iter().any(|name| name == "read_image"));
 
         let saved = save_plan(folder.path(), waiting.plan.as_deref().unwrap()).unwrap();
         assert_eq!(std::fs::read_to_string(&saved).unwrap(), "# Fix\n\n1. Do it\n");
         assert!(save_plan(folder.path(), "again").unwrap_err().contains("already exists"));
 
-        discard_plan(&session_path).unwrap();
+        discard_plan(&session_path, None).unwrap();
         let last = history(&session_path).unwrap().into_iter().rev().find_map(|entry| match entry {
             HistoryEntry::State { key, value } if key == PLAN_STATE => PlanState::from_value(&value),
             _ => None,
@@ -861,14 +910,14 @@ mod tests {
         let mut s3 = setup(provider.clone(), folder.path());
         s3.mode = AgentMode::Plan;
         run(s3, Job::Prompt("Plan 2".into()), Control::new(), sink).await;
-        discard_plan(&session_path).unwrap();
+        discard_plan(&session_path, None).unwrap();
         let last = history(&session_path).unwrap().into_iter().rev().find_map(|entry| match entry {
             HistoryEntry::State { key, value } if key == PLAN_STATE => PlanState::from_value(&value),
             _ => None,
         });
         assert_eq!(
             last,
-            Some(PlanState { mode: AgentMode::Build, plan: None, approved: Some("# Plan 1\n\nStep 1".into()), draft: None })
+            Some(PlanState { mode: AgentMode::Build, active_plan: None, plan: None, approved: Some("# Plan 1\n\nStep 1".into()), draft: None })
         );
 
         // With Web Fetch on, the tool waits behind tool_search, after everything always loaded.
@@ -1143,7 +1192,7 @@ mod tests {
         assert!(req.system[2].text.contains("Workspace rule."));
         assert!(req.system[3].text.starts_with("# Skills"));
         assert_eq!(req.system.last().unwrap().text, "Custom ultra instruction.");
-        assert_eq!(req.messages[0].text(), "[WACKCODE PLAN MODE CONTRACT v1: PLAN]\nCustom plan contract.");
+        assert_eq!(req.messages[0].text(), "[WACKCODE PLAN MODE CONTRACT v2: PLAN]\nCustom plan contract.");
 
         let area_chat = store.create_area_chat("Hello", choice).unwrap();
         let mut chat_setup = store.run_setup(&area_chat).unwrap();

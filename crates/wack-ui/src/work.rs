@@ -218,7 +218,7 @@ pub fn entry_items(
                 )));
             }
             Entry::Notice { text, failed } => items.push(Item::Notice { text: text.clone().into(), failed: *failed }),
-            Entry::Rewound { files, canvas } => items.push(Item::Rewound { files: *files, canvas: *canvas }),
+            Entry::Rewound { files, canvas, plan } => items.push(Item::Rewound { files: *files, canvas: *canvas, plan: *plan }),
             Entry::News(news) => {
                 let mut row = news_row(news, &format!("news-{index}"));
                 row.open = row.detail.is_some() && open.contains(row.key.as_ref());
@@ -290,7 +290,7 @@ pub fn entry_items(
                         title: summary.title,
                         excerpt: summary.excerpt,
                         sections: summary.sections,
-                        ultra: proposal.ultra,
+                        doc_count: 1,
                         status: proposal.status,
                         current,
                         confirming_discard: current && conversation.plan_view.confirming_discard,
@@ -2248,17 +2248,36 @@ pub fn tool_row(tool: &ToolStep, cwd: &Path, live: bool) -> WorkRow {
             )
         }
         wack_core::todo::TODO => ("Todo", Target::Words(todo_words(input.as_ref()).into()), None, None),
-        wack_core::plan::PLAN_MODE_ENTER => {
-            let ultra = input.as_ref().and_then(|input| input.get("mode")).and_then(Value::as_str) == Some("ultraplan");
-            ("Plan", Target::Words(if ultra { "switched to Ultra Plan" } else { "switched to Plan mode" }.into()), None, None)
+        wack_core::plan::PLAN_WRITE => {
+            let doc = text_field(input, "path").unwrap_or(wack_core::plan::MAIN_DOC);
+            let verb = if ok.is_some_and(|text| text.starts_with("Created")) { "Drafted" } else { "Updated" };
+            let detail = text_field(input, "content").map(|text| Detail::Markdown(Rc::new(markdown::parse(text))));
+            (verb, Target::Code(doc.to_string().into()), None, detail)
         }
+        wack_core::plan::PLAN_EDIT => {
+            let doc = text_field(input, "path").unwrap_or(wack_core::plan::MAIN_DOC);
+            let old = text_field(input, "old_text").unwrap_or("");
+            let new = text_field(input, "new_text").unwrap_or("");
+            let lines = if old.is_empty() && new.is_empty() { Vec::new() } else { line_diff(old, new) };
+            let added = lines.iter().filter(|line| line.kind == LineKind::Added).count();
+            let removed = lines.iter().filter(|line| line.kind == LineKind::Removed).count();
+            (
+                "Edited",
+                Target::Code(doc.to_string().into()),
+                None,
+                (!lines.is_empty()).then(|| Detail::Diff(Diff { path: doc.to_string().into(), lines: cap(lines), added, removed })),
+            )
+        }
+        wack_core::plan::PLAN_MODE_ENTER => ("Plan", Target::Words("switched to Plan mode".into()), None, None),
         wack_core::plan::PLAN_MODE_COMPLETE => ("Plan", Target::Words("submitted for review".into()), None, None),
-        wack_core::plan::READ_PLAN => (
-            "Read",
-            Target::Words("the plan".into()),
-            None,
-            ok.map(|text| Detail::Markdown(Rc::new(markdown::parse(text)))),
-        ),
+        wack_core::plan::READ_PLAN => {
+            let doc = text_field(input, "doc").map(str::trim).filter(|s| !s.is_empty());
+            let target = match doc {
+                Some(doc) => Target::Code(doc.to_string().into()),
+                None => Target::Words("the plan".into()),
+            };
+            ("Read", target, None, ok.map(|text| Detail::Markdown(Rc::new(markdown::parse(text)))))
+        }
         wack_core::memory::MEMORY_SAVE => (
             if text_field(input, "name").is_some_and(|name| !name.trim().is_empty()) { "Updated memory" } else { "Saved memory" },
             Target::Words(text_field(input, "title").unwrap_or("").into()),
@@ -2371,6 +2390,14 @@ fn call_writing_words(tool: &ToolStep, cwd: &Path) -> (&'static str, Target) {
     let file = writing.and_then(|writing| writing.path());
     let words = |text: &str| Target::Words(text.to_string().into());
     match tool.name.as_str() {
+        wack_core::plan::PLAN_WRITE => match file {
+            Some(doc) => ("Drafting", Target::Code(doc.into())),
+            None => ("Drafting", words("the plan")),
+        },
+        wack_core::plan::PLAN_EDIT => match file {
+            Some(doc) => ("Updating", Target::Code(doc.into())),
+            None => ("Updating", words("the plan")),
+        },
         wack_core::plan::PLAN_MODE_COMPLETE => ("Writing", words("the plan")),
         wack_core::plan::READ_PLAN => ("Reading", words("the plan")),
         "write" => match file {
@@ -4417,7 +4444,6 @@ mod tests {
         if let Some(Entry::Turn(turn)) = conversation.entries.last_mut() {
             turn.proposal = Some(crate::conversation::Proposal {
                 text: "1. Do it".into(),
-                ultra: false,
                 status: crate::conversation::ProposalStatus::AwaitingReview,
             });
         }

@@ -229,6 +229,7 @@ pub fn composer_empty(roomy: bool) -> ComposerData {
         files_refused: None,
         sent_at: None,
         comments: None,
+        plan_comments: None,
         surface: CardSurface::Solid,
         launch: None,
     }
@@ -827,7 +828,7 @@ fn two_turns_conversation(conversation: &mut Conversation) {
 /// Two turns, then a rewind to before the second message: its row offers Undo.
 pub fn rewound_turns() -> Vec<Item> {
     let mut items = finished_turn();
-    items.push(Item::Rewound { files: true, canvas: true });
+    items.push(Item::Rewound { files: true, canvas: true, plan: true });
     items
 }
 
@@ -851,6 +852,8 @@ pub fn rewind_card(purpose: crate::rewind::Purpose, changes: bool) -> crate::rew
         problem: None,
         canvas_checkpoint: changes.then(|| "b".repeat(32)),
         canvas_changed: changes,
+        plan_checkpoint: changes.then(|| "c".repeat(32)),
+        plan_changed: changes,
     });
     card.ticked.remove("notes/decoder.md");
     card
@@ -1485,8 +1488,8 @@ pub fn accumulated_questions() -> crate::question::QuestionData {
     data
 }
 
-/// The question card, first question answered with a preset, as Plan or Ultra Plan shows it.
-pub fn question(ultra: bool) -> crate::question::QuestionData {
+/// The question card, first question answered with a preset, in Plan mode.
+pub fn question(wrap_up: bool) -> crate::question::QuestionData {
     let questions = questions();
     let drafts = vec![
         crate::question::Draft { selected: vec!["Beside the chat (Recommended)".into()], custom: String::new() },
@@ -1496,7 +1499,7 @@ pub fn question(ultra: bool) -> crate::question::QuestionData {
         questions,
         tab: 0,
         drafts,
-        wrap_up: ultra,
+        wrap_up,
         other: drawn(None, "Other — type a custom answer"),
         focus: None,
         nods: 0,
@@ -1563,15 +1566,15 @@ pub fn write_draft(path: &Path, text: &str) -> Result<(), String> {
 
 /// A planning turn that ended with a proposal awaiting review, returning both transcript items
 /// and the chat's plan documents for the Plan side pane.
-pub fn plan_turn_with_docs(ultra: bool, confirming_discard: bool) -> (Vec<Item>, Vec<crate::conversation::PlanDoc>) {
+pub fn plan_turn_with_docs(confirming_discard: bool) -> (Vec<Item>, Vec<crate::conversation::PlanDoc>) {
     let mut conversation = Conversation::default();
     let now = START + 60_000;
-    let mode = if ultra { "ultraplan" } else { "plan" };
     conversation.send("Plan how drafts should survive a crash.", now - 40_000);
     call(&mut conversation, "read-p", "read", json!({ "path": "crates/wack-ui/src/chat.rs" }), Some(&"x\n".repeat(390)), now - 35_000);
     call(&mut conversation, "grep-p", "grep", json!({ "pattern": "set_text" }), Some(&"x\n".repeat(12)), now - 30_000);
+    call(&mut conversation, "write-p", "plan_write", json!({ "path": "PLAN.md", "content": PLAN }), Some("Created PLAN.md in plan keep-drafts-across-a-crash."), now - 12_000);
     call(&mut conversation, "plan-p", "plan_mode_complete", json!({ "plan": PLAN }), Some("Plan submitted for review."), now - 2_000);
-    conversation.apply(&Event::State { key: "plan".into(), value: json!({ "mode": mode, "plan": PLAN }) }, now - 1_000);
+    conversation.apply(&Event::State { key: "plan".into(), value: json!({ "mode": "plan", "plan": PLAN }) }, now - 1_000);
     conversation.finish(&Ok(Outcome::Done), now);
     conversation.plan_view.confirming_discard = confirming_discard;
     let docs = conversation.plans();
@@ -1579,8 +1582,175 @@ pub fn plan_turn_with_docs(ultra: bool, confirming_discard: bool) -> (Vec<Item>,
 }
 
 /// A planning turn that ended with a proposal awaiting review.
-pub fn plan_turn(ultra: bool, confirming_discard: bool) -> Vec<Item> {
-    plan_turn_with_docs(ultra, confirming_discard).0
+pub fn plan_turn(confirming_discard: bool) -> Vec<Item> {
+    plan_turn_with_docs(confirming_discard).0
+}
+
+const LIVE_PLAN_MD: &str = r#"# Keep drafts across a crash
+
+Persist unsent composer text atomically under `v3/drafts/` so an unexpected quit never loses work in progress. See [research notes](./research.md) and [known limitations](./limitations.md) for codebase audit findings.
+
+## Storage & Lifecycle
+
+| Phase | Target | Debounce | Guarantee |
+|:---|:---|---:|:---|
+| Typing pause | `v3/drafts/<chat>.txt` | 500 ms | Atomic rename |
+| New-chat draft | `v3/drafts/new-<id>.txt` | 500 ms | Mode `0600` |
+| Reopen chat | `ChatSession::load` | 0 ms | Restores cursor |
+| Send or clear | Unlink draft file | 0 ms | Idempotent |
+
+## Implementation Steps
+
+1. **Atomic writer.** Write to `<chat>.txt.tmp` with mode `0600` and rename into place so a crash mid-write never corrupts an older draft.
+2. **Debounce in `ChatSession`.** Schedule a background write 500 ms after the last edit, cancelling pending timers when new keys arrive or on send.
+3. **Restore on load.** Read any saved draft before focusing the composer; remove the file once the message is sent or emptied.
+
+## Verification
+
+- [x] Confirm `v3/` isolation and `0600` file permissions
+- [ ] Unit tests with `tempfile` for write, restore, empty-clear, and crash-safe overwrite
+- [ ] Gallery scene verifying restored draft state across light and dark themes"#;
+
+const LIVE_RESEARCH_MD: &str = r#"# Codebase Research — Draft Persistence
+
+## Existing State Hooks
+
+- `crates/wack-ui/src/chat.rs`: `ChatSession::load` constructs `TextField` and restores session history.
+- `crates/wack-core/src/store.rs`: `Store::delete_chat` removes per-chat folders (`tasks`, `checkpoints`, `canvases`, `plans`).
+
+## Atomic Write Pattern
+
+`wack-core` already uses temp-file + `rename` with `0o600` permissions in `store.rs` and `plan/store.rs`, so drafts can reuse the same helper without adding crates."#;
+
+const LIVE_LIMITATIONS_MD: &str = r#"# Known Limitations & Edge Cases
+
+- **Attachments:** Only plain composer text is persisted; unsent image attachments stay in memory.
+- **Multiple windows:** WackCode is single-window, guarded by `v3/app.lock`, so concurrent draft writers do not occur.
+- **Disk full:** Write errors fail quietly into a transient notice without blocking typing."#;
+
+/// Builds a deterministic live `Plans` fixture directory populated with `PLAN.md`, `research.md`,
+/// and `limitations.md` plus inline comments (Resolved, Sent, and Draft) for gallery scenes.
+fn build_live_plan_store(tag: &str, status: wack_core::plan::PlanStatus, with_comments: bool) -> (wack_core::plan::Plans, String) {
+    let dir = std::env::temp_dir().join(format!("wackcode-gallery-plan-{tag}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let plans = wack_core::plan::Plans::new(dir);
+    let outcome = plans
+        .write_doc(None, Some(wack_core::plan::MAIN_DOC), Some("Keep drafts across a crash"), LIVE_PLAN_MD, true, &[])
+        .expect("write PLAN.md fixture");
+    let slug = outcome.plan_id;
+    let _ = plans.write_doc(Some(&slug), Some("research.md"), None, LIVE_RESEARCH_MD, false, &[]);
+    let _ = plans.write_doc(Some(&slug), Some("limitations.md"), None, LIVE_LIMITATIONS_MD, false, &[]);
+
+    if with_comments {
+        use wack_core::plan::{CommentAnchor, ResolveInput};
+        // p1: Resolved comment (with agent reply)
+        if let Ok(c1) = plans.add_comment(
+            &slug,
+            CommentAnchor {
+                doc: "PLAN.md".into(),
+                section: Some("Keep drafts across a crash".into()),
+                block_index: 1,
+                excerpt: "Persist unsent composer text atomically under v3/drafts/".into(),
+            },
+            "Also cover new-chat drafts under v3/drafts/new-<id>.txt.",
+        ) {
+            let _ = plans.arm_drafts();
+            let _ = plans.edit_doc(
+                Some(&slug),
+                Some("PLAN.md"),
+                &[],
+                None,
+                false,
+                &[ResolveInput {
+                    id: c1.id,
+                    reply: Some("Added new-chat draft naming to Storage & Lifecycle.".into()),
+                }],
+            );
+        }
+        // p2: Sent comment (waiting on the agent)
+        let _ = plans.add_comment(
+            &slug,
+            CommentAnchor {
+                doc: "PLAN.md".into(),
+                section: Some("Storage & Lifecycle".into()),
+                block_index: 2,
+                excerpt: "Storage & Lifecycle".into(),
+            },
+            "Should we bump the debounce to 750 ms on slow external drives?",
+        );
+        let _ = plans.arm_drafts();
+        // p3 & p4: Draft comments (ready to send from the composer chip)
+        let _ = plans.add_comment(
+            &slug,
+            CommentAnchor {
+                doc: "PLAN.md".into(),
+                section: Some("Storage & Lifecycle".into()),
+                block_index: 3,
+                excerpt: "Typing pause".into(),
+            },
+            "Flush immediately on graceful quit (⌘Q) so the last 500 ms never drops.",
+        );
+        let _ = plans.add_comment(
+            &slug,
+            CommentAnchor {
+                doc: "research.md".into(),
+                section: Some("Existing State Hooks".into()),
+                block_index: 2,
+                excerpt: "Store::delete_chat removes per-chat folders".into(),
+            },
+            "Double-check that archiving a chat preserves its draft if reopened.",
+        );
+    }
+
+    let _ = plans.set_status(&slug, status);
+    (plans, slug)
+}
+
+/// An in-progress Plan Mode 2.0 conversation with a living multi-doc plan and inline comments.
+pub fn live_plan_drafting() -> (Vec<Item>, wack_core::plan::Plans, String) {
+    let (plans, slug) = build_live_plan_store("drafting", wack_core::plan::PlanStatus::Drafting, true);
+    let mut conversation = Conversation::default();
+    let now = START + 90_000;
+    conversation.send("Plan how unsent composer drafts should survive a crash.", now - 60_000);
+    call(&mut conversation, "read-1", "read", json!({ "path": "crates/wack-ui/src/chat.rs" }), Some(&"x\n".repeat(390)), now - 52_000);
+    call(&mut conversation, "pw-1", "plan_write", json!({ "path": "PLAN.md", "content": LIVE_PLAN_MD }), Some("Created PLAN.md in plan keep-drafts-across-a-crash."), now - 40_000);
+    call(&mut conversation, "pw-2", "plan_write", json!({ "path": "research.md", "content": LIVE_RESEARCH_MD }), Some("Created research.md in plan keep-drafts-across-a-crash."), now - 32_000);
+    call(&mut conversation, "pw-3", "plan_write", json!({ "path": "limitations.md", "content": LIVE_LIMITATIONS_MD }), Some("Created limitations.md in plan keep-drafts-across-a-crash."), now - 24_000);
+    conversation.apply(
+        &Event::Text(
+            "I drafted `PLAN.md` and added `research.md` and `limitations.md` in the Plan pane beside us. I incorporated your note on new-chat drafts — leave inline comments on any section or let me know if you're ready to finalize.".into(),
+        ),
+        now - 4_000,
+    );
+    conversation.finish(&Ok(Outcome::Done), now);
+    (items(&conversation, &[], now), plans, slug)
+}
+
+/// A finalized multi-doc Plan Mode 2.0 conversation awaiting review beside the live Plan pane.
+pub fn live_plan_review() -> (Vec<Item>, wack_core::plan::Plans, String) {
+    let (plans, slug) = build_live_plan_store("review", wack_core::plan::PlanStatus::AwaitingReview, false);
+    let mut conversation = Conversation::default();
+    let now = START + 120_000;
+    conversation.send("Plan how unsent composer drafts should survive a crash.", now - 80_000);
+    call(&mut conversation, "pw-1", "plan_write", json!({ "path": "PLAN.md", "content": LIVE_PLAN_MD }), Some("Created PLAN.md in plan keep-drafts-across-a-crash."), now - 50_000);
+    call(&mut conversation, "pw-2", "plan_write", json!({ "path": "research.md", "content": LIVE_RESEARCH_MD }), Some("Created research.md in plan keep-drafts-across-a-crash."), now - 40_000);
+    call(&mut conversation, "pw-3", "plan_write", json!({ "path": "limitations.md", "content": LIVE_LIMITATIONS_MD }), Some("Created limitations.md in plan keep-drafts-across-a-crash."), now - 30_000);
+    call(&mut conversation, "pm-c", "plan_mode_complete", json!({}), Some("Plan submitted for review."), now - 5_000);
+    conversation.apply(
+        &Event::State {
+            key: "plan".into(),
+            value: json!({ "mode": "plan", "plan": LIVE_PLAN_MD, "active_plan": slug }),
+        },
+        now - 2_000,
+    );
+    conversation.finish(&Ok(Outcome::Done), now);
+    let mut built = items(&conversation, &[], now);
+    for item in &mut built {
+        if let Item::Plan(card) = item {
+            card.doc_count = 3;
+        }
+    }
+    (built, plans, slug)
 }
 
 /// A multi-revision planning conversation: v1 revised, v2 approved, and Build work started with a

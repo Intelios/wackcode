@@ -1341,8 +1341,8 @@ pub fn all() -> Vec<Scene> {
         },
         Scene {
             name: "composer-modes",
-            description: "The composer in Build, Plan and Ultra Plan, with Ultra effort, and locked by a run.",
-            size: size(px(760.), px(700.)),
+            description: "The composer in Build and Plan (refined prism), with Ultra effort, drafted plan comments, and locked by a run.",
+            size: size(px(760.), px(980.)),
             build: |_, cx| {
                 use wack_core::AgentMode;
                 let drawn = |mode| Input::Drawn { text: None, placeholder: crate::app::placeholder(mode, false).into() };
@@ -1350,8 +1350,15 @@ pub fn all() -> Vec<Scene> {
                 let rows = vec![
                     ("Build", composer(AgentMode::Build)),
                     ("Plan", composer(AgentMode::Plan)),
-                    ("Ultra Plan, Ultra effort", ComposerData { effort: Some("Ultra".into()), ultra_effort: true, ..composer(AgentMode::UltraPlan) }),
-                    ("Ultra Plan while working", ComposerData { working: true, ..composer(AgentMode::UltraPlan) }),
+                    ("Plan, Ultra effort", ComposerData { effort: Some("Ultra".into()), ultra_effort: true, ..composer(AgentMode::Plan) }),
+                    (
+                        "Plan with drafted comments",
+                        ComposerData {
+                            plan_comments: Some((2, "keep-drafts-across-a-crash".into(), "PLAN.md".into())),
+                            ..composer(AgentMode::Plan)
+                        },
+                    ),
+                    ("Plan while working", ComposerData { working: true, ..composer(AgentMode::Plan) }),
                 ];
                 cx.new(|_| ComposerSheet { rows }).into()
             },
@@ -1663,11 +1670,11 @@ pub fn all() -> Vec<Scene> {
         },
         Scene {
             name: "effort-menu",
-            description: "The effort slider with Ultra chosen, its glyph field at rest, over a chat in Ultra Plan.",
+            description: "The effort slider with Ultra chosen, its glyph field at rest, over a chat in Plan mode.",
             size: WINDOW,
             build: |_, cx| {
                 cx.new(|_| {
-                    let mode = wack_core::AgentMode::UltraPlan;
+                    let mode = wack_core::AgentMode::Plan;
                     let drawn = Input::Drawn { text: None, placeholder: crate::app::placeholder(mode, false).into() };
                     let composer = ComposerData {
                         chat_area: false,
@@ -1696,13 +1703,13 @@ pub fn all() -> Vec<Scene> {
             },
         },
         Scene {
-            name: "new-chat-ultra-plan",
-            description: "The new-chat screen in Ultra Plan, over a backdrop.",
+            name: "new-chat-plan",
+            description: "The new-chat screen in Plan mode with refined prism styling, over a backdrop.",
             size: WINDOW,
             build: |_, cx| {
                 let picture = over(fixtures::backdrop(wack_core::Texture::None), cx);
                 cx.new(|_| {
-                    let mode = wack_core::AgentMode::UltraPlan;
+                    let mode = wack_core::AgentMode::Plan;
                     Shell::showing_tabs(
                         fixtures::sidebar(Selected::None),
                         Screen::NewChat {
@@ -1749,8 +1756,8 @@ pub fn all() -> Vec<Scene> {
             build: |_, cx| chat_scene(fixtures::asked_record(), cx),
         },
         Scene {
-            name: "question-ultra",
-            description: "Ultra Plan's question card, with Write the plan now, over a backdrop.",
+            name: "question-backdrop",
+            description: "Plan mode's question card with Finalize plan now, over a backdrop.",
             size: WINDOW,
             build: |_, cx| {
                 let picture = over(fixtures::backdrop(wack_core::Texture::None), cx);
@@ -1800,22 +1807,34 @@ pub fn all() -> Vec<Scene> {
             name: "plan-card",
             description: "A plan awaiting review in Plan mode beside the Plan side pane.",
             size: WINDOW,
-            build: |_, cx| plan_scene(false, false, None, cx),
+            build: |_, cx| plan_scene(false, None, cx),
         },
         Scene {
-            name: "plan-card-ultra",
-            description: "A plan from Ultra Plan awaiting review beside the Plan side pane, over a backdrop.",
+            name: "plan-living-brief",
+            description: "Plan Mode 2.0 living brief while Drafting: multi-doc tabs (PLAN.md, research.md, limitations.md), inline Draft/Sent/Resolved comments, and composer comment chip.",
+            size: WINDOW,
+            build: |_, cx| plan_living_brief_scene(None, cx),
+        },
+        Scene {
+            name: "plan-living-brief-backdrop",
+            description: "Plan Mode 2.0 living brief with inline comments and multi-doc tabs, over a backdrop.",
             size: WINDOW,
             build: |_, cx| {
                 let picture = over(fixtures::backdrop(wack_core::Texture::None), cx);
-                plan_scene(true, false, Some(picture), cx)
+                plan_living_brief_scene(Some(picture), cx)
             },
+        },
+        Scene {
+            name: "plan-review-multi-doc",
+            description: "Finalized multi-doc Plan Mode 2.0 awaiting review: compact PlanCard with 3-doc badge beside the live Plan side pane.",
+            size: WINDOW,
+            build: |_, cx| plan_review_multi_doc_scene(None, cx),
         },
         Scene {
             name: "plan-card-discard",
             description: "Discard pressed: the compact plan card asks in its footer beside the Plan side pane.",
             size: WINDOW,
-            build: |_, cx| plan_scene(false, true, None, cx),
+            build: |_, cx| plan_scene(true, None, cx),
         },
         Scene {
             name: "plan-revisions",
@@ -2685,8 +2704,8 @@ pub fn all() -> Vec<Scene> {
             },
         },
         Scene {
-            name: "new-chat-solidifying-ultra-plan",
-            description: "An Ultra Plan chat partway through its first-send launch over a backdrop: transparent-interior prism ring around the half-solid, half-glass wipe.",
+            name: "new-chat-solidifying-plan",
+            description: "A Plan mode chat partway through its first-send launch over a backdrop: transparent-interior prism ring around the half-solid, half-glass wipe.",
             size: WINDOW,
             build: |_, cx| {
                 let picture = over(fixtures::backdrop(wack_core::Texture::None), cx);
@@ -2698,7 +2717,7 @@ pub fn all() -> Vec<Scene> {
                             project: fixtures::project(),
                             body: Body::Items(fixtures::working_turn()),
                             composer: ComposerData {
-                                mode: wack_core::AgentMode::UltraPlan,
+                                mode: wack_core::AgentMode::Plan,
                                 activity: Some("Working for 0s".into()),
                                 waiting: Vec::new(),
                                 ..fixtures::composer_working()
@@ -3433,10 +3452,10 @@ pub fn all() -> Vec<Scene> {
 }
 
 /// A chat whose last run proposed a plan, with the Plan side pane open beside the transcript.
-fn plan_scene(ultra: bool, confirming: bool, backdrop: Option<crate::backdrop::Picture>, cx: &mut App) -> AnyView {
-    let mode = if ultra { wack_core::AgentMode::UltraPlan } else { wack_core::AgentMode::Plan };
+fn plan_scene(confirming: bool, backdrop: Option<crate::backdrop::Picture>, cx: &mut App) -> AnyView {
+    let mode = wack_core::AgentMode::Plan;
     cx.new(|cx| {
-        let (items, docs) = fixtures::plan_turn_with_docs(ultra, confirming);
+        let (items, docs) = fixtures::plan_turn_with_docs(confirming);
         let selected = docs.last().map(|doc| doc.id);
         let mut layout = Layout::default();
         let id = layout.open(PaneKind::Plan);
@@ -3459,6 +3478,92 @@ fn plan_scene(ultra: bool, confirming: bool, backdrop: Option<crate::backdrop::P
                 composer,
             },
             fixtures::strip(Some(fixtures::FINISHED_TITLE)),
+        )
+        .with_panes(panes, false);
+        match backdrop {
+            Some(picture) => shell.with_backdrop(picture),
+            None => shell,
+        }
+    })
+    .into()
+}
+
+/// Plan Mode 2.0 living brief while Drafting: live multi-doc PlanPane with inline comments and
+/// drafted comment chip in the composer.
+fn plan_living_brief_scene(backdrop: Option<crate::backdrop::Picture>, cx: &mut App) -> AnyView {
+    let mode = wack_core::AgentMode::Plan;
+    cx.new(|cx| {
+        let (items, plans, slug) = fixtures::live_plan_drafting();
+        let mut layout = Layout::default();
+        let id = layout.open(PaneKind::Plan);
+        layout.right_width = Some(620.);
+        let mut panes = ChatPanes::new(layout, "/Users/you/Documents/GitHub/wackcode".into());
+        panes.set_live_plans(plans.clone());
+        panes.insert(
+            id,
+            PaneModel::Plan(cx.new(|cx| {
+                crate::panes::PlanPane::fixture_live(plans, Some(slug.clone()), Some("PLAN.md".into()), true, true, cx)
+            })),
+            cx,
+        );
+        let composer = ComposerData {
+            chat_area: false,
+            archived: None,
+            mode,
+            plan_comments: Some((2, slug, "PLAN.md".into())),
+            ..fixtures::composer_after_turn(Input::Drawn { text: None, placeholder: crate::app::placeholder(mode, false).into() })
+        };
+        let shell = Shell::showing_tabs(
+            fixtures::sidebar(Selected::Finished),
+            Screen::Chat {
+                title: "Crash-safe composer drafts".into(),
+                project: fixtures::project(),
+                body: Body::Items(items),
+                composer,
+            },
+            fixtures::strip(Some("Crash-safe composer drafts")),
+        )
+        .with_panes(panes, false);
+        match backdrop {
+            Some(picture) => shell.with_backdrop(picture),
+            None => shell,
+        }
+    })
+    .into()
+}
+
+/// Finalized multi-doc Plan Mode 2.0 awaiting review beside the live Plan side pane.
+fn plan_review_multi_doc_scene(backdrop: Option<crate::backdrop::Picture>, cx: &mut App) -> AnyView {
+    let mode = wack_core::AgentMode::Plan;
+    cx.new(|cx| {
+        let (items, plans, slug) = fixtures::live_plan_review();
+        let mut layout = Layout::default();
+        let id = layout.open(PaneKind::Plan);
+        layout.right_width = Some(600.);
+        let mut panes = ChatPanes::new(layout, "/Users/you/Documents/GitHub/wackcode".into());
+        panes.set_live_plans(plans.clone());
+        panes.insert(
+            id,
+            PaneModel::Plan(cx.new(|cx| {
+                crate::panes::PlanPane::fixture_live(plans, Some(slug), Some("PLAN.md".into()), false, false, cx)
+            })),
+            cx,
+        );
+        let composer = ComposerData {
+            chat_area: false,
+            archived: None,
+            mode,
+            ..fixtures::composer_after_turn(Input::Drawn { text: None, placeholder: crate::app::placeholder(mode, false).into() })
+        };
+        let shell = Shell::showing_tabs(
+            fixtures::sidebar(Selected::Finished),
+            Screen::Chat {
+                title: "Crash-safe composer drafts".into(),
+                project: fixtures::project(),
+                body: Body::Items(items),
+                composer,
+            },
+            fixtures::strip(Some("Crash-safe composer drafts")),
         )
         .with_panes(panes, false);
         match backdrop {
@@ -3531,16 +3636,16 @@ fn plan_empty_scene(cx: &mut App) -> AnyView {
     .into()
 }
 
-/// A chat in Plan or Ultra Plan with the question card open.
-fn question_scene(ultra: bool, backdrop: Option<crate::backdrop::Picture>, working: bool, cx: &mut App) -> AnyView {
-    let mode = if ultra { wack_core::AgentMode::UltraPlan } else { wack_core::AgentMode::Plan };
+/// A chat in Plan mode with the question card open.
+fn question_scene(wrap_up: bool, backdrop: Option<crate::backdrop::Picture>, working: bool, cx: &mut App) -> AnyView {
+    let mode = wack_core::AgentMode::Plan;
     cx.new(|_| {
         let composer = ComposerData {
             chat_area: false,
             archived: None,
             mode,
             working: true,
-            question: Some(if working { fixtures::accumulated_questions() } else { fixtures::question(ultra) }),
+            question: Some(if working { fixtures::accumulated_questions() } else { fixtures::question(wrap_up) }),
             ..fixtures::composer_after_turn(Input::Drawn { text: None, placeholder: crate::app::placeholder(mode, false).into() })
         };
         let shell = Shell::showing_tabs(
@@ -4985,13 +5090,13 @@ fn prompts_scene(scene: PromptsScene, backdrop: bool, cx: &mut App) -> AnyView {
     let custom_plan = "You are planning WackCode itself: favour small, reversible steps, and ask me before anything that touches my other apps.\n\nInterview me one question at a time. Never more than three questions in a plan.";
     let custom_title = "Name this chat like a release note: short, in the project's own words, never a question.";
     let config = wack_core::PromptConfig {
-        ultra_plan: Some(custom_plan.into()),
+        plan: Some(custom_plan.into()),
         title: Some(custom_title.into()),
         ..Default::default()
     };
     let mut state = crate::prompts_page::PromptsState::default();
     if scene != PromptsScene::Overview {
-        let mut editor = crate::prompts_page::PromptEditor::new(wack_core::PromptId::UltraPlan, &config, cx);
+        let mut editor = crate::prompts_page::PromptEditor::new(wack_core::PromptId::Plan, &config, cx);
         if scene == PromptsScene::Editor {
             editor.show_default = true;
         } else {

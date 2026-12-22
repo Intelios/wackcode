@@ -22,7 +22,7 @@ use crate::{
     agent::{Agent, Control, Event, Feature, Outcome, Profile, Settings, Verdict},
     ask::ASK_USER_QUESTION,
     memory::MEMORY_TOOLS,
-    plan::{PLAN_MODE_COMPLETE, PLAN_MODE_ENTER, READ_PLAN, policy},
+    plan::{PLAN_EDIT, PLAN_MODE_COMPLETE, PLAN_MODE_ENTER, PLAN_WRITE, policy},
     registry::Registry,
     session::Session,
     suggest::SUGGEST_TASK,
@@ -32,13 +32,22 @@ use crate::{
     usage::{ForSubagent, Recorder},
 };
 
-/// Tools only the chat itself has: spawning (so children never nest), talking to the user, the
-/// chat's plan and todo list and task cards, and the project's memory.
-const PARENT_ONLY: [&str; 8] = [crate::ask::WAIT_FOR_USER_ANSWER, super::AGENT, super::AGENT_MESSAGE, ASK_USER_QUESTION, TODO, PLAN_MODE_ENTER, PLAN_MODE_COMPLETE, SUGGEST_TASK];
-/// Read-only parent tools excluded from fresh sub-agents (which don't share the parent's
-/// conversation) but allowed on `with_conversation` copies (which may start from a compacted
-/// conversation referencing `read_plan`).
-const FRESH_ONLY_EXCLUDED: [&str; 1] = [READ_PLAN];
+/// Tools only the chat itself has: spawning (so children never nest), talking to the user,
+/// mutating the chat's living plan, todo list and task cards, and the project's memory.
+/// Note: `read_plan` is intentionally allowed for fresh read-only sub-agents (such as `Explore`
+/// acting as a background requirements researcher) so they can inspect the living plan.
+const PARENT_ONLY: [&str; 10] = [
+    crate::ask::WAIT_FOR_USER_ANSWER,
+    super::AGENT,
+    super::AGENT_MESSAGE,
+    ASK_USER_QUESTION,
+    TODO,
+    PLAN_MODE_ENTER,
+    PLAN_WRITE,
+    PLAN_EDIT,
+    PLAN_MODE_COMPLETE,
+    SUGGEST_TASK,
+];
 /// Families only the chat itself has: computer use (`wack_computer::tools::PREFIX`), whose apps
 /// the user allowed for the conversation they are having, not for work they never see.
 const PARENT_ONLY_PREFIXES: [&str; 1] = ["computer_"];
@@ -67,7 +76,6 @@ pub fn child_tools(def: &AgentDef, pool: &[Arc<dyn Tool>]) -> Vec<Arc<dyn Tool>>
             let spec = tool.spec();
             let name = spec.name.as_str();
             !parent_only(name)
-                && !FRESH_ONLY_EXCLUDED.contains(&name)
                 && def.allows(name)
                 && (edits || spec.parallel_safe || SHELL.contains(&name))
         })
@@ -468,6 +476,7 @@ impl Feature for Rules {
 mod tests {
     use super::*;
     use crate::agents::definition::builtins;
+    use crate::plan::READ_PLAN;
 
     #[test]
     fn a_role_gets_its_own_tools_and_never_the_parents() {
@@ -477,6 +486,8 @@ mod tests {
             Arc::new(Named("bash", false)),
             Arc::new(Named(super::super::AGENT, false)),
             Arc::new(Named(ASK_USER_QUESTION, true)),
+            Arc::new(Named(PLAN_WRITE, false)),
+            Arc::new(Named(PLAN_EDIT, false)),
             Arc::new(Named(READ_PLAN, true)),
             Arc::new(Named("memory_save", false)),
             Arc::new(Named("mcp__gh__list", true)),
@@ -486,8 +497,8 @@ mod tests {
         ];
         let names = |def: &AgentDef| child_tools(def, &pool).iter().map(|tool| tool.spec().name).collect::<Vec<_>>();
         let builtins = builtins();
-        assert_eq!(names(&builtins[0]), ["read", "bash", "mcp__gh__list"], "explore: no edits, the shell kept, read-only servers only");
-        assert_eq!(names(&builtins[2]), ["read", "write", "bash", "mcp__gh__list", "mcp__gh__merge"], "general: everything but the parent's own");
+        assert_eq!(names(&builtins[0]), ["read", "bash", "read_plan", "mcp__gh__list"], "explore: no edits, the shell kept, read_plan allowed, read-only servers only");
+        assert_eq!(names(&builtins[2]), ["read", "write", "bash", "read_plan", "mcp__gh__list", "mcp__gh__merge"], "general: everything but the parent's own");
     }
 
     #[test]

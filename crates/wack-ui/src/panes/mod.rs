@@ -89,8 +89,12 @@ pub struct ChatPanes {
     browser: Option<wack_browser::ChatTabs>,
     /// The chat's canvases, for its Canvas pane.
     canvases: Option<wack_canvas::Canvases>,
-    /// The chat's plans and selected revision, kept here so closing/reopening the Plan pane never
-    /// loses them.
+    /// The chat's living plans store (`v3/plans/<chat>/`), for Plan Mode 2.0.
+    live_plans: Option<wack_core::plan::Plans>,
+    /// Live plan folder & doc picked while the Plan pane was closed.
+    selected_live_plan: Option<(String, String)>,
+    /// The chat's legacy plans and selected revision, kept here so closing/reopening the Plan pane
+    /// never loses them.
     plans: Vec<crate::conversation::PlanDoc>,
     selected_plan: Option<crate::conversation::PlanDocId>,
     /// Shared app-wide Cargo Cleaner state, handed in from `AppState`.
@@ -112,6 +116,8 @@ impl ChatPanes {
             team: None,
             browser: None,
             canvases: None,
+            live_plans: None,
+            selected_live_plan: None,
             plans: Vec::new(),
             selected_plan: None,
             cargo_cleaner: None,
@@ -154,6 +160,14 @@ impl ChatPanes {
         self.canvases = Some(canvases);
     }
 
+    pub fn set_live_plans(&mut self, plans: wack_core::plan::Plans) {
+        self.live_plans = Some(plans);
+    }
+
+    pub fn live_plans(&self) -> Option<&wack_core::plan::Plans> {
+        self.live_plans.as_ref()
+    }
+
     pub fn set_cargo_cleaner(&mut self, state: Entity<CargoCleanerState>) {
         self.cargo_cleaner = Some(state);
     }
@@ -190,7 +204,32 @@ impl ChatPanes {
         }
     }
 
-    /// Displays a transient notice (e.g. after Save PLAN.md) in any live Plan pane.
+    /// Selects a specific live plan folder and document (`PLAN.md`, `research.md`, etc.) in the
+    /// Plan pane (now and if created later).
+    pub fn show_plan_doc(&mut self, plan: &str, doc: &str, cx: &mut App) {
+        self.selected_live_plan = Some((plan.to_string(), doc.to_string()));
+        for (model, _) in self.models.values() {
+            if let PaneModel::Plan(pane) = model {
+                pane.update(cx, |pane, cx| pane.select_doc(plan, doc, cx));
+            }
+        }
+    }
+
+    /// Refreshes any live Plan pane after `Plans` signalled a write/edit/comment change.
+    pub fn refresh_plan(&self, mark_updated: bool, cx: &mut App) {
+        for (model, _) in self.models.values() {
+            if let PaneModel::Plan(pane) = model {
+                pane.update(cx, |pane, cx| pane.reload_live(mark_updated, cx));
+            }
+        }
+    }
+
+    /// Replaces any live Plan pane's state after a rewind or undo rewind restored a snapshot.
+    pub fn reload_plan(&self, cx: &mut App) {
+        self.refresh_plan(false, cx);
+    }
+
+    /// Displays a transient notice (e.g. after Save PLAN.md or Export plan folder) in any live Plan pane.
     pub fn plan_notice(&self, notice: Option<SharedString>, cx: &mut App) {
         for (model, _) in self.models.values() {
             if let PaneModel::Plan(pane) = model {
@@ -199,14 +238,17 @@ impl ChatPanes {
         }
     }
 
-    /// Whether this chat has any plan proposals or an active saved plan.
+    /// Whether this chat has any plan proposals or live plan folders.
     pub fn has_plans(&self) -> bool {
-        !self.plans.is_empty()
+        !self.plans.is_empty() || self.live_plans.as_ref().is_some_and(|p| !p.list().is_empty())
     }
 
     /// Whether a plan is currently awaiting the user's review.
     pub fn plan_awaiting(&self) -> bool {
         self.plans.iter().any(|doc| doc.status == crate::conversation::ProposalStatus::AwaitingReview)
+            || self.live_plans.as_ref().is_some_and(|p| {
+                p.list().iter().any(|folder| folder.index.status == wack_core::plan::PlanStatus::AwaitingReview)
+            })
     }
 
     /// Redraws the Canvas pane: a canvas changed, or a picture was drawn.
@@ -386,9 +428,17 @@ impl ChatPanes {
                     PaneModel::Canvas(cx.new(|cx| CanvasPane::new(canvases, cx)))
                 }
                 PaneKind::Plan => {
+                    let live = self.live_plans.clone();
                     let plans = self.plans.clone();
                     let selected = self.selected_plan;
-                    PaneModel::Plan(cx.new(|cx| PlanPane::new(plans, selected, cx)))
+                    let picked_live = self.selected_live_plan.clone();
+                    PaneModel::Plan(cx.new(|cx| {
+                        let mut pane = PlanPane::new(live, plans, selected, cx);
+                        if let Some((plan, doc)) = picked_live {
+                            pane.select_doc(&plan, &doc, cx);
+                        }
+                        pane
+                    }))
                 }
                 PaneKind::CargoCleaner => {
                     let state = self

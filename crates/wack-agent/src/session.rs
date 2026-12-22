@@ -111,22 +111,27 @@ enum Entry {
         key: String,
         value: Value,
     },
-    /// The chat's files and canvases as they stood before the user's next message: `tree` in
-    /// the chat's checkpoint store, and `canvas` in its canvas snapshots.
+    /// The chat's files, canvases, and living plans as they stood before the user's next message:
+    /// `tree` in the chat's checkpoint store, `canvas` in its canvas snapshots, and `plan` in its
+    /// plan snapshots.
     Checkpoint {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tree: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         canvas: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan: Option<String>,
     },
     /// The user took the conversation back: of the lines that stood, only the first `keep`
-    /// still do. `files` and `canvas` put back what the rewind restored, for Undo.
+    /// still do. `files`, `canvas`, and `plan` put back what the rewind restored, for Undo.
     Rewind {
         keep: usize,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         files: Option<FilesUndo>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         canvas: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan: Option<String>,
     },
     /// Undoes the rewind on the line before it.
     Unrewind,
@@ -140,19 +145,21 @@ pub struct FilesUndo {
     pub paths: Vec<String>,
 }
 
-/// What stood before one of the user's messages: the files' checkpoint tree and the canvases'
-/// snapshot id, each present when taken.
+/// What stood before one of the user's messages: the files' checkpoint tree, the canvases'
+/// snapshot id, and the living plans' snapshot id, each present when taken.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PromptCheckpoint {
     pub tree: Option<String>,
     pub canvas: Option<String>,
+    pub plan: Option<String>,
 }
 
-/// What undoing the last rewind needs to put back: files and/or canvases.
+/// What undoing the last rewind needs to put back: files, canvases, and/or living plans.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RewindUndo {
     pub files: Option<FilesUndo>,
     pub canvas: Option<String>,
+    pub plan: Option<String>,
 }
 
 /// The lines that still stand after every rewind, in order, without the meta line; and, when
@@ -168,9 +175,9 @@ fn standing(lines: impl IntoIterator<Item = Entry>) -> Standing {
     for line in lines {
         match line {
             Entry::Meta { .. } => {}
-            Entry::Rewind { keep, files, canvas } => {
+            Entry::Rewind { keep, files, canvas, plan } => {
                 let gone = entries.split_off(keep.min(entries.len()));
-                last_rewind = Some((gone, RewindUndo { files, canvas }));
+                last_rewind = Some((gone, RewindUndo { files, canvas, plan }));
             }
             Entry::Unrewind => {
                 if let Some((gone, _)) = last_rewind.take() {
@@ -263,8 +270,8 @@ pub fn prompt_checkpoint(path: &Path, prompt: usize) -> Result<Option<PromptChec
     let position = prompt_position(&entries, prompt)?;
     for entry in entries[..position].iter().rev() {
         match entry {
-            Entry::Checkpoint { tree, canvas } if tree.is_some() || canvas.is_some() => {
-                return Ok(Some(PromptCheckpoint { tree: tree.clone(), canvas: canvas.clone() }));
+            Entry::Checkpoint { tree, canvas, plan } if tree.is_some() || canvas.is_some() || plan.is_some() => {
+                return Ok(Some(PromptCheckpoint { tree: tree.clone(), canvas: canvas.clone(), plan: plan.clone() }));
             }
             // What the run wrote before the message: its state and notes.
             Entry::State { .. } | Entry::ToolsLoaded { .. } | Entry::Message { note: Some(_), .. } => {}
@@ -277,11 +284,11 @@ pub fn prompt_checkpoint(path: &Path, prompt: usize) -> Result<Option<PromptChec
 /// Takes a chat back to just before the user's `prompt`-th message (from 0). What the app told
 /// the model before it (its notes) stays. `files` and `canvas` undo what was put back with it,
 /// if any. Call it only while no run holds the file.
-pub fn rewind(path: &Path, prompt: usize, files: Option<FilesUndo>, canvas: Option<String>) -> Result<(), String> {
+pub fn rewind(path: &Path, prompt: usize, files: Option<FilesUndo>, canvas: Option<String>, plan: Option<String>) -> Result<(), String> {
     let (lines, complete) = read_lines(path)?;
     let entries = standing(lines).entries;
     let keep = prompt_position(&entries, prompt)?;
-    append_line(path, complete, &Entry::Rewind { keep, files, canvas })
+    append_line(path, complete, &Entry::Rewind { keep, files, canvas, plan })
 }
 
 /// Undoes the chat's last rewind, while it is still the file's last line, and returns how to put
@@ -594,13 +601,17 @@ impl Session {
         Ok((tokens_before, tokens_after))
     }
 
-    /// Notes where the chat's files and canvases stand before the user's next message: `tree` in
-    /// the chat's checkpoint store, and `canvas` in its canvas snapshots.
-    pub fn checkpoint(&mut self, tree: Option<&str>, canvas: Option<&str>) -> Result<(), String> {
-        if tree.is_none() && canvas.is_none() {
+    /// Notes where the chat's files, canvases, and living plans stand before the user's next
+    /// message.
+    pub fn checkpoint(&mut self, tree: Option<&str>, canvas: Option<&str>, plan: Option<&str>) -> Result<(), String> {
+        if tree.is_none() && canvas.is_none() && plan.is_none() {
             return Ok(());
         }
-        self.append(&Entry::Checkpoint { tree: tree.map(str::to_string), canvas: canvas.map(str::to_string) })
+        self.append(&Entry::Checkpoint {
+            tree: tree.map(str::to_string),
+            canvas: canvas.map(str::to_string),
+            plan: plan.map(str::to_string),
+        })
     }
 
     /// Records a deferred tool as found. Returns false if it already was.
@@ -697,8 +708,8 @@ pub enum HistoryEntry {
     /// A feature saved its state here.
     State { key: String, value: Value },
     /// Always last: the user has just rewound the conversation, and nothing has been written
-    /// since, so it can be undone ([`unrewind`]). `files` / `canvas`: what the rewind put back.
-    Rewound { files: bool, canvas: bool },
+    /// since, so it can be undone ([`unrewind`]). `files` / `canvas` / `plan`: what was restored.
+    Rewound { files: bool, canvas: bool, plan: bool },
 }
 
 /// Reads a whole chat for display, as it stands after any rewinds. Read-only: unlike
@@ -734,7 +745,11 @@ pub fn history_with_spend(path: &Path) -> Result<(Vec<HistoryEntry>, Usage), Str
         }
     }
     if let Some((_, undo)) = last_rewind {
-        entries.push(HistoryEntry::Rewound { files: undo.files.is_some(), canvas: undo.canvas.is_some() });
+        entries.push(HistoryEntry::Rewound {
+            files: undo.files.is_some(),
+            canvas: undo.canvas.is_some(),
+            plan: undo.plan.is_some(),
+        });
     }
     Ok((entries, spend))
 }
@@ -1022,10 +1037,10 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("chat.jsonl");
         let mut session = Session::create(&path, folder.path()).unwrap();
-        session.checkpoint(Some("tree-one"), Some("empty")).unwrap();
+        session.checkpoint(Some("tree-one"), Some("empty"), Some("empty")).unwrap();
         session.push(Message::user("one"), None).unwrap();
         session.push(reply("first"), None).unwrap();
-        session.checkpoint(Some("tree-two"), Some("canvas-two")).unwrap();
+        session.checkpoint(Some("tree-two"), Some("canvas-two"), Some("plan-two")).unwrap();
         session.push_note(Note { tag: "contract:plan".into(), text: "Plan rules".into() }).unwrap();
         assert!(session.set_state("todo", json!({ "tasks": [2] })).unwrap());
         session.load_tool("canvas").unwrap();
@@ -1040,30 +1055,33 @@ mod tests {
 
         assert_eq!(
             prompt_checkpoint(&path, 0).unwrap(),
-            Some(PromptCheckpoint { tree: Some("tree-one".into()), canvas: Some("empty".into()) }),
+            Some(PromptCheckpoint { tree: Some("tree-one".into()), canvas: Some("empty".into()), plan: Some("empty".into()) }),
         );
         assert_eq!(
             prompt_checkpoint(&path, 1).unwrap(),
-            Some(PromptCheckpoint { tree: Some("tree-two".into()), canvas: Some("canvas-two".into()) }),
+            Some(PromptCheckpoint { tree: Some("tree-two".into()), canvas: Some("canvas-two".into()), plan: Some("plan-two".into()) }),
             "past the run's note, state and preloaded tools",
         );
         assert_eq!(prompt_checkpoint(&path, 2).unwrap(), None, "steered in mid-run: no snapshot");
         assert!(prompt_checkpoint(&path, 3).is_err());
 
         let undo = FilesUndo { tree: "before-rewind".into(), paths: vec!["a.txt".into()] };
-        rewind(&path, 1, Some(undo.clone()), Some("canvas-after".into())).unwrap();
+        rewind(&path, 1, Some(undo.clone()), Some("canvas-after".into()), Some("plan-after".into())).unwrap();
         // What the app told the model before the message stays; the message and after go.
         assert_eq!(texts(&path), ["one", "first", "Plan rules"]);
-        assert!(matches!(history(&path).unwrap().last(), Some(HistoryEntry::Rewound { files: true, canvas: true })));
+        assert!(matches!(history(&path).unwrap().last(), Some(HistoryEntry::Rewound { files: true, canvas: true, plan: true })));
         assert_eq!(Session::open(&path).unwrap().state("todo"), Some(&json!({ "tasks": [2] })));
 
-        assert_eq!(unrewind(&path).unwrap(), RewindUndo { files: Some(undo), canvas: Some("canvas-after".into()) });
+        assert_eq!(
+            unrewind(&path).unwrap(),
+            RewindUndo { files: Some(undo), canvas: Some("canvas-after".into()), plan: Some("plan-after".into()) }
+        );
         assert_eq!(texts(&path).len(), 8);
         assert!(!history(&path).unwrap().iter().any(|entry| matches!(entry, HistoryEntry::Rewound { .. })));
         assert!(unrewind(&path).is_err(), "an undone rewind can't be undone again");
 
         // Rewound to the first message, then the chat carries on: the rewind is final.
-        rewind(&path, 0, None, None).unwrap();
+        rewind(&path, 0, None, None, None).unwrap();
         assert!(texts(&path).is_empty());
         let mut session = Session::open(&path).unwrap();
         session.push(Message::user("again"), None).unwrap();
@@ -1084,26 +1102,26 @@ mod tests {
         let mut session = Session::open(&path).unwrap();
         session.push(Message::user("first"), None).unwrap();
         // A canvas-only checkpoint (no Git tree) also works and rewinds cleanly.
-        session.checkpoint(None, Some("canvas-only")).unwrap();
+        session.checkpoint(None, Some("canvas-only"), None).unwrap();
         session.push(Message::user("second"), None).unwrap();
         // An empty checkpoint writes nothing.
-        session.checkpoint(None, None).unwrap();
+        session.checkpoint(None, None, None).unwrap();
         session.push(Message::user("third"), None).unwrap();
         drop(session);
 
         assert_eq!(
             prompt_checkpoint(&path, 0).unwrap(),
-            Some(PromptCheckpoint { tree: Some("legacy-tree".into()), canvas: None }),
+            Some(PromptCheckpoint { tree: Some("legacy-tree".into()), canvas: None, plan: None }),
         );
         assert_eq!(
             prompt_checkpoint(&path, 1).unwrap(),
-            Some(PromptCheckpoint { tree: None, canvas: Some("canvas-only".into()) }),
+            Some(PromptCheckpoint { tree: None, canvas: Some("canvas-only".into()), plan: None }),
         );
         assert_eq!(prompt_checkpoint(&path, 2).unwrap(), None);
 
-        rewind(&path, 1, None, Some("undo-canvas".into())).unwrap();
-        assert!(matches!(history(&path).unwrap().last(), Some(HistoryEntry::Rewound { files: false, canvas: true })));
-        assert_eq!(unrewind(&path).unwrap(), RewindUndo { files: None, canvas: Some("undo-canvas".into()) });
+        rewind(&path, 1, None, Some("undo-canvas".into()), None).unwrap();
+        assert!(matches!(history(&path).unwrap().last(), Some(HistoryEntry::Rewound { files: false, canvas: true, plan: false })));
+        assert_eq!(unrewind(&path).unwrap(), RewindUndo { files: None, canvas: Some("undo-canvas".into()), plan: None });
     }
 
     #[test]
@@ -1122,7 +1140,7 @@ mod tests {
         assert_eq!(history_with_spend(&path).unwrap().1, all);
 
         // The second reply leaves the conversation, but its tokens were spent all the same.
-        rewind(&path, 1, None, None).unwrap();
+        rewind(&path, 1, None, None, None).unwrap();
         let (history, spend) = history_with_spend(&path).unwrap();
         assert!(!history.iter().any(|entry| matches!(entry, HistoryEntry::Message { message, .. } if message.text() == "second")));
         assert_eq!(spend, all);
@@ -1141,9 +1159,9 @@ mod tests {
         drop(session);
         assert!(texts(&path)[0].contains("so far"));
         // The rewind counts messages as the user saw them, compaction or not.
-        rewind(&path, 3, None, None).unwrap();
+        rewind(&path, 3, None, None, None).unwrap();
         assert!(texts(&path)[0].contains("so far"), "before \"four\" the summary still stands");
-        rewind(&path, 1, None, None).unwrap();
+        rewind(&path, 1, None, None, None).unwrap();
         assert_eq!(texts(&path), ["one"]);
         assert_eq!(Session::open(&path).unwrap().summary(), None);
     }
@@ -1157,7 +1175,7 @@ mod tests {
         session.push(reply("hi"), None).unwrap();
         drop(session);
         OpenOptions::new().append(true).open(&path).unwrap().write_all(b"{\"type\":\"mess").unwrap();
-        rewind(&path, 0, None, None).unwrap();
+        rewind(&path, 0, None, None, None).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.lines().all(|line| serde_json::from_str::<Entry>(line).is_ok()));
         assert!(texts(&path).is_empty());

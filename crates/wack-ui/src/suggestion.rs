@@ -27,7 +27,6 @@ use crate::{
     theme::Theme,
     transcript::Handlers,
     typography::{Type, Typography},
-    ultra::UltraMark,
 };
 
 /// A brief longer than this gets a Show more: the card is a summary, not the whole ticket.
@@ -282,7 +281,7 @@ fn menu_row(
         .child(div().flex_1().min_w_0().truncate().typography(Type::Ui).text_color(theme.text).child(label))
 }
 
-/// The chevron and its popover: Plan it or Ultra Plan it, here or in a new chat, then Copy.
+/// The chevron and its popover: Plan it here or in a new chat, then Copy.
 fn menu_button(card: &Item, theme: &Theme, handlers: &Handlers) -> impl IntoElement {
     let key = menu_key(&card.id);
     let toggle = handlers.toggle.clone();
@@ -329,7 +328,7 @@ fn menu_button(card: &Item, theme: &Theme, handlers: &Handlers) -> impl IntoElem
         .child(menu_row(
             &format!("{}-plan-new", card.id),
             "Plan it in a new chat".into(),
-            Some(Icon::Brain.view(px(13.), theme.text_dim).into_any_element()),
+            Some(Icon::Brain.view(px(13.), theme.ultra).into_any_element()),
             true,
             theme,
             start(SuggestionTarget::New, wack_core::AgentMode::Plan),
@@ -337,26 +336,10 @@ fn menu_button(card: &Item, theme: &Theme, handlers: &Handlers) -> impl IntoElem
         .child(menu_row(
             &format!("{}-plan-here", card.id),
             "Plan it here".into(),
-            Some(Icon::Brain.view(px(13.), theme.text_dim).into_any_element()),
+            Some(Icon::Brain.view(px(13.), theme.ultra).into_any_element()),
             !card.model_missing,
             theme,
             start(SuggestionTarget::Here, wack_core::AgentMode::Plan),
-        ))
-        .child(menu_row(
-            &format!("{}-ultra-new", card.id),
-            "Ultra Plan it in a new chat".into(),
-            Some(UltraMark::new(SharedString::from(format!("{}-un", card.id)), px(13.)).into_any_element()),
-            true,
-            theme,
-            start(SuggestionTarget::New, wack_core::AgentMode::UltraPlan),
-        ))
-        .child(menu_row(
-            &format!("{}-ultra-here", card.id),
-            "Ultra Plan it here".into(),
-            Some(UltraMark::new(SharedString::from(format!("{}-uh", card.id)), px(13.)).into_any_element()),
-            !card.model_missing,
-            theme,
-            start(SuggestionTarget::Here, wack_core::AgentMode::UltraPlan),
         ))
         .child(div().my(px(6.)).h(px(1.)).bg(theme.border))
         .child(menu_row(

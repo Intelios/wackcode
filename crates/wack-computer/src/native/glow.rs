@@ -1,11 +1,12 @@
 //! The glow that shows the screen is taken: an accent edge around every display and, at the
-//! top of the main one, a label saying how to take the screen back.
+//! top of the main one, a label with the Stop button that gives the screen back.
 //!
 //! Invariants:
 //! - Main thread only; [`show`] and [`hide`] post there from anywhere.
-//! - The panels take no input (moving the mouse is how the user takes the screen back, so a
-//!   Stop button would be one move too late), are invisible to Accessibility, are never
-//!   captured, and are left out of hit tests ([`window_numbers`]).
+//! - The panels take no input, are invisible to Accessibility, are never captured, and are left
+//!   out of hit tests ([`window_numbers`]). The Stop button is only drawn here: the input watch
+//!   (`native::screen`) catches the user's click on [`stop_button`], so the agent's own clicks
+//!   can't press it and land on what is underneath.
 //! - Still: there is nothing to animate, so Reduce Motion has nothing to change.
 
 use std::{
@@ -21,15 +22,26 @@ use objc2_app_kit::{
 use objc2_foundation::{NSArray, NSDictionary, NSPoint, NSRect, NSSize, NSString};
 
 use super::main_thread;
-use crate::cursor::{Appearance, Rgb};
+use crate::{
+    cursor::{Appearance, Rgb},
+    geometry::Rect,
+};
 
 /// Above menus and the Dock, below the system's shields.
 const LEVEL: isize = 101;
 const EDGE: f64 = 3.0;
-const LABEL: &str = "WackCode is using your Mac  ·  Move the mouse or press ⌃⌥⌘. to take it back";
+const LABEL: &str = "WackCode is using your Mac";
+const STOP: &str = "Stop  ⌃⌥⌘.";
 
 static NUMBERS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static SHOWN: AtomicBool = AtomicBool::new(false);
+static STOP_BUTTON: Mutex<Option<Rect>> = Mutex::new(None);
+
+/// Where the Stop button is while the glow shows, in global points from the main display's top
+/// left, as events give theirs.
+pub fn stop_button() -> Option<Rect> {
+    *STOP_BUTTON.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// The glow's window numbers while it shows: hit tests look through them.
 pub fn window_numbers() -> Vec<u32> {
@@ -73,6 +85,30 @@ fn colour(rgb: Rgb, alpha: f64) -> Retained<NSColor> {
     NSColor::colorWithSRGBRed_green_blue_alpha(rgb[0], rgb[1], rgb[2], alpha)
 }
 
+fn text(words: &str, rgb: Rgb) -> (Retained<NSString>, Retained<NSDictionary<NSString, AnyObject>>, NSSize) {
+    let font: Retained<AnyObject> = NSFont::systemFontOfSize_weight(12.0, unsafe { NSFontWeightMedium }).into();
+    let ink: Retained<AnyObject> = colour(rgb, 1.0).into();
+    let attributes = unsafe { NSDictionary::from_slices(&[NSFontAttributeName, NSForegroundColorAttributeName], &[&*font, &*ink]) };
+    let words = NSString::from_str(words);
+    let size = unsafe { words.sizeWithAttributes(Some(&attributes)) };
+    (words, attributes, size)
+}
+
+const PILL_HEIGHT: f64 = 34.0;
+/// Room around the Stop button inside the pill.
+const STOP_INSET: f64 = 5.0;
+
+/// The label's pill and the Stop button in it, in the main display's flipped view: under the
+/// menu bar, centred.
+fn label_layout(bounds: NSRect, appearance: &Appearance) -> (NSRect, NSRect) {
+    let (label, stop) = (text(LABEL, appearance.text).2, text(STOP, appearance.outline).2);
+    let button = NSSize::new(stop.width + 24.0, PILL_HEIGHT - STOP_INSET * 2.0);
+    let width = 28.0 + label.width + 14.0 + button.width + STOP_INSET;
+    let pill = NSRect::new(NSPoint::new(bounds.origin.x + (bounds.size.width - width) / 2.0, bounds.origin.y + 34.0), NSSize::new(width, PILL_HEIGHT));
+    let button = NSRect::new(NSPoint::new(pill.origin.x + width - STOP_INSET - button.width, pill.origin.y + STOP_INSET), button);
+    (pill, button)
+}
+
 fn draw(drawing: &Drawing, bounds: NSRect) {
     let accent = drawing.appearance.accent;
     if let Some(backdrop) = drawing.backdrop {
@@ -90,24 +126,24 @@ fn draw(drawing: &Drawing, bounds: NSRect) {
     if !drawing.label {
         return;
     }
-    let font: Retained<AnyObject> = NSFont::systemFontOfSize_weight(12.0, unsafe { NSFontWeightMedium }).into();
-    let ink: Retained<AnyObject> = colour(drawing.appearance.text, 1.0).into();
-    let attributes = unsafe { NSDictionary::from_slices(&[NSFontAttributeName, NSForegroundColorAttributeName], &[&*font, &*ink]) };
-    let text = NSString::from_str(LABEL);
-    let size = unsafe { text.sizeWithAttributes(Some(&attributes)) };
-    let (width, height) = (size.width + 40.0, 30.0);
-    // Under the menu bar, centred.
-    let pill = NSRect::new(NSPoint::new(bounds.origin.x + (bounds.size.width - width) / 2.0, bounds.origin.y + 34.0), NSSize::new(width, height));
-    let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(pill, height / 2.0, height / 2.0);
+    let (pill, button) = label_layout(bounds, &drawing.appearance);
+    let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(pill, PILL_HEIGHT / 2.0, PILL_HEIGHT / 2.0);
     colour(drawing.appearance.surface, 0.97).setFill();
     path.fill();
     colour(accent, 0.9).setStroke();
     path.setLineWidth(1.5);
     path.stroke();
     // The dot: the accent, as on the agent's cursor.
+    let middle = pill.origin.y + PILL_HEIGHT / 2.0;
     colour(accent, 1.0).setFill();
-    NSBezierPath::bezierPathWithOvalInRect(NSRect::new(NSPoint::new(pill.origin.x + 14.0, pill.origin.y + height / 2.0 - 3.5), NSSize::new(7.0, 7.0))).fill();
-    unsafe { text.drawAtPoint_withAttributes(NSPoint::new(pill.origin.x + 28.0, pill.origin.y + (height - size.height) / 2.0), Some(&attributes)) };
+    NSBezierPath::bezierPathWithOvalInRect(NSRect::new(NSPoint::new(pill.origin.x + 14.0, middle - 3.5), NSSize::new(7.0, 7.0))).fill();
+    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(button, button.size.height / 2.0, button.size.height / 2.0).fill();
+    let (label, label_attributes, label_size) = text(LABEL, drawing.appearance.text);
+    let (stop, stop_attributes, stop_size) = text(STOP, drawing.appearance.outline);
+    unsafe {
+        label.drawAtPoint_withAttributes(NSPoint::new(pill.origin.x + 28.0, middle - label_size.height / 2.0), Some(&label_attributes));
+        stop.drawAtPoint_withAttributes(NSPoint::new(button.origin.x + 12.0, middle - stop_size.height / 2.0), Some(&stop_attributes));
+    }
 }
 
 fn panel(mtm: MainThreadMarker, frame: NSRect, drawing: Drawing) -> Option<Retained<NSPanel>> {
@@ -154,6 +190,12 @@ pub fn show(appearance: Appearance) {
             for (index, screen) in NSScreen::screens(mtm).iter().enumerate() {
                 let drawing = Drawing { appearance: appearance.clone(), label: index == 0, backdrop: None };
                 if let Some(panel) = panel(mtm, screen.frame(), drawing) {
+                    if index == 0 {
+                        // The main display's top left is the global origin, so its flipped
+                        // view's points are global ones.
+                        let button = label_layout(NSRect::new(NSPoint::new(0.0, 0.0), screen.frame().size), &appearance).1;
+                        *STOP_BUTTON.lock().unwrap_or_else(|e| e.into_inner()) = Some(Rect::new(button.origin.x, button.origin.y, button.size.width, button.size.height));
+                    }
                     panel.orderFrontRegardless();
                     numbers.push(u32::try_from(panel.windowNumber()).unwrap_or(0));
                     panels.push(panel);
@@ -171,6 +213,7 @@ pub fn hide() {
 }
 
 fn close_all() {
+    *STOP_BUTTON.lock().unwrap_or_else(|e| e.into_inner()) = None;
     PANELS.with(|panels| {
         for panel in panels.borrow_mut().drain(..) {
             panel.orderOut(None);

@@ -84,7 +84,7 @@ Turn on **Settings › Computer use** to let coding chats test and inspect nativ
 
 - **Works in the background:** WackCode reads windows with ScreenCaptureKit (even when covered by other windows) and clicks or types via macOS Accessibility without moving your cursor or stealing focus.
 - **Per-app access cards:** the first time a chat wants to touch an app, a card above the composer asks *Allow for this chat*, *Always allow*, *Deny*, or *Never allow*.
-- **Hard off-limits:** WackCode itself, terminals, password managers, Keychain, installers, and System Settings are blocked in code. If an app ever needs real pointer control, every display glows in your theme's accent and moving your mouse (or pressing <kbd>⌃⌥⌘.</kbd>) takes the screen right back.
+- **Hard off-limits:** WackCode itself, terminals, password managers, Keychain, installers, and System Settings are blocked in code. If an app ever needs real pointer control, every display glows in your theme's accent and the Stop button at the top of the screen (or <kbd>⌃⌥⌘.</kbd>) takes the screen right back.
 
 ### Changes, Terminal, Build & Run, Tasks, and Agents
 

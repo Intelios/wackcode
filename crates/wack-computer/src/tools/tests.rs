@@ -433,11 +433,11 @@ mod screen_control {
     }
 
     #[tokio::test]
-    async fn the_users_input_takes_the_screen_back_until_their_next_message() {
+    async fn stopping_takes_the_screen_back_until_the_next_message() {
         let (setup, asked) = ready().await;
         run(&setup.chat, "computer_act", save("Save")).await.unwrap();
         let took_back = setup.desktop.state.lock().unwrap().watching.clone().unwrap();
-        took_back(Ended::UserInput);
+        took_back(Ended::Stopped);
         assert!(!setup.chat.holds_screen());
         assert!(setup.desktop.state.lock().unwrap().watching.is_none(), "the watch stops");
         let refused = run(&setup.chat, "computer_act", save("Save")).await.unwrap_err();
@@ -499,7 +499,7 @@ mod screen_control {
     }
 
     #[tokio::test]
-    async fn the_run_ending_or_the_stop_chord_gives_the_screen_back() {
+    async fn the_run_ending_or_the_user_stopping_gives_the_screen_back() {
         let (setup, _) = ready().await;
         let running = setup.chat.begin_run();
         run(&setup.chat, "computer_act", save("Save")).await.unwrap();
@@ -507,7 +507,7 @@ mod screen_control {
         drop(running);
         assert!(!setup.chat.holds_screen());
         assert!(setup.desktop.state.lock().unwrap().watching.is_none());
-        // The stop chord stops the run as well.
+        // Stop, or its shortcut, stops the run as well.
         let _running = setup.chat.begin_run();
         let cancel = CancellationToken::new();
         let tool = ComputerTool { kind: Kind::Act, chat: setup.chat.clone(), present: Some(true) };
@@ -515,8 +515,8 @@ mod screen_control {
         context.cancel = cancel.clone();
         tool.run(save("Save"), &context).await.unwrap();
         let stop = setup.desktop.state.lock().unwrap().watching.clone().unwrap();
-        stop(Ended::StopChord);
-        assert!(cancel.is_cancelled(), "⌃⌥⌘. stops the run");
+        stop(Ended::Stopped);
+        assert!(cancel.is_cancelled(), "stopping stops the run");
         assert!(!setup.chat.holds_screen());
     }
 

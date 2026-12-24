@@ -240,7 +240,8 @@ pub fn post_hid_char(ch: char, layout: &keys::Layout) -> Result<(), String> {
     Ok(())
 }
 
-/// Full-screen control only: a scroll at the pointer through the HID tap.
+/// Full-screen control only: a scroll through the HID tap. It lands wherever the pointer is, so
+/// check that first (`screen::steady`).
 pub fn post_hid_scroll(dx: f64, dy: f64) -> Result<(), String> {
     let source = source()?;
     let event = CGEvent::new_scroll_wheel_event2(Some(&source), CGScrollEventUnit::Line, 2, wheel_lines(dy), wheel_lines(dx), 0)

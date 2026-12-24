@@ -87,7 +87,7 @@ impl ComputerCard {
 fn reach(data: &CardData) -> String {
     if let Some(screen) = &data.screen {
         return format!(
-            "Until it finishes, the agent may bring {} to the front and use your pointer and keyboard there. Move the mouse or press ⌃⌥⌘. to take your screen back.",
+            "Until it finishes, the agent may bring {} to the front and use your pointer and keyboard there. To take your screen back, press Stop at the top of the screen or ⌃⌥⌘.",
             screen.apps
         );
     }

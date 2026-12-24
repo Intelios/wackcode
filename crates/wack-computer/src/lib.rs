@@ -25,7 +25,7 @@
 //! - Secure text fields are never read or typed into.
 //! - In the background, input goes to the target process only, never the user's pointer. The
 //!   real pointer and keyboard are used only under full-screen control, which the user grants on
-//!   its own card and takes back by moving (`screen`).
+//!   its own card and takes back with Stop or ⌃⌥⌘. (`screen`).
 
 //!
 //! What works in the background (measured 2026-11-24, macOS 27, against TextEdit and

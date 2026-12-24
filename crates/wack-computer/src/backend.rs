@@ -178,7 +178,7 @@ pub trait Desktop: Send + Sync {
     /// Full-screen control's input, through the real pointer and keyboard. `go` is asked before
     /// every event; when it refuses, input stops and anything held down is let go.
     async fn screen_input(&self, input: crate::screen::ScreenInput, go: crate::screen::Go) -> Result<(), String>;
-    /// Full-screen control starts: watch for the user's own input and ⌃⌥⌘. (calling `ended`
+    /// Full-screen control starts: watch for the user's Stop button and ⌃⌥⌘. (calling `ended`
     /// once, from any thread), and show that the screen is taken. Without the watch there is no
     /// control: an error means the screen mustn't be taken.
     fn watch_screen(&self, ended: Arc<dyn Fn(crate::screen::Ended) + Send + Sync>) -> Result<(), String>;

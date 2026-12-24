@@ -15,8 +15,8 @@
 //! - One card at a time per chat: the chat's agent's computer calls run one after another
 //!   (`ChatComputer::lane`), and sub-agents never reach the tools.
 //! - One chat at a time holds the screen (full-screen control), and only for the run the user
-//!   allowed it in: the run ending, the user's own input, ⌃⌥⌘. or turning computer use off
-//!   gives it back (`screen.rs`).
+//!   allowed it in: the run ending, the user's Stop button or ⌃⌥⌘., or turning computer use
+//!   off gives it back (`screen.rs`).
 
 use std::{
     collections::{HashMap, HashSet},
@@ -183,11 +183,11 @@ impl Computer {
         };
         let Some(holder) = holder else { return };
         self.shared.desktop.unwatch_screen();
-        if ended == Ended::StopChord {
+        if ended == Ended::Stopped {
             holder.cancel.cancel();
         }
         if let Some(chat) = self.chats().into_iter().find(|chat| chat.inner.id == holder.chat) {
-            if matches!(ended, Ended::UserInput | Ended::StopChord) {
+            if ended == Ended::Stopped {
                 chat.state().screen_refused = Some(ended.words().to_string());
             }
             chat.signal(Signal::Screen);

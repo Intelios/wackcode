@@ -25,6 +25,8 @@ use crate::{
 
 /// How long the app gets to come to the front.
 const FRONT_LIMIT: Duration = Duration::from_millis(1500);
+/// How long its windows then get to rise above the others.
+const RAISE_LIMIT: Duration = Duration::from_millis(600);
 
 /// The running apps the chat may use (allowed or look-only), never WackCode.
 pub(super) async fn allowed_apps(call: &Call<'_>) -> Vec<AppInfo> {
@@ -63,9 +65,9 @@ pub(super) fn picture_point(call: &Call<'_>, x: f64, y: f64) -> Result<(f64, f64
     Ok((shot.bounds.x + lx, shot.bounds.y + ly))
 }
 
-/// The middle of the element `target` names, as a global point.
+/// The middle of what shows of the element `target` names, as a global point.
 async fn point_of(call: &Call<'_>, app: &AppInfo, window: &WindowInfo, target: &Target, tree: Option<&Node>) -> Result<(f64, f64), String> {
-    let middle = |node: &Node| node.frame.filter(|frame| frame.has_area()).map(|frame| frame.center());
+    let middle = |node: &Node| node.frame.filter(|frame| frame.has_area()).map(|frame| frame.middle_within(window.frame));
     match target {
         Target::At { point, .. } => Ok(*point),
         Target::Ref(reference) => {
@@ -129,6 +131,12 @@ pub(super) async fn perform(call: &Call<'_>, app: &AppInfo, window: &WindowInfo,
                 return Err(format!("{name} wouldn't come to the front."));
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // Its windows follow a moment after the app itself. If they don't, the gate says what is
+        // in the way.
+        let started = std::time::Instant::now();
+        while started.elapsed() < RAISE_LIMIT && desktop.screen_windows().iter().find(|window| window.layer == 0).is_some_and(|window| window.pid != app.pid) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }
     let names: HashMap<i32, String> = running.iter().map(|other| (other.pid, other.identity.name.clone())).collect();

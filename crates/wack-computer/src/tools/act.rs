@@ -187,10 +187,10 @@ fn step_of(action: &str) -> Step {
     }
 }
 
-/// Where the agent's cursor shows an action: the element's middle, or the point. `None` for
+/// Where the agent's cursor shows an action: the middle of what shows of the element, or the point. `None` for
 /// actions with no place on screen (keys, menu commands), which leave it where it is.
-fn cursor_point(act: &Act, tree: Option<&Node>) -> Option<(f64, f64)> {
-    let middle = |node: &Node| node.frame.filter(|frame| frame.has_area()).map(|frame| frame.center());
+fn cursor_point(act: &Act, tree: Option<&Node>, window: Option<geometry::Rect>) -> Option<(f64, f64)> {
+    let middle = |node: &Node| node.frame.filter(|frame| frame.has_area()).map(|frame| frame.middle_within(window));
     let target = match act {
         Act::Click { target, .. } | Act::Type { target, .. } | Act::Scroll { target, .. } | Act::Focus { target } => target,
         Act::Drag { path } => return path.first().copied(),
@@ -324,7 +324,7 @@ pub(super) async fn act(call: &Call<'_>, input: Value) -> Result<ToolOutput, Str
         Act::Drag { path } => path.last().copied(),
         _ => None,
     };
-    if let (Some(marker), Some(point)) = (&marker, cursor_point(&act, before_tree.as_ref())) {
+    if let (Some(marker), Some(point)) = (&marker, cursor_point(&act, before_tree.as_ref(), window.frame)) {
         marker.at(cursor::Target::in_window(app.pid, point, &desktop.screen_windows(), &[]));
     }
     let outcome = if input.screen {

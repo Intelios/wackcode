@@ -41,6 +41,19 @@ impl Rect {
         (self.x + self.width / 2.0, self.y + self.height / 2.0)
     }
 
+    /// The middle of the part of this frame inside `window`: a long document's own middle can be
+    /// far outside the window that scrolls it. A frame wholly outside (a popover) keeps its own.
+    pub fn middle_within(&self, window: Option<Rect>) -> (f64, f64) {
+        match window.filter(|window| self.intersects(window)) {
+            Some(window) => {
+                let (left, top) = (self.x.max(window.x), self.y.max(window.y));
+                let (right, bottom) = ((self.x + self.width).min(window.x + window.width), (self.y + self.height).min(window.y + window.height));
+                ((left + right) / 2.0, (top + bottom) / 2.0)
+            }
+            None => self.center(),
+        }
+    }
+
     /// Finite, with a positive area: a rect SkyLight can use. A window mid-teardown (or one
     /// that is minimized or off every Space) can report CGRectNull, NaN or zero instead, and
     /// SkyLight asserts, aborting the process, on those.
@@ -286,5 +299,19 @@ mod tests {
         assert_eq!(topmost_owner(&[overlay.clone(), own_window, target.clone()], (10.0, 10.0), 42, 100, &[99], describe), HitOwner::Own);
         assert_eq!(topmost_owner(&[overlay.clone(), blocked, target.clone()], (10.0, 10.0), 42, 100, &[99], describe), HitOwner::Blocked("Terminal".into()));
         assert_eq!(topmost_owner(&[overlay, target], (10.0, 10.0), 42, 100, &[99], describe), HitOwner::Target);
+    }
+
+    #[test]
+    fn a_long_document_is_aimed_at_where_it_shows() {
+        let window = Some(rect(177.0, 47.0, 656.0, 422.0));
+        let document = rect(177.0, 79.0, 656.0, 1599.0);
+        assert_eq!(document.middle_within(window), (505.0, 274.0));
+        let scrolled = rect(177.0, -900.0, 656.0, 1599.0);
+        assert_eq!(scrolled.middle_within(window), (505.0, 258.0));
+        let button = rect(200.0, 100.0, 40.0, 20.0);
+        assert_eq!(button.middle_within(window), button.center());
+        let popover = rect(900.0, 100.0, 40.0, 20.0);
+        assert_eq!(popover.middle_within(window), popover.center(), "outside the window it keeps its own");
+        assert_eq!(document.middle_within(None), document.center());
     }
 }

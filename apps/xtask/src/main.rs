@@ -60,13 +60,20 @@ fn cargo_build(release: bool, features: &[&str]) -> Result<(), String> {
     if status.success() { Ok(()) } else { Err("The build failed.".into()) }
 }
 
+/// Licence notices for what the app itself builds in, before the browser's notices.
+fn app_notices() -> Vec<Notice> {
+    vec![
+        // The model catalogue's snapshot is models.dev's data (MIT).
+        Notice::Text { name: "LICENSE.models.dev", contents: wack_catalog::DATA_LICENSE.into() },
+        // Most model/provider marks come from Lobe Icons (MIT).
+        Notice::Text { name: "LICENSE.lobe-icons", contents: wackcore_logos::LICENSE.into() },
+    ]
+}
+
 fn sources(profile_dir: &Path, flavour: Flavour) -> Result<Sources, String> {
     let cef = cef_dll_sys::get_cef_dir()
         .ok_or("The CEF distribution was not found. Build once with `cargo build` so it downloads, and check CEF_PATH in .cargo/config.toml.")?;
-    let mut notices = vec![
-        // The model catalogue's snapshot is models.dev's data (MIT).
-        Notice::Text { name: "LICENSE.models.dev", contents: wack_catalog::DATA_LICENSE.into() },
-    ];
+    let mut notices = app_notices();
     notices.extend(cef_notices(&cef, flavour)?);
     Ok(Sources {
         app: profile_dir.join("wackcode"),
@@ -262,6 +269,21 @@ fn release_bundle() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ships_the_model_data_and_logo_licences() {
+        let notices = app_notices();
+        assert_eq!(notices.len(), 2);
+        let contents = |name: &str| {
+            notices.iter().find_map(|notice| match notice {
+                Notice::Text { name: notice_name, contents } if *notice_name == name => Some(contents.as_str()),
+                _ => None,
+            })
+        };
+        assert_eq!(contents("LICENSE.models.dev"), Some(wack_catalog::DATA_LICENSE));
+        assert_eq!(contents("LICENSE.lobe-icons"), Some(wackcore_logos::LICENSE));
+        assert!(wackcore_logos::LICENSE.contains("Copyright (c) 2023 LobeHub"));
+    }
 
     #[test]
     fn installs_and_replaces_the_whole_release_bundle() {

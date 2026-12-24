@@ -274,7 +274,7 @@ pub fn model_pill(
         .border_color(theme.border_strong)
         .hover(|pill| pill.bg(theme.hover))
         .child(chevron.view(px(14.), theme.text_soft))
-        .children(brand.map(|brand| brand.view(px(14.), theme)))
+        .children(brand.map(|brand| crate::brand::view(brand, px(14.), theme)))
         .child(div().min_w_0().truncate().typography(Type::UiStrong).text_color(theme.text_soft).child(label.into()))
 }
 

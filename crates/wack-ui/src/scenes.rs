@@ -1142,8 +1142,8 @@ pub fn all() -> Vec<Scene> {
         },
         Scene {
             name: "model-logos",
-            description: "All 25 model provider logos in light, dark and Mono, plus composer states for Logos On, custom model, and Logos Off.",
-            size: size(px(820.), px(780.)),
+            description: "Every WackCore model and maker logo in light, dark and Mono, plus composer states for Logos On, custom model, and Logos Off.",
+            size: size(px(820.), px(820.)),
             build: |_, cx| {
                 let drawn = || Input::Drawn { text: None, placeholder: crate::chat::FOLLOW_UP_PLACEHOLDER.into() };
                 let rows = vec![
@@ -4559,7 +4559,7 @@ impl Render for ComposerSheet {
     }
 }
 
-/// All 25 model provider logos, then composer rows showing On, unknown custom model, and Off.
+/// Every WackCore model and maker logo, then composer rows showing On, unknown custom model, and Off.
 struct ModelLogosSheet {
     rows: Vec<(&'static str, ComposerData)>,
 }
@@ -4589,7 +4589,7 @@ impl Render for ModelLogosSheet {
                     .flex()
                     .items_center()
                     .gap(px(7.))
-                    .child(brand.view(px(14.), &theme))
+                    .child(crate::brand::view(brand, px(14.), &theme))
                     .child(gpui::div().min_w_0().truncate().typography(Type::Ui).text_color(theme.text_soft).child(brand.name()))
             }));
         let composers = gpui::div().flex().flex_col().gap(px(16.)).children(self.rows.iter().enumerate().map(|(index, (caption, data))| {
@@ -4613,7 +4613,7 @@ impl Render for ModelLogosSheet {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .child(gpui::div().typography(Type::Label).text_color(theme.text_dim).child("All 25 provider logos (14 px)"))
+                    .child(gpui::div().typography(Type::Label).text_color(theme.text_dim).child(format!("All {} provider logos (14 px)", crate::brand::Brand::ALL.len())))
                     .child(grid),
             )
             .child(composers)

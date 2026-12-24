@@ -8,8 +8,9 @@ publish.workspace = true
 [dependencies]
 # Only to find the CEF distribution the build downloaded (`get_cef_dir`).
 cef-dll-sys.workspace = true
-# Only for the licence of the model data it builds in, which the app ships.
+# Only for the licences of the model data and logos it builds in, which the app ships.
 wack-catalog.workspace = true
+wackcore-logos.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

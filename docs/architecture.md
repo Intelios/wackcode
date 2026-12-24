@@ -26,14 +26,15 @@ crates/wack-cli    `wack`: the agent without the app
 From [WackCore](https://github.com/Intelios/WackCore), the engine shared with other apps, pinned in `Cargo.toml`:
 
 ```
-wack-llm       (wackcore-providers) provider wire formats, streaming events, usage, retries
-wack-catalog   (wackcore-catalog) the model catalogue: context, max output, efforts and vision from models.dev, bundled and refreshable
-wackcore-agent when to compact, token estimates, where to cut, the conversation as text for a summary
+wack-llm        (wackcore-providers) provider wire formats, streaming events, usage, retries
+wack-catalog    (wackcore-catalog) the model catalogue: context, max output, efforts and vision from models.dev, bundled and refreshable
+wackcore-agent  when to compact, token estimates, where to cut, the conversation as text for a summary
+wackcore-logos  model/maker logos as SVG, which one a name wears, and the Lobe Icons licence
 ```
 
-WackCore holds nothing that is only WackCode's. The name, tool group and settings page that go into requests and errors are passed in from `wack-core/src/identity.rs`. A change to any of these three crates is made and tested there, then reaches this app by bumping the pin.
+WackCore holds nothing that is only WackCode's. The name, tool group and settings page that go into requests and errors are passed in from `wack-core/src/identity.rs`. A change to any of these four crates is made and tested there, then reaches this app by bumping the pin.
 
-Dependencies point downwards only: `wack-ui` → `wack-core` → `wack-agent` → `wack-llm`, with `wack-tools`, `wack-web` and `wack-mcp` beside the agent. `wack-browser` sits beside them too: `wack-core` hands a chat's `ChatTabs` to every run, and `wack-ui` lends the engine the window's view. `wack-canvas` sits on `wack-browser` and `wack-agent` the same way: a chat owns its `Canvases`, and `wack-core` hands them to every run. `wack-computer` sits beside them on `wack-agent`: the app owns one `Computer`, each Code chat owns its `ChatComputer` (grants, the access card), and `wack-core` hands it to the chat's runs. `wack-catalog` depends on nothing of ours: `wack-core/catalog.rs` keeps it on disk and fills model rows from it.
+Dependencies point downwards only: `wack-ui` → `wack-core` → `wack-agent` → `wack-llm`, with `wack-tools`, `wack-web` and `wack-mcp` beside the agent. `wack-ui` also adapts `wackcore-logos` to GPUI; `apps/xtask` reads its licence for the bundle, and neither gives WackCore a GUI dependency. `wack-browser` sits beside them too: `wack-core` hands a chat's `ChatTabs` to every run, and `wack-ui` lends the engine the window's view. `wack-canvas` sits on `wack-browser` and `wack-agent` the same way: a chat owns its `Canvases`, and `wack-core` hands them to every run. `wack-computer` sits beside them on `wack-agent`: the app owns one `Computer`, each Code chat owns its `ChatComputer` (grants, the access card), and `wack-core` hands it to the chat's runs. `wack-catalog` depends on nothing of ours: `wack-core/catalog.rs` keeps it on disk and fills model rows from it.
 
 ## The one boundary that matters
 

@@ -7371,7 +7371,6 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "pulldown-cmark",
  "raw-window-handle",
- "regex",
  "serde",
  "serde_json",
  "syntect",
@@ -7382,6 +7381,7 @@ dependencies = [
  "wack-canvas",
  "wack-computer",
  "wack-core",
+ "wackcore-logos",
 ]
 
 [[package]]
@@ -7422,16 +7422,16 @@ dependencies = [
 
 [[package]]
 name = "wackcore-agent"
-version = "0.1.0"
-source = "git+https://github.com/Intelios/WackCore?rev=938e4b703db7615cc064f9512cfc1f2fcb0e0571#938e4b703db7615cc064f9512cfc1f2fcb0e0571"
+version = "1.0.0"
+source = "git+https://github.com/Intelios/WackCore?rev=b67a22cf5dc0f0785e0f57beb072bbd5c99f1e3c#b67a22cf5dc0f0785e0f57beb072bbd5c99f1e3c"
 dependencies = [
  "wackcore-providers",
 ]
 
 [[package]]
 name = "wackcore-catalog"
-version = "0.1.0"
-source = "git+https://github.com/Intelios/WackCore?rev=938e4b703db7615cc064f9512cfc1f2fcb0e0571#938e4b703db7615cc064f9512cfc1f2fcb0e0571"
+version = "1.0.0"
+source = "git+https://github.com/Intelios/WackCore?rev=b67a22cf5dc0f0785e0f57beb072bbd5c99f1e3c#b67a22cf5dc0f0785e0f57beb072bbd5c99f1e3c"
 dependencies = [
  "reqwest",
  "serde",
@@ -7442,13 +7442,21 @@ dependencies = [
 
 [[package]]
 name = "wackcore-identity"
-version = "0.1.0"
-source = "git+https://github.com/Intelios/WackCore?rev=938e4b703db7615cc064f9512cfc1f2fcb0e0571#938e4b703db7615cc064f9512cfc1f2fcb0e0571"
+version = "1.0.0"
+source = "git+https://github.com/Intelios/WackCore?rev=b67a22cf5dc0f0785e0f57beb072bbd5c99f1e3c#b67a22cf5dc0f0785e0f57beb072bbd5c99f1e3c"
+
+[[package]]
+name = "wackcore-logos"
+version = "1.0.0"
+source = "git+https://github.com/Intelios/WackCore?rev=b67a22cf5dc0f0785e0f57beb072bbd5c99f1e3c#b67a22cf5dc0f0785e0f57beb072bbd5c99f1e3c"
+dependencies = [
+ "regex",
+]
 
 [[package]]
 name = "wackcore-providers"
-version = "0.1.0"
-source = "git+https://github.com/Intelios/WackCore?rev=938e4b703db7615cc064f9512cfc1f2fcb0e0571#938e4b703db7615cc064f9512cfc1f2fcb0e0571"
+version = "1.0.0"
+source = "git+https://github.com/Intelios/WackCore?rev=b67a22cf5dc0f0785e0f57beb072bbd5c99f1e3c#b67a22cf5dc0f0785e0f57beb072bbd5c99f1e3c"
 dependencies = [
  "async-trait",
  "futures",
@@ -8362,6 +8370,7 @@ dependencies = [
  "cef-dll-sys",
  "tempfile",
  "wackcore-catalog",
+ "wackcore-logos",
 ]
 
 [[package]]

@@ -452,7 +452,7 @@ impl RenderOnce for Composer {
                             pill.tooltip(tip(why)).child(Icon::Alert.view(px(12.), theme.warning))
                         })
                         .when(missing.is_none(), |pill| {
-                            pill.when_some(data.brand, |pill, brand| pill.child(brand.view(px(14.), &theme)))
+                            pill.when_some(data.brand, |pill, brand| pill.child(crate::brand::view(brand, px(14.), &theme)))
                         })
                         .child(label)
                         // The chevron's room: it is drawn right after the name as shown.
@@ -2824,7 +2824,7 @@ impl RenderOnce for ModelPicker {
                 row(("menu-item", models_of * 1000 + number))
                     .when(item.selected, |row| row.bg(theme.accent_wash))
                     .cursor_pointer().on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
-                    .when_some(item.brand, |row, brand| row.child(brand.view(px(14.), &theme)))
+                    .when_some(item.brand, |row, brand| row.child(crate::brand::view(brand, px(14.), &theme)))
                     .child(
                         div()
                             .flex_1()
@@ -3030,7 +3030,7 @@ impl RenderOnce for CrewPicker {
                         .hover(|row| row.bg(theme.hover))
                         .when(item.selected, |row| row.bg(theme.accent_wash))
                         .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
-                        .when_some(item.brand, |row, brand| row.child(brand.view(px(14.), &theme)))
+                        .when_some(item.brand, |row, brand| row.child(crate::brand::view(brand, px(14.), &theme)))
                         .child(
                             div()
                                 .flex_1()

@@ -190,4 +190,4 @@ If you're digging into the codebase, start with [`AGENTS.md`](AGENTS.md) and [`d
 
 ## License
 
-WackCode is free software licensed under the [GNU Affero General Public License v3.0](LICENSE.txt). Bundled model metadata comes from [models.dev](https://models.dev) (MIT), and the embedded browser builds on [CEF](https://bitbucket.org/chromiumembedded/cef) and Chromium.
+WackCode is free software licensed under the [GNU Affero General Public License v3.0](LICENSE.txt). Bundled model metadata comes from [models.dev](https://models.dev) (MIT), and the embedded browser builds on [CEF](https://bitbucket.org/chromiumembedded/cef) and Chromium. Model and provider logos come from [WackCore](https://github.com/Intelios/WackCore), mostly [Lobe Icons](https://github.com/lobehub/lobe-icons) (MIT); the marks are trademarks of their owners and appear only to identify whose model is shown. Their notices ship in the app's `Contents/Resources` folder.

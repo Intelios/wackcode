@@ -7,7 +7,8 @@
 //!   Info.plist
 //!   MacOS/WackCode                                   the app (`wackcode`)
 //!   Resources/AppIcon.icns
-//!   Resources/LICENSE.models.dev                     licence notices: the app's own data, and
+//!   Resources/LICENSE.models.dev                     licence notices: the app's own data,
+//!   Resources/LICENSE.lobe-icons                     the model/provider logos,
 //!   Resources/LICENSE.cef.txt                        with the browser CEF's BSD licence and
 //!   Resources/CREDITS.chromium.html                  Chromium's credits
 //!   Frameworks/Chromium Embedded Framework.framework
@@ -24,11 +25,12 @@
 //!   stays outside the bundle: codesign treats every file in `Contents/Frameworks` as code. Symlinks inside it are
 //!   kept as symlinks, as a framework's `Versions/Current` requires.
 //! - The executables are copied on every run, so the bundle always holds the binaries just built.
-//! - Licence notices ship in `Resources` (`Notice`): models.dev's data, and with the browser
-//!   CEF's BSD licence and Chromium's credits, which distributing the framework requires. A
-//!   release bundle is not written without the browser's two; a dev bundle warns and ships
-//!   what it has. The licence text comes from `main.rs`, out of the archive the distribution
-//!   arrived in (the extraction keeps the credits but deletes the licence).
+//! - Licence notices ship in `Resources` (`Notice`): models.dev's data and Lobe Icons' logo
+//!   drawings, and with the browser CEF's BSD licence and Chromium's credits, which distributing
+//!   the framework requires. A release bundle is not written without the browser's two; a dev
+//!   bundle warns and ships what it has. CEF's licence text comes from `main.rs`, out of the
+//!   archive the distribution arrived in (the extraction keeps the credits but deletes the
+//!   licence).
 
 use std::{
     fs, io,
@@ -97,9 +99,9 @@ pub struct Sources {
     pub version: String,
 }
 
-/// A licence notice the bundle ships in `Resources`. The two kinds exist because CEF's licence
-/// arrives as text, read out of the archive the distribution came in (`main.rs`), while the
-/// other notices are files.
+/// A licence notice the bundle ships in `Resources`: text held in memory (models.dev, Lobe
+/// Icons, and CEF's licence read from its archive) or a file copied from disk (Chromium's
+/// credits).
 pub enum Notice {
     /// A file on disk, copied in under `name`.
     File { from: PathBuf, name: &'static str },
@@ -324,6 +326,7 @@ mod tests {
             notices: vec![
                 Notice::File { from: root.join("LICENSE.data"), name: "LICENSE.data" },
                 Notice::File { from: root.join("credits.html"), name: "CREDITS.chromium.html" },
+                Notice::Text { name: "LICENSE.lobe-icons", contents: "Lobe Icons MIT".into() },
                 Notice::Text { name: "LICENSE.cef.txt", contents: "BSD-3-Clause".into() },
             ],
             cef: cef.clone(),
@@ -338,6 +341,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&executable).unwrap(), "app");
         assert_eq!(fs::read_to_string(app.join("Contents/Resources/LICENSE.data")).unwrap(), "MIT");
         assert_eq!(fs::read_to_string(app.join("Contents/Resources/CREDITS.chromium.html")).unwrap(), "credits");
+        assert_eq!(fs::read_to_string(app.join("Contents/Resources/LICENSE.lobe-icons")).unwrap(), "Lobe Icons MIT");
         assert_eq!(fs::read_to_string(app.join("Contents/Resources/LICENSE.cef.txt")).unwrap(), "BSD-3-Clause");
         let copied = app.join("Contents/Frameworks").join(FRAMEWORK);
         assert!(fs::symlink_metadata(copied.join("Versions/Current")).unwrap().file_type().is_symlink());

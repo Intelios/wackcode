@@ -18,13 +18,15 @@ wack-browser = { path = "crates/wack-browser" }
 wack-canvas = { path = "crates/wack-canvas" }
 wack-computer = { path = "crates/wack-computer" }
 
-# The model engine and catalogue, shared with other apps (https://github.com/Intelios/WackCore).
-# They began here as crates/wack-llm and crates/wack-catalog and keep those names in the code.
-# Like GPUI, a change there reaches this app only when this is bumped, as its own task: the
-# recordings in WackCore hold what each request looks like, so read their diff first.
-wack-llm = { package = "wackcore-providers", git = "https://github.com/Intelios/WackCore", rev = "938e4b703db7615cc064f9512cfc1f2fcb0e0571" }
-wack-catalog = { package = "wackcore-catalog", git = "https://github.com/Intelios/WackCore", rev = "938e4b703db7615cc064f9512cfc1f2fcb0e0571" }
-wackcore-agent = { git = "https://github.com/Intelios/WackCore", rev = "938e4b703db7615cc064f9512cfc1f2fcb0e0571" }
+# The model engine, catalogue, compaction and logos, shared with other apps
+# (https://github.com/Intelios/WackCore). The provider, catalogue, compaction and logo code began
+# here, and keeps the names this app uses for it. All four crates move as one pin, as their own task.
+# Provider changes need particular care: the recordings in WackCore hold what each request looks
+# like, so read their diff first.
+wack-llm = { package = "wackcore-providers", git = "https://github.com/Intelios/WackCore", rev = "b67a22cf5dc0f0785e0f57beb072bbd5c99f1e3c" }
+wack-catalog = { package = "wackcore-catalog", git = "https://github.com/Intelios/WackCore", rev = "b67a22cf5dc0f0785e0f57beb072bbd5c99f1e3c" }
+wackcore-agent = { git = "https://github.com/Intelios/WackCore", rev = "b67a22cf5dc0f0785e0f57beb072bbd5c99f1e3c" }
+wackcore-logos = { git = "https://github.com/Intelios/WackCore", rev = "b67a22cf5dc0f0785e0f57beb072bbd5c99f1e3c" }
 
 # GPUI comes from one pinned revision of zeronsh/zui, a standalone extraction of Zed's GPUI that
 # adds backdrop blur, edge fade and transparent-window support. All three crates must share the

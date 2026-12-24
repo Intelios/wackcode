@@ -233,7 +233,7 @@ fn model_list(data: &TitlesData, words: &Words, theme: &Theme) -> impl IntoEleme
                 .cursor_pointer()
                 .hover(|row| row.bg(theme.hover))
                 .on_click(send(action))
-                .when_some(listed.brand, |row, brand| row.child(brand.view(px(14.), theme)))
+                .when_some(listed.brand, |row, brand| row.child(brand::view(brand, px(14.), theme)))
                 .child(div().flex_1().min_w_0().truncate().typography(Type::Ui).text_color(theme.text).child(listed.model.clone()))
                 .when(ticked, |row| row.child(Icon::Check.view(px(14.), theme.accent_text)))
                 // The automation socket takes only fixed names.

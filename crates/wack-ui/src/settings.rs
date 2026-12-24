@@ -1469,7 +1469,7 @@ fn add_connection(empty: bool, waiting: bool, theme: &Theme) -> impl IntoElement
                     .when(!waiting, |tile| tile.cursor_pointer()
                         .hover(|tile| tile.bg(theme.hover).border_color(theme.border_strong)).on_click(dispatch(ConnectChatGpt)))
                     .child(div().flex_none().size(px(34.)).rounded_full().bg(theme.hover).flex().items_center().justify_center()
-                        .child(crate::brand::Brand::Openai.view(px(20.), theme)))
+                        .child(crate::brand::view(crate::brand::Brand::Openai, px(20.), theme)))
                     .child(div().flex_1().min_w_0().flex().flex_col().gap(px(3.))
                         .child(div().typography(Type::UiStrong).text_color(theme.text)
                             .child(if waiting { "Waiting for ChatGPT…" } else { "Continue with ChatGPT" }))
@@ -1877,7 +1877,7 @@ fn chatgpt_card(editor: &ProviderEditor, plan: &wack_core::chatgpt::Config, them
                     .flex()
                     .items_center()
                     .gap(px(10.))
-                    .child(crate::brand::Brand::Openai.view(px(24.), theme))
+                    .child(crate::brand::view(crate::brand::Brand::Openai, px(24.), theme))
                     .child(
                         div()
                             .flex_1()

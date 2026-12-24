@@ -261,20 +261,16 @@ pub struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
-        Ok(FILES
-            .iter()
-            .chain(crate::brand::FILES.iter())
-            .find(|(name, _)| *name == path)
-            .map(|(_, bytes)| Cow::Borrowed(*bytes)))
+        if let Some(bytes) = crate::brand::asset(path) {
+            return Ok(Some(Cow::Borrowed(bytes)));
+        }
+        Ok(FILES.iter().find(|(name, _)| *name == path).map(|(_, bytes)| Cow::Borrowed(*bytes)))
     }
 
     fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
-        Ok(FILES
-            .iter()
-            .chain(crate::brand::FILES.iter())
-            .filter(|(name, _)| name.starts_with(path))
-            .map(|(name, _)| SharedString::new_static(name))
-            .collect())
+        let mut names: Vec<SharedString> = FILES.iter().map(|(name, _)| SharedString::new_static(name)).collect();
+        names.extend(crate::brand::asset_keys().into_iter().map(SharedString::from));
+        Ok(names.into_iter().filter(|name| name.as_ref().starts_with(path)).collect())
     }
 }
 

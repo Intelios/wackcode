@@ -31,7 +31,14 @@ pub type Rgb = [f64; 3];
 #[derive(Debug, Clone, PartialEq)]
 pub struct Appearance {
     pub accent: Rgb,
-    /// The arrow's contrasting edge.
+    /// The accent and the hues beside it: what the cursor, the label's rim and the screen's
+    /// glow shimmer through.
+    pub shimmer: [Rgb; 3],
+    /// Ink on a fill in the accent.
+    pub on_accent: Rgb,
+    /// The accent as a small sign on `surface`.
+    pub mark: Rgb,
+    /// The cursor's contrasting edge.
     pub outline: Rgb,
     /// The label's ground.
     pub surface: Rgb,
@@ -43,7 +50,7 @@ impl Default for Appearance {
     /// The default theme, for an action before the app has sent its own.
     fn default() -> Self {
         let hex = |value: u32| [((value >> 16) & 0xff) as f64 / 255.0, ((value >> 8) & 0xff) as f64 / 255.0, (value & 0xff) as f64 / 255.0];
-        Self { accent: hex(0xc2ee4a), outline: hex(0x111310), surface: hex(0x1c1f1a), text: hex(0xecefe6), muted: hex(0x9ba394) }
+        Self { accent: hex(0xc2ee4a), shimmer: [hex(0xffda00), hex(0xc2ee4a), hex(0x28f5a1)], on_accent: hex(0x101300), mark: hex(0xc2ee4a), outline: hex(0x111310), surface: hex(0x1c1f1a), text: hex(0xecefe6), muted: hex(0x9ba394) }
     }
 }
 
@@ -112,18 +119,28 @@ pub(crate) fn drawn(window: &WindowEntry, skip: &[u32]) -> bool {
 }
 
 /// Seconds the tip takes to glide to a new point.
-pub(crate) const GLIDE: f64 = 0.22;
+pub(crate) const GLIDE: f64 = 0.34;
+/// How far a glide bows out from the straight line, as a share of its length.
+const BOW: f64 = 0.09;
 
 pub(crate) fn ease_out(t: f64) -> f64 {
     1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
 }
 
-/// The tip `elapsed` seconds into a glide. Reduced motion jumps straight to the target.
+fn ease_in_out(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 { 4.0 * t.powi(3) } else { 1.0 - (2.0 - 2.0 * t).powi(3) / 2.0 }
+}
+
+/// The tip `elapsed` seconds into a glide: eased at both ends, along a slight arc. Reduced
+/// motion jumps straight to the target.
 pub(crate) fn glide(from: Option<(f64, f64)>, to: (f64, f64), elapsed: f64, reduced: bool) -> (f64, f64) {
     match from {
         Some(from) if !reduced && elapsed < GLIDE => {
-            let t = ease_out(elapsed / GLIDE);
-            (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t)
+            let t = ease_in_out(elapsed / GLIDE);
+            let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+            let bow = (t * std::f64::consts::PI).sin() * BOW;
+            (from.0 + dx * t + dy * bow, from.1 + dy * t - dx * bow)
         }
         _ => to,
     }
@@ -151,6 +168,42 @@ pub(crate) struct Marker {
 impl Marker {
     pub fn tip(&self, now: Instant, reduced: bool) -> (f64, f64) {
         glide(self.from, self.target.point, now.duration_since(self.moved).as_secs_f64(), reduced)
+    }
+
+    /// The tip's speed in points a second, across and down; still under Reduce Motion.
+    pub fn velocity(&self, now: Instant, reduced: bool) -> (f64, f64) {
+        const STEP: f64 = 1.0 / 60.0;
+        let elapsed = now.duration_since(self.moved).as_secs_f64();
+        if self.from.is_none() || reduced || elapsed >= GLIDE + STEP {
+            return (0.0, 0.0);
+        }
+        let at = |elapsed: f64| glide(self.from, self.target.point, elapsed.max(0.0), false);
+        let (here, before) = (at(elapsed), at(elapsed - STEP));
+        ((here.0 - before.0) / STEP, (here.1 - before.1) / STEP)
+    }
+
+    /// The comet's tail: points [`TAIL_GAP`] apart along the way the tip came in the last
+    /// [`TAIL_TIME`], nearest first, as offsets from the tip.
+    pub fn tail(&self, now: Instant, reduced: bool) -> Vec<(f64, f64)> {
+        const STEP: f64 = 0.001;
+        let elapsed = now.duration_since(self.moved).as_secs_f64();
+        let mut tail = Vec::new();
+        if self.from.is_none() || reduced || elapsed >= GLIDE + TAIL_TIME {
+            return tail;
+        }
+        let tip = self.tip(now, false);
+        let (mut last, mut travelled, mut ago) = (tip, 0.0, 0.0);
+        while ago < TAIL_TIME && ago < elapsed && tail.len() < TAIL {
+            ago += STEP;
+            let at = glide(self.from, self.target.point, (elapsed - ago).max(0.0), false);
+            travelled += (at.0 - last.0).hypot(at.1 - last.1);
+            last = at;
+            if travelled >= TAIL_GAP {
+                travelled = 0.0;
+                tail.push((at.0 - tip.0, at.1 - tip.1));
+            }
+        }
+        tail
     }
 
     /// Seconds since the tip arrived at its point (negative while still gliding).
@@ -476,10 +529,17 @@ pub(crate) fn appkit_point(point: (f64, f64), primary_top: f64) -> (f64, f64) {
     (point.0, primary_top - point.1)
 }
 
-/// Room around the tip for the bead trail and the click ping.
-pub(crate) const MARGIN: f64 = 36.0;
-pub(crate) const WIDTH: f64 = 300.0;
-pub(crate) const HEIGHT: f64 = 88.0;
+/// The tail: at most this many drops, this far apart, from this much of the past.
+pub(crate) const TAIL: usize = 8;
+const TAIL_GAP: f64 = 10.0;
+pub(crate) const TAIL_TIME: f64 = 0.12;
+
+/// Room around the tip for the tail and the click's ripples.
+pub(crate) const MARGIN: f64 = 100.0;
+pub(crate) const WIDTH: f64 = 410.0;
+pub(crate) const HEIGHT: f64 = 176.0;
+/// Room the label needs below the tip; with less, it goes above.
+const LABEL_ROOM: f64 = 58.0;
 
 /// The panel's frame for a tip at `point` (AppKit coordinates) on `screen`, the tip inside the
 /// flipped view, and whether the arrow flips left or up: room for the trail and ping around the
@@ -492,7 +552,7 @@ pub(crate) fn layout(point: (f64, f64), screen: Rect) -> (Rect, (f64, f64), bool
     let x = desired_x.clamp(screen.x, (screen.x + screen.width - WIDTH).max(screen.x));
     let y = (point.1 - HEIGHT + MARGIN).clamp(screen.y, (screen.y + screen.height - HEIGHT).max(screen.y));
     let tip = (point.0 - x, y + HEIGHT - point.1);
-    (Rect { x, y, width: WIDTH, height: HEIGHT }, tip, mirror_x, tip.1 > HEIGHT - 42.0)
+    (Rect { x, y, width: WIDTH, height: HEIGHT }, tip, mirror_x, tip.1 > HEIGHT - LABEL_ROOM)
 }
 
 #[cfg(test)]
@@ -620,13 +680,34 @@ mod tests {
     }
 
     #[test]
-    fn glides_ease_out_and_reduced_motion_jumps() {
+    fn glides_ease_both_ways_and_reduced_motion_jumps() {
         let from = Some((0.0, 0.0));
         let half = glide(from, (100.0, 0.0), GLIDE / 2.0, false);
-        assert!(half.0 > 50.0 && half.0 < 100.0, "ease-out is past halfway at half time");
+        assert!((half.0 - 50.0).abs() < 1e-9 && (half.1 + 9.0).abs() < 1e-9, "halfway at half time, bowed off the line: {half:?}");
+        assert!(glide(from, (100.0, 0.0), GLIDE / 10.0, false).0 < 5.0, "it sets off gently");
         assert_eq!(glide(from, (100.0, 0.0), GLIDE / 2.0, true), (100.0, 0.0));
         assert_eq!(glide(from, (100.0, 0.0), GLIDE, false), (100.0, 0.0));
         assert_eq!(glide(None, (100.0, 0.0), 0.0, false), (100.0, 0.0));
+    }
+
+    #[test]
+    fn the_tail_follows_a_glide_inside_the_panel_and_reduced_motion_has_none() {
+        let cursor = Cursor::headless();
+        let s = session(&cursor, 1);
+        s.begin(Kind::Clicking, None).at(Some(target()));
+        let still = marker(&cursor).unwrap();
+        assert!(still.tail(still.moved, false).is_empty() && still.velocity(still.moved, false) == (0.0, 0.0), "no glide yet");
+        s.begin(Kind::Clicking, None).at(Some(Target { point: (580.0, 400.0), ..target() }));
+        let m = marker(&cursor).unwrap();
+        let middle = m.moved + std::time::Duration::from_secs_f64(GLIDE / 2.0);
+        let tail = m.tail(middle, false);
+        assert_eq!(tail.len(), TAIL);
+        assert!(tail.iter().all(|(x, y)| x.hypot(*y) < MARGIN), "the panel holds it: {tail:?}");
+        assert!(tail[0].0 < 0.0 && tail[TAIL - 1].0 < tail[0].0, "behind the tip, nearest first");
+        assert!(m.velocity(middle, false).0 > 500.0);
+        assert!(m.tail(middle, true).is_empty() && m.velocity(middle, true) == (0.0, 0.0));
+        let after = m.moved + std::time::Duration::from_secs(1);
+        assert!(m.tail(after, false).is_empty() && m.velocity(after, false) == (0.0, 0.0));
     }
 
     #[test]

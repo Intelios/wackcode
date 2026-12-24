@@ -1,5 +1,6 @@
-//! The agent's cursor on screen: a borderless panel that draws the marker. Ported from
-//! version 2's `computer_use/cursor/native.rs`.
+//! The agent's cursor on screen: a borderless panel that draws the marker, a liquid comet. Its
+//! point is exactly where the agent acts; the drop behind it stretches with speed, squashes on a
+//! click and shows each kind of action, and a label beside it says what the agent is doing.
 //!
 //! Invariants:
 //! - AppKit objects live only in main-thread storage. The panel takes no input, is invisible
@@ -14,7 +15,7 @@
 
 use std::{
     cell::RefCell,
-    f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU},
+    f64::consts::{FRAC_PI_2, PI},
     ptr::NonNull,
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
     time::{Duration, Instant},
@@ -22,14 +23,14 @@ use std::{
 
 use block2::RcBlock;
 use objc2::{
-    DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::Retained,
     runtime::{AnyObject, ProtocolObject},
 };
 use objc2_app_kit::{
-    NSBackingStoreType, NSBezierPath, NSColor, NSFont, NSFontAttributeName, NSFontWeightRegular, NSFontWeightSemibold,
-    NSForegroundColorAttributeName, NSGraphicsContext, NSLineJoinStyle, NSPanel, NSScreen, NSShadow, NSStringDrawing, NSView,
-    NSWindowCollectionBehavior, NSWindowOrderingMode, NSWindowSharingType, NSWindowStyleMask, NSWorkspace,
+    NSBackingStoreType, NSBezierPath, NSColor, NSColorSpace, NSFont, NSFontAttributeName, NSFontWeightRegular, NSFontWeightSemibold,
+    NSForegroundColorAttributeName, NSGradient, NSGradientDrawingOptions, NSGraphicsContext, NSLineCapStyle, NSLineJoinStyle, NSPanel, NSScreen, NSShadow, NSStringDrawing, NSView,
+    NSWindowCollectionBehavior, NSWindowOrderingMode, NSWindowSharingType, NSWindowStyleMask, NSWindingRule, NSWorkspace,
 };
 use objc2_foundation::{
     NSArray, NSDictionary, NSNotification, NSNotificationCenter, NSObjectProtocol, NSOperationQueue, NSPoint, NSRect,
@@ -69,13 +70,11 @@ pub fn cursor() -> Cursor {
 const STATUS_LEVEL: isize = 25;
 /// Failed stacking attempts before a marker falls back to status level.
 const STACK_TRIES: u32 = 3;
-const APPEAR: f64 = 0.18;
-/// Seconds after landing: beads collapse into the tip, then the ping ring spreads.
-const COLLAPSE: f64 = 0.12;
-const PING: f64 = 0.5;
-const TRAIL: usize = 4;
-const TRAIL_STEP: f64 = 0.035;
-const TRAIL_FADE: f64 = 0.1;
+const APPEAR: f64 = 0.3;
+/// Seconds after landing until a click's ripples are gone.
+const RIPPLES: f64 = 0.78;
+/// The speed, in points a second, at which the drop is stretched all the way.
+const FULL_STRETCH: f64 = 1600.0;
 /// The name on the label.
 const NAME: &str = "WackCode";
 
@@ -85,24 +84,19 @@ struct Drawing {
     tip: (f64, f64),
     mirror_x: bool,
     mirror_y: bool,
+    kind: Kind,
     label: String,
     resting: bool,
-    /// Fade-in, 0–1.
-    opacity: f64,
-    /// Arrow scale: the fade-in's grow and a press's dip.
-    scale: f64,
-    /// A scroll's downward nudge, in points.
-    nudge: f64,
-    /// Trail beads as offsets from the tip, with their fade.
-    trail: Vec<(f64, f64, f64)>,
-    /// Click beads converging on the tip, 0–1; negative when none.
-    collapse: f64,
-    /// Click ping ring, 0–1; negative when none.
-    ping: f64,
-    /// Reduced motion's still ring for a click.
-    flash: bool,
-    /// Phase of the label's orbiting beads; `None` draws a still dot.
-    orbit: Option<f64>,
+    /// The fade-in and grow, 0–1.
+    appear: f64,
+    /// The tip's speed, in points a second.
+    velocity: (f64, f64),
+    /// The tail's drops as offsets from the tip, nearest first.
+    tail: Vec<(f64, f64)>,
+    /// Seconds since the action reached its point, while that shows; `None` before and after.
+    acted: Option<f64>,
+    /// Seconds into the action, for what moves while it lasts; `None` holds everything still.
+    clock: Option<f64>,
     /// Debug frames only: a ground to judge contrast against.
     backdrop: Option<Rgb>,
 }
@@ -453,78 +447,22 @@ fn animate(marker: &Marker, appearance: Appearance, now: Instant, reduced: bool,
     let secs = |from: Instant| now.duration_since(from).as_secs_f64();
     let resting = marker.completed.is_some_and(|end| now.duration_since(end) >= Duration::from_millis(600));
     // Time since this action reached its point: the later of the landing and its start.
-    let acted = marker.since_landing(now, reduced).min(secs(marker.started));
-    let appear = if reduced { 1.0 } else { (secs(marker.shown) / APPEAR).min(1.0) };
-    let opacity = cursor::ease_out(appear);
-    let mut scale = 0.6 + 0.4 * cursor::ease_out(appear);
-    let mut nudge = 0.0;
-    let (mut collapse, mut ping, mut flash) = (-1.0, -1.0, false);
-    let mut busy = appear < 1.0;
-    if acted >= 0.0 {
-        match marker.kind {
-            Kind::Clicking if reduced => flash = acted < 0.3,
-            Kind::Clicking => {
-                if acted < COLLAPSE {
-                    collapse = acted / COLLAPSE;
-                }
-                if (COLLAPSE * 0.6..PING).contains(&acted) {
-                    ping = (acted - COLLAPSE * 0.6) / (PING - COLLAPSE * 0.6);
-                }
-                busy |= acted < PING;
-            }
-            Kind::Pressing if !reduced && acted < 0.2 => {
-                scale *= 1.0 - 0.1 * (PI * acted / 0.2).sin();
-                busy = true;
-            }
-            Kind::Scrolling if !reduced && acted < 0.24 => {
-                nudge = 3.0 * (PI * acted / 0.24).sin();
-                busy = true;
-            }
-            _ => {}
-        }
-    }
-    let mut trail = Vec::new();
-    let moved = secs(marker.moved);
-    if let (Some(from), false) = (marker.from, reduced)
-        && moved < cursor::GLIDE + TRAIL_FADE
-    {
-        busy = true;
-        let fade = 1.0 - ((moved - cursor::GLIDE) / TRAIL_FADE).clamp(0.0, 1.0);
-        let head = cursor::glide(Some(from), marker.target.point, moved, false);
-        for step in 1..=TRAIL {
-            let at = moved - step as f64 * TRAIL_STEP;
-            if at < 0.0 {
-                break;
-            }
-            let bead = cursor::glide(Some(from), marker.target.point, at, false);
-            trail.push((bead.0 - head.0, bead.1 - head.1, fade));
-        }
-    }
-    let orbit = (!resting && !reduced).then(|| secs(marker.started) / 1.2 * TAU);
-    let drawing = Drawing {
-        appearance,
-        tip,
-        mirror_x,
-        mirror_y,
-        label: marker.label(resting),
-        resting,
-        opacity,
-        scale,
-        nudge,
-        trail,
-        collapse,
-        ping,
-        flash,
-        orbit,
-        backdrop: None,
-    };
+    let since = marker.since_landing(now, reduced).min(secs(marker.started));
+    let shows = if reduced { 0.3 } else { RIPPLES };
+    let acted = (0.0..shows).contains(&since).then_some(if reduced { 0.0 } else { since });
+    let appear = if reduced { 1.0 } else { cursor::ease_out(secs(marker.shown) / APPEAR) };
+    let tail = marker.tail(now, reduced);
+    let velocity = marker.velocity(now, reduced);
+    let clock = (!resting && !reduced).then(|| secs(marker.started));
+    let busy = !reduced && (appear < 1.0 || acted.is_some() || !tail.is_empty() || since < 0.0);
     let interval = if busy {
         1.0 / 60.0
-    } else if orbit.is_some() {
+    } else if clock.is_some() {
         1.0 / 30.0
     } else {
         0.1
     };
+    let drawing = Drawing { appearance, tip, mirror_x, mirror_y, kind: marker.kind, label: marker.label(resting), resting, appear, velocity, tail, acted, clock, backdrop: None };
     (drawing, interval)
 }
 
@@ -556,88 +494,265 @@ fn shadowed(blur: f64, alpha: f64, body: impl FnOnce()) {
     NSGraphicsContext::restoreGraphicsState_class();
 }
 
-/// The pointer outline, tip at the origin, pointing up and left as the system cursor does.
-const ARROW_SCALE: f64 = 1.2;
-const ARROW: [(f64, f64); 7] = [(0.0, 0.0), (0.0, 17.0), (4.5, 13.0), (7.9, 20.4), (11.0, 19.0), (7.7, 11.8), (13.6, 11.6)];
+const WHITE: Rgb = [1.0; 3];
+
+/// A gradient through `stops` (colour, alpha, place 0–1).
+fn gradient(stops: &[(Rgb, f64, f64)]) -> Option<Retained<NSGradient>> {
+    let colours: Vec<Retained<NSColor>> = stops.iter().map(|(rgb, alpha, _)| colour(*rgb, *alpha)).collect();
+    let places: Vec<f64> = stops.iter().map(|(_, _, place)| *place).collect();
+    // SAFETY: `places` holds one location per colour and outlives the call.
+    unsafe { NSGradient::initWithColors_atLocations_colorSpace(NSGradient::alloc(), &NSArray::from_retained_slice(&colours), places.as_ptr(), &NSColorSpace::sRGBColorSpace()) }
+}
+
+/// Fills `path` with `stops` running from one point to another, carried on past both ends.
+fn fill_along(path: &NSBezierPath, from: (f64, f64), to: (f64, f64), stops: &[(Rgb, f64, f64)]) {
+    let Some(gradient) = gradient(stops) else { return };
+    NSGraphicsContext::saveGraphicsState_class();
+    path.addClip();
+    let options = NSGradientDrawingOptions::DrawsBeforeStartingLocation | NSGradientDrawingOptions::DrawsAfterEndingLocation;
+    gradient.drawFromPoint_toPoint_options(NSPoint::new(from.0, from.1), NSPoint::new(to.0, to.1), options);
+    NSGraphicsContext::restoreGraphicsState_class();
+}
+
+/// A soft round light, strongest in the middle.
+fn light(centre: (f64, f64), radius: f64, rgb: Rgb, alpha: f64) {
+    if let Some(gradient) = gradient(&[(rgb, alpha, 0.0), (rgb, alpha * 0.38, 0.45), (rgb, 0.0, 1.0)]) {
+        let centre = NSPoint::new(centre.0, centre.1);
+        gradient.drawFromCenter_radius_toCenter_radius_options(centre, 0.0, centre, radius, NSGradientDrawingOptions::empty());
+    }
+}
+
+fn ring(centre: (f64, f64), radius: f64, width: f64, rgb: Rgb, alpha: f64) {
+    let ring = circle(centre, radius);
+    colour(rgb, alpha).setStroke();
+    ring.setLineWidth(width);
+    ring.stroke();
+}
+
+/// The drop: a point at the tip, a round body behind it.
+struct Droplet {
+    tip: (f64, f64),
+    /// The way the body lies from the tip, in radians.
+    angle: f64,
+    length: f64,
+    radius: f64,
+}
+
+impl Droplet {
+    fn new(d: &Drawing) -> Self {
+        // At rest the body lies down and to the right, as the system's pointer does; at speed it
+        // trails behind the way it is going.
+        let rest = (if d.mirror_y { -1.0f64 } else { 1.0 }).atan2(if d.mirror_x { -1.0 } else { 1.0 });
+        let speed = d.velocity.0.hypot(d.velocity.1);
+        let stretch = (speed / FULL_STRETCH).min(1.0);
+        let behind = (-d.velocity.1).atan2(-d.velocity.0) - rest;
+        let turn = if speed > 0.0 { behind.sin().atan2(behind.cos()) } else { 0.0 };
+        let mut drop = Self { tip: d.tip, angle: rest + turn * stretch * 0.9, length: 13.5 + 13.0 * stretch, radius: 7.4 - 2.0 * stretch };
+        // Squash and spring back: a click by a third, a key press by less.
+        let squash = match (d.kind, d.acted, d.clock) {
+            (Kind::Clicking, Some(at), Some(_)) => (PI * (at / 0.3).min(1.0)).sin(),
+            (Kind::Pressing | Kind::Menu, Some(at), Some(_)) => 0.5 * (PI * (at / 0.24).min(1.0)).sin(),
+            _ => 0.0,
+        };
+        drop.length *= 1.0 - 0.34 * squash;
+        drop.radius *= 1.0 + 0.2 * squash;
+        if let Some(clock) = d.clock {
+            if d.kind == Kind::Typing {
+                let beat = (clock * 9.0).sin().abs();
+                drop.length *= 1.0 - 0.1 * beat;
+                drop.radius *= 1.0 + 0.1 * beat;
+            } else if speed == 0.0 {
+                drop.radius *= 1.0 + 0.035 * (clock * 3.0).sin();
+            }
+        }
+        if d.kind == Kind::Dragging && !d.resting {
+            drop.radius *= 0.9;
+        }
+        let grown = 0.5 + 0.5 * d.appear;
+        drop.length *= grown;
+        drop.radius *= grown;
+        drop
+    }
+
+    fn centre(&self) -> (f64, f64) {
+        (self.tip.0 + self.angle.cos() * self.length, self.tip.1 + self.angle.sin() * self.length)
+    }
+
+    fn path(&self) -> Retained<NSBezierPath> {
+        let (centre, side) = (self.centre(), self.angle + FRAC_PI_2);
+        let (across, down) = (side.cos() * self.radius, side.sin() * self.radius);
+        let middle = ((self.tip.0 + centre.0) / 2.0, (self.tip.1 + centre.1) / 2.0);
+        let tip = NSPoint::new(self.tip.0, self.tip.1);
+        let path = NSBezierPath::bezierPath();
+        path.moveToPoint(tip);
+        path.curveToPoint_controlPoint(NSPoint::new(centre.0 + across, centre.1 + down), NSPoint::new(middle.0 + across * 0.72, middle.1 + down * 0.72));
+        // Round the far side: the angle falls, which AppKit calls clockwise.
+        path.appendBezierPathWithArcWithCenter_radius_startAngle_endAngle_clockwise(NSPoint::new(centre.0, centre.1), self.radius, side.to_degrees(), side.to_degrees() - 180.0, true);
+        path.curveToPoint_controlPoint(tip, NSPoint::new(middle.0 - across * 0.72, middle.1 - down * 0.72));
+        path.closePath();
+        path.setLineJoinStyle(NSLineJoinStyle::Round);
+        path
+    }
+}
 
 fn draw(d: &Drawing) {
-    let accent = d.appearance.accent;
     if let Some(backdrop) = d.backdrop {
         colour(backdrop, 1.0).setFill();
         NSBezierPath::fillRect(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(WIDTH, HEIGHT)));
     }
-    let fade = d.opacity * if d.resting { 0.8 } else { 1.0 };
-    let (x, y) = d.tip;
+    let fade = d.appear * if d.resting { 0.86 } else { 1.0 };
+    let shimmer = d.appearance.shimmer;
+    let drop = Droplet::new(d);
+    let (tip, centre) = (d.tip, drop.centre());
 
-    // The trail: beads shrinking and fading behind the tip.
-    for (index, (dx, dy, bead_fade)) in d.trail.iter().enumerate() {
-        let step = index as f64;
-        colour(accent, fade * bead_fade * (0.75 - 0.15 * step)).setFill();
-        circle((x + dx, y + dy), 3.4 - 0.6 * step).fill();
+    light(centre, 25.0, d.appearance.accent, fade * if d.resting { 0.16 } else { 0.36 });
+    // The tail, farthest first, so nearer drops lie over it.
+    for (index, (dx, dy)) in d.tail.iter().enumerate().rev() {
+        let along = index as f64 / cursor::TAIL as f64;
+        colour(shimmer[index % 3], fade * 0.75 * (1.0 - along)).setFill();
+        circle((tip.0 + dx, tip.1 + dy), 5.0 - 3.6 * along).fill();
     }
-    // A click: beads close in on the tip, then a ping ring spreads from it.
-    if d.collapse >= 0.0 {
-        let radius = 14.0 * (1.0 - d.collapse * d.collapse);
-        colour(accent, fade * (0.9 - 0.4 * d.collapse)).setFill();
-        for quarter in 0..4 {
-            let angle = FRAC_PI_4 + quarter as f64 * FRAC_PI_2;
-            circle((x + radius * angle.cos(), y + radius * angle.sin()), 2.4).fill();
+    if let (Kind::Clicking, Some(at)) = (d.kind, d.acted) {
+        if d.clock.is_none() {
+            ring(tip, 12.0, 1.6, d.appearance.accent, fade * 0.8);
+        } else {
+            // Two ripples, one after the other.
+            for (late, rgb) in [(0.04, shimmer[0]), (0.19, shimmer[2])] {
+                let t = (at - late) / 0.56;
+                if (0.0..1.0).contains(&t) {
+                    ring(tip, 3.0 + 21.0 * cursor::ease_out(t), 2.6 * (1.0 - t) + 0.3, rgb, fade * 0.9 * (1.0 - t));
+                }
+            }
         }
     }
-    if d.ping >= 0.0 || d.flash {
-        let (radius, width, alpha) = if d.flash {
-            (12.0, 1.5, 0.6)
-        } else {
-            let p = cursor::ease_out(d.ping);
-            (5.0 + 18.0 * p, 2.4 * (1.0 - d.ping) + 0.6, 0.85 * (1.0 - d.ping))
-        };
-        let ring = circle((x, y), radius);
-        colour(accent, fade * alpha).setStroke();
-        ring.setLineWidth(width);
-        ring.stroke();
+    if d.kind == Kind::Dragging && !d.resting {
+        ring(tip, 5.0, 2.0, shimmer[2], fade * 0.8);
     }
-
-    let sx = if d.mirror_x { -1.0 } else { 1.0 };
-    let sy = if d.mirror_y { -1.0 } else { 1.0 };
-    let arrow = NSBezierPath::bezierPath();
-    for (i, (px, py)) in ARROW.iter().enumerate() {
-        let (px, py) = (px * ARROW_SCALE * d.scale, py * ARROW_SCALE * d.scale);
-        let point = NSPoint::new(x + px * sx, y + d.nudge + py * sy);
-        if i == 0 {
-            arrow.moveToPoint(point);
-        } else {
-            arrow.lineToPoint(point);
+    if d.kind == Kind::Scrolling && !d.resting {
+        // Drops running down from the body.
+        for (index, rgb) in shimmer.into_iter().enumerate() {
+            let third = index as f64 / 3.0;
+            let t = d.clock.map_or(0.25 + third * 0.75, |clock| (clock * 1.3 + third).fract());
+            colour(rgb, fade * (t * PI).sin()).setFill();
+            circle((centre.0, centre.1 + drop.radius + t * 20.0), 2.6 * (1.0 - t * 0.6)).fill();
         }
     }
-    arrow.closePath();
-    arrow.setLineJoinStyle(NSLineJoinStyle::Round);
+
+    let path = drop.path();
     // A contrasting edge and a soft shadow keep it readable on whatever the app paints.
-    shadowed(4.0, 0.35 * fade, || {
-        colour(d.appearance.outline, fade).setStroke();
-        arrow.setLineWidth(3.0);
-        arrow.stroke();
+    shadowed(6.0, 0.4 * fade, || {
+        colour(d.appearance.outline, fade * 0.95).setStroke();
+        path.setLineWidth(2.6);
+        path.stroke();
     });
-    colour(accent, fade).setFill();
-    arrow.fill();
+    let far = (tip.0 + drop.angle.cos() * (drop.length + drop.radius), tip.1 + drop.angle.sin() * (drop.length + drop.radius));
+    fill_along(&path, tip, far, &[(shimmer[0], fade, 0.0), (shimmer[1], fade, 0.5), (shimmer[2], fade, 1.0)]);
+    // A highlight on the upper left of the body.
+    NSGraphicsContext::saveGraphicsState_class();
+    path.addClip();
+    light((centre.0 - drop.radius * 0.35, centre.1 - drop.radius * 0.45), drop.radius * 0.95, WHITE, fade * 0.85);
+    NSGraphicsContext::restoreGraphicsState_class();
 
     draw_label(d, fade);
 }
 
-/// The label beside the arrow: the working mark, the name, and what the agent is doing.
+/// A tiny sign for the kind of action, or a tick once it is done.
+fn draw_sign(d: &Drawing, centre: (f64, f64), fade: f64) {
+    let ink = colour(d.appearance.mark, fade);
+    ink.setStroke();
+    ink.setFill();
+    let line = |points: &[(f64, f64)]| {
+        let path = NSBezierPath::bezierPath();
+        for (index, (x, y)) in points.iter().enumerate() {
+            let point = NSPoint::new(centre.0 + x, centre.1 + y);
+            if index == 0 { path.moveToPoint(point) } else { path.lineToPoint(point) }
+        }
+        path.setLineWidth(1.5);
+        path.setLineCapStyle(NSLineCapStyle::Round);
+        path.setLineJoinStyle(NSLineJoinStyle::Round);
+        path.stroke();
+    };
+    if d.resting {
+        return line(&[(-3.4, 0.2), (-1.0, 2.8), (3.6, -2.6)]);
+    }
+    match d.kind {
+        Kind::Clicking => {
+            circle(centre, 1.7).fill();
+            let ring = circle(centre, 4.2);
+            ring.setLineWidth(1.3);
+            ring.stroke();
+        }
+        Kind::Typing => {
+            line(&[(-2.0, -4.0), (2.0, -4.0)]);
+            line(&[(0.0, -4.0), (0.0, 4.0)]);
+            line(&[(-2.0, 4.0), (2.0, 4.0)]);
+        }
+        Kind::Scrolling => {
+            line(&[(-2.6, -1.8), (0.0, -4.4), (2.6, -1.8)]);
+            line(&[(-2.6, 1.8), (0.0, 4.4), (2.6, 1.8)]);
+        }
+        Kind::Dragging => {
+            line(&[(-4.0, 0.0), (4.0, 0.0)]);
+            line(&[(1.6, -2.4), (4.0, 0.0), (1.6, 2.4)]);
+        }
+        // A key cap.
+        Kind::Pressing => {
+            let cap = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(NSRect::new(NSPoint::new(centre.0 - 4.2, centre.1 - 4.2), NSSize::new(8.4, 8.4)), 2.2, 2.2);
+            cap.setLineWidth(1.4);
+            cap.stroke();
+            line(&[(-1.4, 1.6), (1.4, 1.6)]);
+        }
+        // The rows of a menu.
+        Kind::Menu => {
+            for y in [-3.2, 0.0, 3.2] {
+                line(&[(-3.6, y), (3.6, y)]);
+            }
+        }
+    }
+}
+
+/// The ground both labels share (this one and the screen glow's): solid, so it reads over any
+/// app, with the accent washing in from the left and a rim in the shimmer, brightest `bright` of
+/// the way along (0–1) and `lit` strong there.
+pub(super) fn draw_pill(appearance: &Appearance, rect: NSRect, corner: f64, fade: f64, bright: f64, lit: f64) {
+    let shimmer = appearance.shimmer;
+    let (x, y, width, height) = (rect.origin.x, rect.origin.y, rect.size.width, rect.size.height);
+    let shape = |inset: f64| {
+        let rect = NSRect::new(NSPoint::new(x + inset, y + inset), NSSize::new(width - inset * 2.0, height - inset * 2.0));
+        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, corner - inset, corner - inset)
+    };
+    let pill = shape(0.0);
+    shadowed(10.0, 0.34 * fade, || {
+        colour(appearance.surface, fade).setFill();
+        pill.fill();
+    });
+    fill_along(&pill, (x, y), (x + width * 0.6, y), &[(appearance.accent, fade * 0.2, 0.0), (appearance.accent, 0.0, 1.0)]);
+    let rim = shape(0.0);
+    rim.appendBezierPath(&shape(1.2));
+    rim.setWindingRule(NSWindingRule::EvenOdd);
+    fill_along(&rim, (x, y), (x + width, y + height), &[(shimmer[0], fade * 0.95, 0.0), (shimmer[1], fade * lit, bright), (shimmer[2], fade * 0.55, 1.0)]);
+}
+
+/// The label beside the drop: a sign for the action, the name, and what the agent is doing.
 fn draw_label(d: &Drawing, fade: f64) {
-    const SIZE: f64 = 10.5;
-    const PILL: f64 = 22.0;
-    const MARK: f64 = 10.0;
+    const SIZE: f64 = 11.0;
+    const TALL: f64 = 25.0;
+    const CORNER: f64 = 8.0;
+    /// The text's inset, past the sign, and the room after it.
+    const LEAD: f64 = 27.0;
+    const GAP: f64 = 8.0;
+    const TRAIL: f64 = 13.0;
+    const ASIDE: f64 = 23.0;
+    const BELOW: f64 = 20.0;
     let (x, y) = d.tip;
     let name_attrs = text_attributes(d.appearance.text, fade, SIZE, true);
     let action_attrs = text_attributes(d.appearance.muted, fade, SIZE, false);
     let name = NSString::from_str(NAME);
     let name_size = unsafe { name.sizeWithAttributes(Some(&name_attrs)) };
-    // The label fits the panel beside the arrow (the tip sits `MARGIN` in from the panel's
-    // edge, the label 20 beyond it): trim the summary until it does.
-    let room = WIDTH - cursor::MARGIN - 20.0 - 3.0 - (9.0 + MARK + 6.0 + name_size.width + 11.0);
+    // The label fits the panel beside the drop: trim the summary until it does.
+    let room = WIDTH - cursor::MARGIN - ASIDE - 6.0 - (LEAD + name_size.width + GAP + TRAIL);
     let mut words = d.label.clone();
-    let measure = |text: &str| unsafe { NSString::from_str(&format!(" · {text}")).sizeWithAttributes(Some(&action_attrs)) }.width;
+    let measure = |text: &str| unsafe { NSString::from_str(text).sizeWithAttributes(Some(&action_attrs)) }.width;
     while measure(&words) > room {
         let mut chars: Vec<char> = words.trim_end_matches('…').chars().collect();
         if chars.pop().is_none() {
@@ -645,41 +760,19 @@ fn draw_label(d: &Drawing, fade: f64) {
         }
         words = chars.into_iter().collect::<String>().trim_end().to_string() + "…";
     }
-    let label = NSString::from_str(&format!(" · {words}"));
+    let label = NSString::from_str(&words);
     let action_size = unsafe { label.sizeWithAttributes(Some(&action_attrs)) };
-    let width = 9.0 + MARK + 6.0 + name_size.width + action_size.width + 11.0;
-    let px = (if d.mirror_x { x - width - 20.0 } else { x + 20.0 }).clamp(3.0, (WIDTH - width - 3.0).max(3.0));
-    let py = (if d.mirror_y { y - PILL - 14.0 } else { y + 14.0 }).clamp(3.0, HEIGHT - PILL - 5.0);
-    let pill = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(NSRect::new(NSPoint::new(px, py), NSSize::new(width, PILL)), PILL / 2.0, PILL / 2.0);
-    // A solid ground, so the label reads over any app.
-    shadowed(6.0, 0.28 * fade, || {
-        colour(d.appearance.surface, fade).setFill();
-        pill.fill();
-    });
-    colour(d.appearance.text, fade * if d.resting { 0.1 } else { 0.16 }).setStroke();
-    pill.setLineWidth(0.75);
-    pill.stroke();
+    let width = LEAD + name_size.width + GAP + action_size.width + TRAIL;
+    let px = (if d.mirror_x { x - width - ASIDE } else { x + ASIDE }).clamp(6.0, (WIDTH - width - 6.0).max(6.0));
+    let py = (if d.mirror_y { y - TALL - BELOW } else { y + BELOW }).clamp(6.0, HEIGHT - TALL - 10.0);
+    let bright = d.clock.map_or(0.4, |clock| 0.5 - 0.46 * (clock * 1.1).cos());
+    draw_pill(&d.appearance, NSRect::new(NSPoint::new(px, py), NSSize::new(width, TALL)), CORNER, fade, bright, if d.resting { 0.5 } else { 1.0 });
 
-    // The working mark: three beads orbiting while active, one still dot once settled.
-    let centre = (px + 9.0 + MARK / 2.0, py + PILL / 2.0);
-    match d.orbit {
-        Some(phase) => {
-            for bead in 0..3 {
-                let angle = phase + bead as f64 * TAU / 3.0;
-                colour(d.appearance.accent, fade * (1.0 - 0.25 * bead as f64)).setFill();
-                circle((centre.0 + 3.2 * angle.cos(), centre.1 + 3.2 * angle.sin()), 1.6).fill();
-            }
-        }
-        None => {
-            colour(d.appearance.accent, fade * if d.resting { 0.7 } else { 1.0 }).setFill();
-            circle(centre, 2.6).fill();
-        }
-    }
+    draw_sign(d, (px + 15.0, py + TALL / 2.0), fade);
     unsafe {
-        let text_x = px + 9.0 + MARK + 6.0;
-        let baseline = py + (PILL - name_size.height.max(action_size.height)) / 2.0;
-        name.drawAtPoint_withAttributes(NSPoint::new(text_x, baseline), Some(&name_attrs));
-        label.drawAtPoint_withAttributes(NSPoint::new(text_x + name_size.width, baseline), Some(&action_attrs));
+        let text_y = py + (TALL - name_size.height.max(action_size.height)) / 2.0;
+        name.drawAtPoint_withAttributes(NSPoint::new(px + LEAD, text_y), Some(&name_attrs));
+        label.drawAtPoint_withAttributes(NSPoint::new(px + LEAD + name_size.width + GAP, text_y), Some(&action_attrs));
     }
 }
 
@@ -731,29 +824,31 @@ mod debug {
                 tip,
                 mirror_x: false,
                 mirror_y: false,
+                kind: Kind::Clicking,
                 label: "Press 7".into(),
                 resting: false,
-                opacity: 1.0,
-                scale: 1.0,
-                nudge: 0.0,
-                trail: Vec::new(),
-                collapse: -1.0,
-                ping: -1.0,
-                flash: false,
-                orbit: Some(0.6),
+                appear: 1.0,
+                velocity: (0.0, 0.0),
+                tail: Vec::new(),
+                acted: None,
+                clock: Some(0.6),
                 backdrop: None,
             };
-            let trail = (1..=TRAIL).map(|step| (-7.0 * step as f64, -5.0 * step as f64, 1.0)).collect::<Vec<_>>();
+            let tail = (1..=cursor::TAIL).map(|step| (-9.0 * step as f64, -4.0 * step as f64)).collect::<Vec<_>>();
             let states: Vec<(&str, Drawing)> = vec![
                 ("active", base.clone()),
-                ("appear", Drawing { opacity: 0.5, scale: 0.8, ..base.clone() }),
-                ("glide", Drawing { trail, ..base.clone() }),
-                ("collapse", Drawing { collapse: 0.5, ..base.clone() }),
-                ("ping", Drawing { ping: 0.3, ..base.clone() }),
+                ("appear", Drawing { appear: 0.5, ..base.clone() }),
+                ("glide", Drawing { tail, velocity: (1400.0, 620.0), ..base.clone() }),
+                ("click", Drawing { acted: Some(0.3), ..base.clone() }),
+                ("type", Drawing { kind: Kind::Typing, label: "Name the file".into(), ..base.clone() }),
+                ("scroll", Drawing { kind: Kind::Scrolling, label: "Find the total".into(), ..base.clone() }),
+                ("drag", Drawing { kind: Kind::Dragging, label: "Set the budget".into(), ..base.clone() }),
+                ("press", Drawing { kind: Kind::Pressing, label: "Save it".into(), acted: Some(0.12), ..base.clone() }),
+                ("menu", Drawing { kind: Kind::Menu, label: "Make it bold".into(), ..base.clone() }),
                 ("long", Drawing { label: "Name the new document after the quarterly report".into(), ..base.clone() }),
-                ("settled", Drawing { resting: true, orbit: None, ..base.clone() }),
-                ("reduced-click", Drawing { flash: true, orbit: None, ..base.clone() }),
-                ("mirrored", Drawing { tip: (WIDTH - cursor::MARGIN, HEIGHT - cursor::MARGIN), mirror_x: true, mirror_y: true, label: Kind::Menu.label(false).into(), ..base.clone() }),
+                ("settled", Drawing { resting: true, clock: None, ..base.clone() }),
+                ("reduced-click", Drawing { acted: Some(0.0), clock: None, ..base.clone() }),
+                ("mirrored", Drawing { tip: (WIDTH - cursor::MARGIN, HEIGHT - 20.0), mirror_x: true, mirror_y: true, kind: Kind::Menu, label: Kind::Menu.label(false).into(), ..base.clone() }),
             ];
             for (ground, rgb) in [("on-dark", [0.125, 0.129, 0.141]), ("on-light", [0.95, 0.95, 0.95])] {
                 for (state, drawing) in &states {

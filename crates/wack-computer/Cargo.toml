@@ -24,8 +24,8 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
     "NSValue",
 ] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
-    "std", "block2", "libc", "objc2-core-foundation", "objc2-core-graphics", "NSAccessibility", "NSApplication", "NSAttributedString", "NSBezierPath",
-    "NSBitmapImageRep", "NSColor", "NSFont", "NSFontDescriptor", "NSGraphics", "NSGraphicsContext", "NSImage",
+    "std", "block2", "libc", "objc2-core-foundation", "objc2-core-graphics", "objc2-quartz-core", "NSAccessibility", "NSApplication", "NSAttributedString", "NSBezierPath",
+    "NSBitmapImageRep", "NSColor", "NSColorSpace", "NSFont", "NSFontDescriptor", "NSGradient", "NSGraphics", "NSGraphicsContext", "NSImage",
     "NSImageRep", "NSPanel", "NSPasteboard", "NSResponder", "NSRunningApplication", "NSScreen", "NSShadow",
     "NSStringDrawing", "NSView", "NSWindow", "NSWorkspace",
 ] }
@@ -35,6 +35,10 @@ objc2-core-foundation = { version = "0.3", default-features = false, features = 
 objc2-core-graphics = { version = "0.3", default-features = false, features = [
     "std", "libc", "CGDirectDisplay", "CGError", "CGEvent", "CGEventSource", "CGEventTypes", "CGGeometry", "CGImage",
     "CGRemoteOperation", "CGSession", "CGWindow",
+] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = [
+    "std", "objc2-core-foundation", "objc2-core-graphics", "CAAnimation", "CAFrameRateRange", "CAGradientLayer", "CALayer", "CAMediaTiming",
+    "CAMediaTimingFunction",
 ] }
 objc2-application-services = { version = "0.3", default-features = false, features = [
     "std", "libc", "AXError", "AXUIElement", "AXValue", "AXAttributeConstants", "HIServices",

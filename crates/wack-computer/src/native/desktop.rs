@@ -462,6 +462,7 @@ impl Desktop for Mac {
 
     async fn screen_input(&self, input: crate::screen::ScreenInput, go: crate::screen::Go) -> Result<(), String> {
         let layout = self.layout();
+        super::glow::pulse();
         tokio::task::spawn_blocking(move || super::screen::perform(input, &go, &layout)).await.map_err(|_| "The input was interrupted.".to_string())?
     }
 

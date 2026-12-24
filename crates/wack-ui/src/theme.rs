@@ -277,6 +277,8 @@ const SURFACE_TINT: f64 = 1.5;
 const MAX_TINT: f64 = 2.;
 /// Below this chroma an accent is grey: in light its lightness is mirrored so its fill shows.
 const GREY_ACCENT: f64 = 0.02;
+/// How far, in degrees, the agent's cursor shimmers either side of a solid accent's hue.
+const SHIMMER_TURN: f64 = 36.;
 /// How far syntax hues rotate towards the accent (0 none, 1 onto it).
 const SYNTAX_HUE_LEAN: f64 = 0.18;
 
@@ -831,15 +833,32 @@ struct Preference(wack_core::Appearance);
 impl Global for Preference {}
 
 impl Theme {
-    /// The colours for the agent's cursor, drawn natively over other apps' windows: the accent
-    /// arrow edged in the window's colour, its label on a card's ground. Alpha is dropped, so
-    /// the label is solid over any app.
+    /// The colours for the agent's cursor and the screen's glow, drawn natively over other apps'
+    /// windows: a body shimmering around the accent, edged in the window's colour, and its label
+    /// on a card's ground. Alpha is dropped, so the label is solid over any app.
     pub fn cursor_appearance(&self) -> wack_computer::cursor::Appearance {
         let rgb = |colour: Hsla| {
             let rgba = colour.to_rgb();
             [rgba.r as f64, rgba.g as f64, rgba.b as f64]
         };
-        wack_computer::cursor::Appearance { accent: rgb(self.accent), outline: rgb(self.window), surface: rgb(self.surface), text: rgb(self.text), muted: rgb(self.text_soft) }
+        wack_computer::cursor::Appearance { accent: rgb(self.accent), shimmer: self.shimmer().map(rgb), on_accent: rgb(self.on_accent), mark: rgb(self.accent_text), outline: rgb(self.window), surface: rgb(self.surface), text: rgb(self.text), muted: rgb(self.text_soft) }
+    }
+
+    /// Three colours around the accent, for the light the agent's cursor and glow shimmer with:
+    /// a sweeping theme's own stops, else the accent between the hues either side of it. A grey
+    /// accent has no hue to turn, so it steps in lightness. Never Ultra's prism.
+    fn shimmer(&self) -> [Hsla; 3] {
+        if let Some(sweep) = self.accent_sweep {
+            return sweep;
+        }
+        let rgba = self.accent.to_rgb();
+        let accent = Srgb { r: rgba.r as f64, g: rgba.g as f64, b: rgba.b as f64 }.to_lch();
+        if accent.c < GREY_ACCENT {
+            let steps = if self.appearance == Appearance::Dark { [1., 0.84, 0.66] } else { [0.18, 0.38, 0.6] };
+            return steps.map(|l| to_hsla(accent.with_l(l).to_srgb()));
+        }
+        let beside = |turn: f64| to_hsla(Lch::new(accent.l, accent.c, (accent.h + turn).rem_euclid(360.)).to_srgb());
+        [beside(-SHIMMER_TURN), self.accent, beside(SHIMMER_TURN)]
     }
 }
 
@@ -933,6 +952,32 @@ mod tests {
             }
             let on_accent = contrast(srgb(theme.on_accent), srgb(theme.accent));
             assert!(on_accent >= 4.5, "on_accent is {on_accent:.2} in {label}");
+        }
+    }
+
+    /// The agent's cursor shimmers in every theme: three colours that differ, the accent (or a
+    /// sweep's own stops) among them, and none of them Ultra's.
+    #[test]
+    fn the_agents_cursor_shimmers_around_every_accent() {
+        for theme in themes() {
+            let label = format!("{:?}", theme.input);
+            let shimmer = theme.shimmer();
+            if let Some(sweep) = theme.accent_sweep {
+                assert_eq!(shimmer, sweep, "{label}");
+            } else if srgb(theme.accent).to_lch().c >= GREY_ACCENT {
+                assert_eq!(shimmer[1], theme.accent, "{label}");
+            } else {
+                assert!(shimmer.iter().all(|colour| srgb(*colour).to_lch().c < GREY_ACCENT), "grey stays grey in {label}");
+            }
+            for (a, b) in [(0, 1), (1, 2), (0, 2)] {
+                let (a, b) = (srgb(shimmer[a]), srgb(shimmer[b]));
+                assert!((a.r - b.r).abs() + (a.g - b.g).abs() + (a.b - b.b).abs() > 0.08, "too alike in {label}: {shimmer:?}");
+            }
+            assert!(theme.ultra_spectrum.iter().all(|stop| !shimmer.contains(stop)), "{label}");
+            let cursor = theme.cursor_appearance();
+            let colour = |rgb: [f64; 3]| Srgb { r: rgb[0], g: rgb[1], b: rgb[2] };
+            assert!(contrast(colour(cursor.mark), colour(cursor.surface)) >= 4.2, "the label's sign in {label}");
+            assert!(contrast(colour(cursor.on_accent), colour(cursor.accent)) >= 4.5, "Stop in {label}");
         }
     }
 

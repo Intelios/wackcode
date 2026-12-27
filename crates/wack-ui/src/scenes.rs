@@ -64,8 +64,8 @@ pub fn all() -> Vec<Scene> {
             },
         },
         Scene {
-            name: "new-chat-project-picker",
-            description: "The new-chat screen with its project list open under the project's name: pinned first, the current one ticked, Add project… at the foot.",
+            name: "new-chat-switching",
+            description: "⌘P on the new-chat screen: the name is a field on the project last left, the composer steps back, and the few names stay under it.",
             size: WINDOW,
             build: |_, cx| {
                 cx.new(|_| {
@@ -77,7 +77,109 @@ pub fn all() -> Vec<Scene> {
                             composer: fixtures::composer_empty(true),
                             notice: None,
                         },
-                        crate::shell::StripData { project_picker: Some(crate::shell::ProjectPicker { projects: fixtures::picker_projects(), no_project_current: false }), ..fixtures::strip(None) },
+                        crate::shell::StripData { projects: Some(fixtures::project_line(fixtures::Names::Typed(""))), ..fixtures::strip(None) },
+                    )
+                })
+                .into()
+            },
+        },
+        Scene {
+            name: "new-chat-switching-typed",
+            description: "Two letters typed into the project's name: they light in it, and only the names that fit are left.",
+            size: WINDOW,
+            build: |_, cx| {
+                cx.new(|_| {
+                    Shell::showing_tabs(
+                        fixtures::sidebar(Selected::None),
+                        Screen::NewChat {
+                            no_project: false,
+                            project: fixtures::project(),
+                            composer: fixtures::composer_empty(true),
+                            notice: None,
+                        },
+                        crate::shell::StripData { projects: Some(fixtures::project_line(fixtures::Names::Typed("go"))), ..fixtures::strip(None) },
+                    )
+                })
+                .into()
+            },
+        },
+        Scene {
+            name: "new-chat-switching-lost",
+            description: "Letters no project's name has: the typed words stand in the name's place, with the two ways on.",
+            size: WINDOW,
+            build: |_, cx| {
+                cx.new(|_| {
+                    Shell::showing_tabs(
+                        fixtures::sidebar(Selected::None),
+                        Screen::NewChat {
+                            no_project: false,
+                            project: fixtures::project(),
+                            composer: fixtures::composer_empty(true),
+                            notice: None,
+                        },
+                        crate::shell::StripData { projects: Some(fixtures::project_line(fixtures::Names::Typed("zebra"))), ..fixtures::strip(None) },
+                    )
+                })
+                .into()
+            },
+        },
+        Scene {
+            name: "new-chat-switching-all",
+            description: "Every project's name unfolded under the composer; the page above does not move.",
+            size: WINDOW,
+            build: |_, cx| {
+                cx.new(|_| {
+                    Shell::showing_tabs(
+                        fixtures::sidebar(Selected::None),
+                        Screen::NewChat {
+                            no_project: false,
+                            project: fixtures::project(),
+                            composer: fixtures::composer_empty(true),
+                            notice: None,
+                        },
+                        crate::shell::StripData { projects: Some(fixtures::project_line(fixtures::Names::Unfolded)), ..fixtures::strip(None) },
+                    )
+                })
+                .into()
+            },
+        },
+        Scene {
+            name: "new-chat-switching-backdrop",
+            description: "Typing in the project's name over a backdrop, the names on one frosted strip.",
+            size: WINDOW,
+            build: |_, cx| {
+                let picture = over(fixtures::backdrop(wack_core::Texture::None), cx);
+                cx.new(|_| {
+                    Shell::showing_tabs(
+                        fixtures::sidebar(Selected::None),
+                        Screen::NewChat {
+                            no_project: false,
+                            project: fixtures::project(),
+                            composer: fixtures::composer_empty(true),
+                            notice: None,
+                        },
+                        crate::shell::StripData { projects: Some(fixtures::project_line(fixtures::Names::Typed("w"))), ..fixtures::strip(None) },
+                    )
+                    .with_backdrop(picture)
+                })
+                .into()
+            },
+        },
+        Scene {
+            name: "new-chat-numbers",
+            description: "⌘ held on the new-chat screen: the names show the numbers that pick them.",
+            size: WINDOW,
+            build: |_, cx| {
+                cx.new(|_| {
+                    Shell::showing_tabs(
+                        fixtures::sidebar(Selected::None),
+                        Screen::NewChat {
+                            no_project: false,
+                            project: fixtures::project(),
+                            composer: fixtures::composer_empty(true),
+                            notice: None,
+                        },
+                        crate::shell::StripData { projects: Some(fixtures::project_line(fixtures::Names::Numbered)), ..fixtures::strip(None) },
                     )
                 })
                 .into()
@@ -85,7 +187,7 @@ pub fn all() -> Vec<Scene> {
         },
         Scene {
             name: "new-chat",
-            description: "The new-chat screen in a project, with the sidebar.",
+            description: "The new-chat screen in a project, with the sidebar: a few other projects one click away under the composer.",
             size: WINDOW,
             build: |_, cx| {
                 cx.new(|_| {
@@ -123,7 +225,7 @@ pub fn all() -> Vec<Scene> {
                             },
                             notice: None,
                         },
-                        crate::shell::StripData { commands: None, ..fixtures::strip(None) },
+                        crate::shell::StripData { commands: None, projects: Some(fixtures::project_line(fixtures::Names::NoProject)), ..fixtures::strip(None) },
                     )
                 })
                 .into()
@@ -5923,7 +6025,7 @@ fn cargo_cleaner_scene(kind: CargoCleanerScene, backdrop: Option<crate::backdrop
                     composer: fixtures::composer_empty(true),
                     notice: None,
                 },
-                fixtures::strip(None),
+                crate::shell::StripData { projects: Some(fixtures::project_line(fixtures::Names::Narrow(3))), ..fixtures::strip(None) },
             ),
             CargoCleanerScene::Populated | CargoCleanerScene::Confirming => Shell::showing_tabs(
                 fixtures::sidebar(Selected::Finished),

@@ -53,7 +53,7 @@ use crate::{
         NewChat, NewChatIn, SelectDraft, CloseDraft, NewTerminal, NewTerminalWith, TogglePaneMenu, ClosePaneMenu, HideSidePanel, ToggleSidePanel, RevealProject, OpenPaneKind, NextTab, OpenEffortMenu, OpenModelMenu, OpenSettings,
         OpenSettingsSection, PinProject, PreviousTab, RecoverFresh, RemoveConnection, RemovePicture, ShowCommandOutput, ShowPicture, ShuffleBackdrop, ToggleBackdropShuffle, ToggleModelLogos, RemoveProject, ResetDockSize,
         PickCommand, RetryFailedTurn, RetryNow, RetryWorkspaceFiles, SelectChat, Send, Stop, StopCommand, ToggleAutoRetry, MoveToBackground, ToggleTasks, ToggleTasksPane, StopTask, ShowTask, ToggleAgentsPane, ShowTeam, ToggleBrowserPane, ToggleCanvasPane, ShowCanvas, TogglePlanPane, ToggleCargoCleaner, ToggleCargoCleanerPane, CargoCleanerAddFolder, CargoCleanerAddWorkspaceProjects, CargoCleanerRemoveFolder, CargoCleanerClearFolders, CargoCleanerRescan, CargoCleanerStop, CargoCleanerRevealTarget, ShowPlan, ShowPlanDoc, RevealPlanFolder, ExportPlanFolder, SavePlanDoc, WriteInComposer, ShowAgent, StopAgent, ShowChanges, ToggleChanges, ToggleProject, ToggleSidebar, ToggleTerminal, TriggerProjectCommand, Unqueue,
-        ToggleAutoTitles, ToggleTitleModels, ChooseTitleModel, ToggleStepSummaries, ToggleSummaryModels, ChooseSummaryModel, ToggleAutocomplete, TogglePersonalization, ToggleAutocompleteModels, ChooseAutocompleteModel, RenameChat, RenameChatAt, CancelRename, ToggleProjectPicker, CloseProjectPicker, ChooseNewChatProject, OpenChatMenu, CloseChatMenu, ChatMenuPick, ChatPick, AdoptProject, DismissAdoption, OpenPromptMenu, ClosePromptMenu, CopyPrompt, EditPrompt, CancelEdit, SendEdit, RewindPrompt, RetryPrompt, CancelRewind, ToggleRewindFile, ToggleRewindFiles, ConfirmRewind, UndoRewind, ToggleModelReasoning, ToggleModelRow, ToggleModelVision, AttachPictures, AttachFiles, AttachTerminalSelection, RemoveAttachment, InsertFile, RemoveFile, SteerQueued, RemoveQueued, OpenPicture, ClosePicture, StepPicture,
+        ToggleAutoTitles, ToggleTitleModels, ChooseTitleModel, ToggleStepSummaries, ToggleSummaryModels, ChooseSummaryModel, ToggleAutocomplete, TogglePersonalization, ToggleAutocompleteModels, ChooseAutocompleteModel, RenameChat, RenameChatAt, CancelRename, ToggleProjectPicker, CloseProjectPicker, SwitchProject, PickAimedProject, UnfoldProjects, StepProject, ClimbProjects, PickProjectNumber, ChooseNewChatProject, OpenChatMenu, CloseChatMenu, ChatMenuPick, ChatPick, AdoptProject, DismissAdoption, OpenPromptMenu, ClosePromptMenu, CopyPrompt, EditPrompt, CancelEdit, SendEdit, RewindPrompt, RetryPrompt, CancelRewind, ToggleRewindFile, ToggleRewindFiles, ConfirmRewind, UndoRewind, ToggleModelReasoning, ToggleModelRow, ToggleModelVision, AttachPictures, AttachFiles, AttachTerminalSelection, RemoveAttachment, InsertFile, RemoveFile, SteerQueued, RemoveQueued, OpenPicture, ClosePicture, StepPicture,
         StartSuggestion, DismissSuggestion, CopySuggestion, OpenChat,
         ArchiveChat, ArchiveCurrentChat, ClearSearch, RevealScratchpadFile, DeleteAllArchived, DeleteArchivedChat, ToggleArchived, UnarchiveChat,
         ToggleModelEffort, SetModelFormat, SwitchSkill, SwitchSkillFolder, RemoveSkillFolder, OpenSkill, CopySkill, ChooseSkillUse, NewSkill, SaveSkill,
@@ -77,6 +77,7 @@ use crate::{
     chat::ChatSession,
     composer::{CardSurface, Choice, Composer, ComposerData, ComposerLaunch, CrewPill, Input, MenuData, MenuGroup, MenuItem, Meter, TeamRow, Waiting},
     motion,
+    project_picker::{self, NameField, ProjectLine},
     panes::{
         Axis, ChatPanes, Dock, Layout, PaneId, PaneKind, PaneModel, Rect,
         dock::{self, DraggedTab, Resizing},
@@ -344,6 +345,8 @@ impl Shell {
             if window.is_window_active() {
                 motion::follow_system(cx);
                 shell.with_app(cx, |app, cx| app.sync_active_plans_from_disk(cx));
+            } else {
+                shell.with_app(cx, |app, cx| app.hide_project_numbers(cx));
             }
         });
         let last_window = crate::window_state::snapshot(window, cx);
@@ -759,6 +762,11 @@ impl Shell {
         }
         if app.read(cx).command_editor.is_some() {
             app.update(cx, |app, cx| app.close_command_editor(cx));
+            self.focus_composer(window, cx);
+            return;
+        }
+        if app.read(cx).switching.is_some() {
+            app.update(cx, |app, cx| app.close_project_picker(cx));
             self.focus_composer(window, cx);
             return;
         }
@@ -1630,12 +1638,11 @@ impl Render for Shell {
                 (div(), arrive("arrive-welcome".into(), welcome(notice, unconfigured, ground, &theme).into_any_element()))
             }
             Screen::NewChat { project, no_project, mut composer, notice } => {
-                let id = format!("arrive-new-chat-{}", project.path);
                 let ground = (clearness > 0.).then_some(Hsla { a: theme.cover(), ..theme.window });
                 composer.surface = CardSurface::Glass { blur: over_picture };
                 composer.sent_at = None;
                 let body = new_chat(project, no_project, composer, &strip, &words.unwrap_or_default(), viewport, notice, ground, &theme).into_any_element();
-                (tab_strip(&strip, &tray, &theme), arrive(id, body))
+                (tab_strip(&strip, &tray, &theme), arrive("arrive-new-chat".into(), body))
             }
             Screen::ChatHero { greeting, ideas, mut composer, notice } => {
                 let ground = (clearness > 0.).then_some(Hsla { a: theme.cover(), ..theme.window });
@@ -1863,8 +1870,51 @@ impl Render for Shell {
                     shell.with_app(cx, |app, cx| app.delete_archived_chat(&id, cx));
                     shell.sync_archived_ease(cx);
                 }))
-                .on_action(cx.listener(|shell, _: &ToggleProjectPicker, _, cx| shell.with_app(cx, |app, cx| app.toggle_project_picker(cx))))
-                .on_action(cx.listener(|shell, _: &CloseProjectPicker, _, cx| shell.with_app(cx, |app, cx| app.close_project_picker(cx))))
+                // Picking the new chat's project (`app/switching.rs`): focus goes to the name while it
+                // is a field, and back to the composer after.
+                .on_modifiers_changed(cx.listener(|shell, event: &gpui::ModifiersChangedEvent, window, cx| {
+                    let modifiers = event.modifiers;
+                    let picking = shell.app().is_some_and(|app| app.read(cx).switching.is_some());
+                    shell.with_app(cx, |app, cx| app.command_held(modifiers.platform, modifiers.number_of_modifiers() == 1, cx));
+                    if picking && shell.app().is_some_and(|app| app.read(cx).switching.is_none()) {
+                        shell.focus_composer(window, cx);
+                    }
+                }))
+                .on_action(cx.listener(|shell, _: &ToggleProjectPicker, window, cx| {
+                    shell.with_app(cx, |app, cx| app.toggle_project_picker(window, cx));
+                    shell.focus_composer(window, cx);
+                }))
+                .on_action(cx.listener(|shell, _: &SwitchProject, window, cx| {
+                    let was = shell.app().is_some_and(|app| app.read(cx).switching.is_some());
+                    shell.with_app(cx, |app, cx| app.switch_project(window, cx));
+                    if !was && shell.app().is_some_and(|app| app.read(cx).switching.is_some()) {
+                        shell.focus_composer(window, cx);
+                    }
+                }))
+                .on_action(cx.listener(|shell, _: &UnfoldProjects, window, cx| {
+                    shell.with_app(cx, |app, cx| app.unfold_projects(window, cx));
+                    shell.focus_composer(window, cx);
+                }))
+                .on_action(cx.listener(|shell, _: &CloseProjectPicker, window, cx| {
+                    shell.with_app(cx, |app, cx| app.close_project_picker(cx));
+                    shell.focus_composer(window, cx);
+                }))
+                .on_action(cx.listener(|shell, _: &PickAimedProject, window, cx| {
+                    shell.with_app(cx, |app, cx| app.pick_aimed_project(cx));
+                    shell.focus_composer(window, cx);
+                }))
+                .on_action(cx.listener(|shell, action: &StepProject, _, cx| {
+                    let by = action.by;
+                    shell.with_app(cx, |app, cx| app.step_project(by, cx));
+                }))
+                .on_action(cx.listener(|shell, action: &ClimbProjects, _, cx| {
+                    let by = action.by;
+                    shell.with_app(cx, |app, cx| app.climb_projects(by, cx));
+                }))
+                .on_action(cx.listener(|shell, action: &PickProjectNumber, _, cx| {
+                    let number = action.number;
+                    shell.with_app(cx, |app, cx| app.pick_project_number(number, cx));
+                }))
                 .on_action(cx.listener(|shell, action: &ChooseNewChatProject, window, cx| {
                     let project = action.project.clone();
                     shell.with_app(cx, |app, cx| app.choose_new_chat_project(project, cx));
@@ -3175,28 +3225,8 @@ pub struct StripData {
     pub drafts: Vec<(u64, bool)>,
     pub commands: Option<[CommandButtonData; 2]>,
     pub command_editor: Option<CommandEditorData>,
-    /// The New Chat screen's list of projects, while it is open.
-    pub project_picker: Option<ProjectPicker>,
-}
-
-/// A project in the New Chat screen's list.
-#[derive(Clone)]
-pub struct PickerProject {
-    pub id: SharedString,
-    pub name: SharedString,
-    /// Shown shortened, with `~` for the home folder.
-    pub path: SharedString,
-    pub pinned: bool,
-    /// The project the new chat is in now.
-    pub current: bool,
-}
-
-/// The New Chat screen's project list open: every project, and whether the new chat is the
-/// No project one.
-#[derive(Clone)]
-pub struct ProjectPicker {
-    pub projects: Vec<PickerProject>,
-    pub no_project_current: bool,
+    /// The New Chat screen's names to switch to, and its picker while it is open.
+    pub projects: Option<ProjectLine>,
 }
 
 impl StripData {
@@ -3617,39 +3647,7 @@ fn live_view(app: &AppState, window: &Window, cx: &App) -> (SidebarData, Screen,
         drafts: app.draft_tabs(),
         commands: app.command_buttons(),
         command_editor: app.command_editor_data(cx),
-        project_picker: match app.selection() {
-            Selection::NewChat(current) if app.project_picker => {
-                // Pinned first, as the sidebar lists them; otherwise in the sidebar's order.
-                let mut projects: Vec<PickerProject> = store
-                    .projects()
-                    .iter()
-                    .map(|project| PickerProject {
-                        id: project.id.clone().into(),
-                        name: project.name.clone().into(),
-                        path: shown_path(&project.path).into(),
-                        pinned: project.pinned,
-                        current: project.id == *current,
-                    })
-                    .collect();
-                projects.sort_by_key(|project| !project.pinned);
-                Some(ProjectPicker { projects, no_project_current: false })
-            }
-            Selection::NewChatNoProject if app.project_picker => {
-                let projects: Vec<PickerProject> = store
-                    .projects()
-                    .iter()
-                    .map(|project| PickerProject {
-                        id: project.id.clone().into(),
-                        name: project.name.clone().into(),
-                        path: shown_path(&project.path).into(),
-                        pinned: project.pinned,
-                        current: false,
-                    })
-                    .collect();
-                Some(ProjectPicker { projects, no_project_current: true })
-            }
-            _ => None,
-        },
+        projects: app.project_line(window, cx),
     };
     (sidebar, screen, strip)
 }
@@ -4077,6 +4075,11 @@ fn welcome(notice: Option<SharedString>, unconfigured: bool, ground: Option<Hsla
 /// [`on_ground`]); the project's name stands on the picture. With no project (`no_project`) the
 /// line under the name explains where the files go instead of a path.
 ///
+/// Under the composer runs a line of the projects to switch to (`project_picker.rs`). While one is
+/// being picked the name is a field, the composer steps back, and the line under the name follows
+/// the project ↩ would pick. The page never moves for it: the names keep one row's height in the
+/// layout and unfold downwards, over nothing.
+///
 /// Floating top-right controls give direct access to Terminal, Cargo Cleaner (when enabled) and
 /// the side panel without adding a full top bar.
 #[allow(clippy::too_many_arguments)]
@@ -4098,6 +4101,24 @@ fn new_chat(
             .child(div().text_color(theme.text_dim).child(keys))
             .child(div().text_color(theme.text_faint).child(what))
     };
+    let line = strip.projects.as_ref();
+    let field = line.and_then(|line| line.field.as_ref());
+    let picking = field.is_some();
+    // The project the page speaks of: the one on screen, or the one ↩ would pick.
+    let place = match field {
+        Some(field) => field.place.as_ref().map(|(path, branch)| ProjectInfo { name: field.name.clone(), path: path.clone(), branch: branch.clone() }),
+        None => Some(project.clone()),
+    };
+    // Stepped back while a project is picked; a press there only closes the picker.
+    let back = move |part: gpui::Div| {
+        part.relative().when(picking, |part| {
+            part.opacity(STEPPED_BACK).child(div().id("project-picker-away").occlude().absolute().top_0().left_0().size_full().on_mouse_down(MouseButton::Left, |_, window, cx| {
+                cx.stop_propagation();
+                window.dispatch_action(Box::new(CloseProjectPicker), cx);
+            }))
+        })
+    };
+    let feet = (HERO_COMPOSER_FOOT.with(|foot| foot.get()), BODY_FOOT.with(|foot| foot.get()));
     let page = centred(
         div()
             .relative()
@@ -4106,22 +4127,33 @@ fn new_chat(
             .flex()
             .flex_col()
             .items_center()
-            .child(on_ground(kicker(if no_project { "New chat" } else { "New chat in" }, theme), ground, theme))
-            .child(div().w_full().pt(px(6.)).child(project_trigger(&project, strip.project_picker.as_ref(), viewport, ground, theme)))
+            .child(on_ground(kicker(if no_project && !picking { "New chat" } else { "New chat in" }, theme), ground, theme))
+            .child(div().w_full().pt(px(6.)).child(project_trigger(&project, field, ground, theme)))
             // Held to the block's width, so a long path ends in an ellipsis instead of spilling out.
-            .child(div().max_w_full().pt(px(8.)).flex().justify_center().child(on_ground(
-                if no_project {
-                    div().text_center().typography(Type::Small).text_color(theme.text_dim).max_w(px(420.)).child(
-                        "Starting from scratch: the files go where you tell the AI. Once the project exists, the chat can adopt its folder.",
-                    )
-                } else {
-                    project_line(&project, theme).max_w_full()
-                },
-                ground,
-                theme,
-            )))
+            .child(
+                div()
+                    .max_w_full()
+                    .pt(px(8.))
+                    .flex()
+                    .justify_center()
+                    .items_start()
+                    // A chat with no project explains itself in two lines: their height stays while
+                    // it is moved, so the page does too.
+                    .when(no_project && picking, |line| line.h(px(8. + 30. + if ground.is_some() { 6. } else { 0. })))
+                    .child(on_ground(
+                        match &place {
+                            None => div().typography(Type::Mono).text_color(theme.text_soft).child("No project fits that"),
+                            Some(_) if no_project && !picking => div().text_center().typography(Type::Small).text_color(theme.text_dim).max_w(px(420.)).child(
+                                "Starting from scratch: the files go where you tell the AI. Once the project exists, the chat can adopt its folder.",
+                            ),
+                            Some(place) => project_line(place, theme).max_w_full(),
+                        },
+                        ground,
+                        theme,
+                    )),
+            )
             .when_some(strip.commands.as_ref(), |block, commands| {
-                block.child(
+                block.child(back(
                     div()
                         .pt(px(12.))
                         .flex()
@@ -4131,21 +4163,42 @@ fn new_chat(
                         .children(commands.iter().map(|button| {
                             run_button::split_button(button, strip.command_editor.as_ref(), false, viewport, theme)
                         })),
-                )
+                ))
             })
-            .child(div().w_full().pt(px(22.)).child(noting_foot(Composer::new(composer), &HERO_COMPOSER_FOOT)))
-            .child(
-                div().pt(px(12.)).child(on_ground(
-                    div().flex().gap(px(20.)).typography(Type::Small).child(hint("↩", "send")).child(hint("⇧↩", "new line")),
-                    ground,
-                    theme,
-                )),
-            )
+            .child(back(div().w_full().pt(px(22.)).child(noting_foot(Composer::new(composer), &HERO_COMPOSER_FOOT))))
+            .child({
+                let hints = div().flex().gap(px(20.)).typography(Type::Small).child(hint("↩", "send")).child(hint("⇧↩", "new line"));
+                match line {
+                    None => div().pt(px(12.)).child(on_ground(hints, ground, theme)),
+                    Some(line) => {
+                        // Down to the stage's foot as last drawn, less the row under the names.
+                        let room = match feet {
+                            (Some(composer), Some(body)) => body - composer - NAMES_GAP - WAYS_OUT_ROW - 14.,
+                            _ => 6. * (project_picker::WORD + project_picker::GAP),
+                        };
+                        let under = if picking { project_picker::ways_out(theme) } else { hints.child(hint("⌘P", "switch project")) };
+                        div().relative().w_full().h(px(NAMES_GAP + project_picker::WORD + WAYS_OUT_ROW)).child(project_picker::noting_room()).child(
+                            div()
+                                .absolute()
+                                .top(px(NAMES_GAP))
+                                .left_0()
+                                .right_0()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .child(project_picker::names(line, room, ground, theme))
+                                .child(div().h(px(WAYS_OUT_ROW)).pt(px(8.)).flex().items_center().child(on_ground(under, ground, theme))),
+                        )
+                    }
+                }
+            })
             .child(notice_line(notice, ground, theme)),
     );
     div()
         .relative()
         .size_full()
+        // Anywhere else on the page closes the picker.
+        .when(picking, |stage| stage.on_mouse_down(MouseButton::Left, |_, window, cx| window.dispatch_action(Box::new(CloseProjectPicker), cx)))
         .child(page)
         .child(
             div()
@@ -4155,6 +4208,12 @@ fn new_chat(
                 .child(new_chat_controls(words, ground, theme)),
         )
 }
+
+/// How much of the composer shows while the new chat's project is picked.
+const STEPPED_BACK: f32 = 0.22;
+/// From the composer to the names under it, and the row under the names with the gap above it.
+const NAMES_GAP: f32 = 18.;
+const WAYS_OUT_ROW: f32 = 32.;
 
 /// Floating top-right buttons on Code new-chat screens: Terminal, optional Cargo Cleaner, and the
 /// side-panel toggle — aligned with `chat_header`'s controls, with no full top bar.
@@ -4212,12 +4271,12 @@ fn new_chat_controls(words: &PaneWords, ground: Option<Hsla>, theme: &Theme) -> 
         .tag("new-chat-controls")
 }
 
-/// The New Chat screen's project name, which is also its project picker, after version 2's pill:
-/// a click lists every project under it, pinned first, the current one ticked, with
-/// Add project… at the foot. Picking one moves the new chat there with its words.
-fn project_trigger(project: &ProjectInfo, picker: Option<&ProjectPicker>, viewport: Size<Pixels>, ground: Option<Hsla>, theme: &Theme) -> impl IntoElement {
-    let open = picker.is_some();
+/// The New Chat screen's project name, which is also how the chat moves to another project: a
+/// click (or ⌘P) makes it the field the project is found with (`project_picker.rs`).
+fn project_trigger(project: &ProjectInfo, field: Option<&NameField>, ground: Option<Hsla>, theme: &Theme) -> impl IntoElement {
+    let open = field.is_some();
     let chevron = div()
+        .id("project-chevron")
         .flex_none()
         .size(px(30.))
         .rounded_full()
@@ -4237,180 +4296,27 @@ fn project_trigger(project: &ProjectInfo, picker: Option<&ProjectPicker>, viewpo
                 .view(px(14.), if open { theme.accent_text } else { theme.text_soft })
                 .with_transformation(gpui::Transformation::rotate(gpui::radians(if open { std::f32::consts::PI } else { 0. }))),
         );
-    let trigger = div()
-        .id("project-trigger")
-        .group("project-trigger")
-        .flex()
-        .items_center()
-        .gap(px(14.))
-        .cursor_pointer()
-        .tooltip(crate::tooltip::tip("Start this chat in another project"))
-        .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleProjectPicker), cx))
-        .child(display_line(project.name.clone(), false, theme))
-        .child(chevron)
-        .tag("project-trigger");
-    div()
-        .relative()
-        .w_full()
-        .flex()
-        .justify_center()
-        .child(trigger)
-        .when_some(picker, |row, picker| {
-            let (backdrop, card) = project_list(picker, viewport, theme);
-            row.child(backdrop).child(card)
-        })
-}
-
-/// The project list under the New Chat screen's project name, and the click-away layer behind
-/// it. The list hangs from the full width of the screen's block, centred under the name.
-fn project_list(picker: &ProjectPicker, viewport: Size<Pixels>, theme: &Theme) -> (gpui::AnyElement, gpui::AnyElement) {
-    let no_project_current = picker.no_project_current;
-    let list = &picker.projects;
-    let backdrop = gpui::anchored().position_mode(gpui::AnchoredPositionMode::Window).position(gpui::point(px(0.), px(0.))).child(
-        div()
-            .id("project-list-backdrop")
-            .w(viewport.width)
-            .h(viewport.height)
-            .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                cx.stop_propagation();
-                window.dispatch_action(Box::new(CloseProjectPicker), cx);
+    let row = div().id("project-trigger").group("project-trigger").flex().items_center().gap(px(14.));
+    let trigger = match field {
+        // Presses on the name stay on it: anywhere else on the page closes the picker.
+        Some(field) => row
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            // Letters not typed yet are dim, too dim for a clear picture: there the field is frosted.
+            .child(match ground {
+                Some(ground) => glass(16., GLASS_BLUR, ground, theme.border, div().px(px(14.)).child(project_picker::name_field(field, theme))).into_any_element(),
+                None => project_picker::name_field(field, theme).into_any_element(),
             })
-            .on_mouse_down(MouseButton::Right, |_, window, cx| {
-                cx.stop_propagation();
-                window.dispatch_action(Box::new(CloseProjectPicker), cx);
-            }),
-    );
-    let row = |index: usize, project: &PickerProject| {
-        let id = project.id.to_string();
-        div()
-            .id(("pick-project", index))
-            .h(px(44.))
-            .px(px(10.))
-            .rounded(px(10.))
-            .flex()
-            .items_center()
-            .gap(px(11.))
+            .child(chevron.cursor_pointer().on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleProjectPicker), cx))),
+        None => row
             .cursor_pointer()
-            .map(|row| if project.current { row.bg(theme.accent_wash) } else { row.hover(|row| row.bg(theme.hover)) })
-            .on_click(move |_, window, cx| window.dispatch_action(Box::new(ChooseNewChatProject { project: Some(id.clone()) }), cx))
-            .child(crate::sidebar::monogram(&project.name, project.current, theme))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(div().truncate().typography(Type::UiStrong).text_color(theme.text).child(project.name.clone()))
-                    .child(div().truncate().typography(Type::Small).text_color(theme.text_faint).child(project.path.clone())),
-            )
-            .when(project.current, |row| row.child(Icon::Check.view(px(14.), theme.accent_text)))
+            .tooltip(crate::tooltip::tip("Start this chat in another project ⌘P"))
+            .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleProjectPicker), cx))
+            // Only the name arrives with each project; the page under it holds still.
+            .child(motion::enter(SharedString::from(format!("arrive-name-{}", project.path)), display_line(project.name.clone(), false, theme)))
+            .child(chevron),
     };
-    let heading = |name: &'static str| div().px(px(10.)).pt(px(8.)).pb(px(3.)).typography(Type::Label).text_color(theme.text_dim).child(name);
-    let pinned: Vec<(usize, &PickerProject)> = list.iter().enumerate().filter(|(_, project)| project.pinned).collect();
-    let others: Vec<(usize, &PickerProject)> = list.iter().enumerate().filter(|(_, project)| !project.pinned).collect();
-    let rows = div()
-        .id("project-list-rows")
-        .max_h(px(PROJECT_LIST_HEIGHT))
-        .overflow_y_scroll()
-        .flex()
-        .flex_col()
-        .gap(px(1.))
-        .when(!pinned.is_empty(), |rows| rows.child(heading("Pinned")).children(pinned.iter().map(|(index, project)| row(*index, project))))
-        .when(!others.is_empty(), |rows| {
-            rows.when(!pinned.is_empty(), |rows| rows.child(heading("Projects"))).children(others.iter().map(|(index, project)| row(*index, project)))
-        });
-    let add = div()
-        .id("picker-add-project")
-        .h(px(38.))
-        .px(px(10.))
-        .rounded(px(10.))
-        .flex()
-        .items_center()
-        .gap(px(11.))
-        .cursor_pointer()
-        .hover(|row| row.bg(theme.hover))
-        .on_click(|_, window, cx| {
-            window.dispatch_action(Box::new(CloseProjectPicker), cx);
-            window.dispatch_action(Box::new(AddFolder), cx);
-        })
-        .child(
-            div()
-                .flex_none()
-                .size(px(20.))
-                .rounded_full()
-                .border_1()
-                .border_color(theme.border_strong)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(Icon::Plus.view(px(11.), theme.text_soft)),
-        )
-        .child(div().flex_1().typography(Type::Ui).text_color(theme.text_soft).child("Add project…"))
-        .child(div().typography(Type::Small).text_color(theme.text_faint).child("⌘O"))
-        .tag("picker-add-project");
-    let card = div()
-        .id("project-list")
-        // Presses inside stay inside: the click-away layer beneath must not close it first.
-        .occlude()
-        .w(px(PROJECT_LIST_WIDTH))
-        .p(px(6.))
-        .rounded(px(16.))
-        .bg(theme.raised)
-        .border_1()
-        .border_color(theme.border_strong)
-        .shadow_lg()
-        .flex()
-        .flex_col()
-        .child(rows)
-        .child(div().mx(px(8.)).my(px(5.)).h(px(1.)).bg(theme.border))
-        .child(
-            div()
-                .id("pick-no-project")
-                .h(px(38.))
-                .px(px(10.))
-                .rounded(px(10.))
-                .flex()
-                .items_center()
-                .gap(px(11.))
-                .cursor_pointer()
-                .map(|row| if no_project_current { row.bg(theme.accent_wash) } else { row.hover(|row| row.bg(theme.hover)) })
-                .on_click(|_, window, cx| window.dispatch_action(Box::new(ChooseNewChatProject { project: None }), cx))
-                .child(
-                    div()
-                        .flex_none()
-                        .size(px(20.))
-                        .rounded_full()
-                        .border_1()
-                        .border_color(theme.border_strong)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(Icon::FilePlus.view(px(11.), theme.text_soft)),
-                )
-                .child(div().flex_1().min_w_0().flex().flex_col()
-                    .child(div().truncate().typography(Type::Ui).text_color(theme.text_soft).child("No project"))
-                    .child(div().truncate().typography(Type::Small).text_color(theme.text_faint).child("Build something new, anywhere")))
-                .when(no_project_current, |row| row.child(Icon::Check.view(px(14.), theme.accent_text)))
-                .tag("pick-no-project"),
-        )
-        .child(div().mx(px(8.)).my(px(5.)).h(px(1.)).bg(theme.border))
-        .child(add)
-        .tag("project-list");
-    let hanging = div()
-        .absolute()
-        .top_full()
-        .left_0()
-        .right_0()
-        .pt(px(10.))
-        .flex()
-        .justify_center()
-        .child(crate::motion::enter("arrive-project-list", div().child(card)));
-    (gpui::deferred(backdrop).with_priority(1).into_any_element(), gpui::deferred(hanging).with_priority(2).into_any_element())
+    div().w_full().flex().justify_center().child(trigger.tag("project-trigger"))
 }
-
-const PROJECT_LIST_WIDTH: f32 = 380.;
-/// The list scrolls past about seven projects.
-const PROJECT_LIST_HEIGHT: f32 = 330.;
 
 /// The Chat area's new chat, after version 2's hero: a small duck, a greeting for the hour, a
 /// line of welcome, the composer, and three ideas to start from (each fills the composer, never

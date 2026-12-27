@@ -72,6 +72,7 @@ ask '{"cmd":"click","tag":"computer-allow"}'   # its access card: computer-allow
 ask '{"cmd":"computer","pending":1}'           # the call that was waiting on the card
 ask '{"cmd":"computer","end":true}'            # end the socket's run: the cursor goes, the screen comes back
 ask '{"cmd":"key","keys":"cmd-n enter"}'
+ask '{"cmd":"command","down":true}'            # ⌘ alone, held until "down":false: ⌘P steps, the names' numbers
 ask '{"cmd":"resize","width":900,"height":600}'
 ask '{"cmd":"appearance","theme":"light"}'
 ask '{"cmd":"quit"}'

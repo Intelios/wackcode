@@ -53,6 +53,7 @@ pub mod panes;
 pub mod pictures;
 pub mod pixel_scroll;
 pub mod plan_card;
+pub mod project_picker;
 pub mod prompts_page;
 pub mod rail;
 pub mod question;

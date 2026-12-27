@@ -15,6 +15,7 @@
 
 mod autocomplete;
 mod chatgpt;
+mod switching;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -366,8 +367,9 @@ pub struct AppState {
     summary_warned: HashSet<String>,
     /// The chat being renamed in place, if any.
     pub renaming: Option<Renaming>,
-    /// The New Chat screen's list of projects is open.
-    pub project_picker: bool,
+    /// The New Chat screen's project is being picked (`switching.rs`).
+    pub switching: Option<switching::Switching>,
+    switched: switching::Switched,
     /// A chat's right-click menu, while open.
     pub chat_menu: Option<ChatMenu>,
     /// A message's right-click menu, in the chat on screen.
@@ -710,7 +712,8 @@ impl AppState {
             renaming: None,
             chat_menu: None,
             prompt_menu: None,
-            project_picker: false,
+            switching: None,
+            switched: Default::default(),
             dev: DevState::default(),
             _subscriptions: subscriptions,
         };
@@ -2128,6 +2131,9 @@ impl AppState {
         if let Some(editor) = &self.command_editor {
             return Some(editor.input.clone());
         }
+        if let Some(switching) = &self.switching {
+            return Some(switching.field.clone());
+        }
         match &self.selection {
             Selection::NewChat(_) | Selection::NewChatNoProject | Selection::NewChatArea => Some(self.draft.clone()),
             Selection::Chat(chat) => self.sessions.get(chat).map(|session| session.read(cx).composer.clone()),
@@ -2149,7 +2155,7 @@ impl AppState {
         if self.form.waiting && selection != Selection::Settings {
             self.cancel_chatgpt(cx);
         }
-        self.project_picker = false;
+        self.switching = None;
         // Leaving an area parks where it was, and its new chat's draft, so coming back finds
         // both; Settings shows over an area without leaving it.
         // Leaving a new chat keeps its words in its tab.
@@ -2279,6 +2285,7 @@ impl AppState {
         self.menu = None;
         self.command_editor = None;
         self.selection = selection;
+        self.note_visit();
         self.save_ui();
         self.sync_dev_monitoring(cx);
         cx.notify();
@@ -2429,22 +2436,10 @@ impl AppState {
         self.select(Selection::NewChatNoProject, cx);
     }
 
-    pub fn toggle_project_picker(&mut self, cx: &mut Context<Self>) {
-        self.project_picker = !self.project_picker && matches!(self.selection, Selection::NewChat(_) | Selection::NewChatNoProject);
-        cx.notify();
-    }
-
-    pub fn close_project_picker(&mut self, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.project_picker) {
-            cx.notify();
-        }
-    }
-
-    /// A project picked in the New Chat screen's list: the new chat on screen moves to it, with
-    /// its words, pictures and files, and its draft tab with it. `None` is the list's No project
-    /// row.
+    /// A project picked on the New Chat screen: the new chat there moves to it, with its words,
+    /// pictures and files, and its draft tab with it. `None` is No project.
     pub fn choose_new_chat_project(&mut self, project: Option<String>, cx: &mut Context<Self>) {
-        self.project_picker = false;
+        self.switching = None;
         if !matches!(self.selection, Selection::NewChat(_) | Selection::NewChatNoProject) {
             cx.notify();
             return;

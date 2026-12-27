@@ -3,12 +3,14 @@
 
 use std::{collections::HashSet, path::{Path, PathBuf}};
 
+use gpui::SharedString;
 use serde_json::json;
 use wack_core::{Event, Outcome, Usage};
 
 use crate::{
     composer::{CardSurface, ComposerData, Input, Meter, Waiting},
     conversation::Conversation,
+    project_picker::{self, NameField, Place, ProjectLine, Walk, Word},
     shell::ProjectInfo,
     sidebar::{ChatRow, ChatState, ProjectRow, SidebarData},
     transcript::Item,
@@ -82,21 +84,80 @@ pub fn sidebar(selected: Selected) -> SidebarData {
     }
 }
 
-/// The New Chat screen's list of projects, open on wackcode.
-pub fn picker_projects() -> Vec<crate::shell::PickerProject> {
-    let project = |name: &'static str, path: &'static str, pinned: bool| crate::shell::PickerProject {
-        id: name.into(),
-        name: name.into(),
-        path: path.into(),
-        pinned,
-        current: name == "wackcode",
-    };
-    vec![
-        project("wackcode", "~/Documents/GitHub/wackcode", true),
-        project("wackchatter", "~/Documents/GitHub/wackchatter", false),
-        project("TokenTrail", "~/Documents/Projects/TokenTrail", false),
-        project("duck-pond", "~/Code/duck-pond", false),
+/// The New Chat screen's projects, in the sidebar's order: how each is named, pinned and last used.
+fn places() -> Vec<Place> {
+    [
+        ("wackcode", true, 140),
+        ("wackchatter", true, 100),
+        ("TokenTrail", true, 130),
+        ("Media-Logger", false, 80),
+        ("Godot-Bench", false, 40),
+        ("godot-terraria", false, 70),
+        ("cargo-cleaner", false, 60),
+        ("WackWebsite", false, 110),
+        ("duck-pond", false, 90),
+        ("halftone", false, 50),
+        ("tide-pool", false, 30),
+        ("csv-tidier", false, 20),
+        ("dotfiles", false, 10),
+        ("WackCore", false, 120),
     ]
+    .into_iter()
+    .map(|(name, pinned, used)| Place { id: name.into(), name: name.into(), pinned, used })
+    .collect()
+}
+
+/// How the New Chat screen's line of names is caught in a scene.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Names {
+    Resting,
+    /// In a chat with no project: no name is lit.
+    NoProject,
+    /// Beside a side panel, where only this many fit one row.
+    Narrow(usize),
+    /// ⌘ is held: each name shows its number.
+    Numbered,
+    /// The picker is open with these letters typed.
+    Typed(&'static str),
+    /// Open, with every name unfolded.
+    Unfolded,
+}
+
+/// The line of names, on wackcode's new-chat screen unless `how` says otherwise.
+pub fn project_line(how: Names) -> ProjectLine {
+    let here = (how != Names::NoProject).then_some("wackcode");
+    let shown = if let Names::Narrow(shown) = how { shown } else { project_picker::SHOWN };
+    let places = places();
+    let shelf = project_picker::found(&places, "", here);
+    let typed = if let Names::Typed(typed) = how { typed } else { "" };
+    let list = project_picker::found(&places, typed, here);
+    let open = matches!(how, Names::Typed(_) | Names::Unfolded);
+    // Opened by ⌘P, it starts on the project last left.
+    let at = if typed.is_empty() { Some("TokenTrail".to_string()) } else { list.first().map(|found| found.id.clone()) };
+    let walk = Walk { at: if open { at } else { here.map(Into::into) }, all: how == Names::Unfolded, taps: 0 };
+    let line = walk.line(&list, shown, !typed.is_empty(), here);
+    let path = |name: &str| SharedString::from(format!("~/Documents/GitHub/{name}"));
+    ProjectLine {
+        words: line
+            .iter()
+            .map(|found| Word {
+                id: found.id.clone().into(),
+                name: found.name.clone().into(),
+                lit: found.lit.clone(),
+                here: Some(&found.id) == walk.at.as_ref(),
+                waits: ["wackchatter", "WackWebsite"].contains(&found.id.as_str()),
+                number: shelf.iter().position(|place| place.id == found.id).map(|index| index + 1).filter(|number| how == Names::Numbered && *number < 10),
+                path: path(&found.name),
+            })
+            .collect(),
+        shown,
+        more: list.len() - line.len(),
+        field: open.then(|| match list.iter().find(|found| Some(&found.id) == walk.at.as_ref()) {
+            Some(found) => NameField { input: None, name: found.name.clone().into(), lit: found.lit.clone(), place: Some((path(&found.name), Some("main".into()))) },
+            None => NameField { input: None, name: typed.into(), lit: Vec::new(), place: None },
+        }),
+        scroll: Default::default(),
+    }
 }
 
 /// The Code sidebar with a "No project" group after the ordinary projects: two chats under it,
@@ -1832,7 +1893,7 @@ pub fn strip(active: Option<&'static str>) -> crate::shell::StripData {
             crate::run_button::CommandButtonData::idle(wack_core::CommandKind::Run, None),
         ]),
         command_editor: None,
-        project_picker: None,
+        projects: active.is_none().then(|| project_line(Names::Resting)),
     }
 }
 
@@ -2849,7 +2910,7 @@ pub fn chat_strip(active: Option<&'static str>) -> crate::shell::StripData {
         drafts: Vec::new(),
         commands: None,
         command_editor: None,
-        project_picker: None,
+        projects: None,
     }
 }
 

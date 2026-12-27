@@ -22,6 +22,7 @@
 //!     (clicks that open a menu, a slide), without scrolling
 //! {"cmd":"type","text":"hello"}                   types into whatever has focus
 //! {"cmd":"key","keys":"cmd-n enter"}              space-separated keystrokes
+//! {"cmd":"command","down":true}                   the ⌘ key alone going down, or up
 //! {"cmd":"compose","text":"hello","send":true}    into the chat's composer, focus or not
 //! {"cmd":"resize","width":900,"height":600}
 //! {"cmd":"appearance","theme":"light"}            or "dark"
@@ -58,7 +59,7 @@ use std::{
 };
 
 use gpui::{
-    AnyWindowHandle, App, AppContext, AsyncApp, Keystroke, Modifiers, MouseButton, MouseDownEvent,
+    AnyWindowHandle, App, AppContext, AsyncApp, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point, ScrollDelta, ScrollWheelEvent, TouchPhase, Window, point, px, size,
 };
 use serde::Deserialize;
@@ -90,6 +91,10 @@ enum Command {
         count: usize,
         #[serde(default)]
         right: bool,
+    },
+    #[serde(rename = "command")]
+    Platform {
+        down: bool,
     },
     Hover {
         tag: Option<String>,
@@ -530,6 +535,14 @@ async fn run(command: Command, cx: &mut AsyncApp) -> Result<Value, String> {
                 for keystroke in keystrokes {
                     window.dispatch_keystroke(keystroke, cx);
                 }
+            })?;
+            settle(window, cx).await;
+            Ok(json!({ "ok": true }))
+        }
+        Command::Platform { down } => {
+            on_window(window, cx, |window, cx| {
+                let modifiers = Modifiers { platform: down, ..Default::default() };
+                window.dispatch_event(PlatformInput::ModifiersChanged(ModifiersChangedEvent { modifiers, ..Default::default() }), cx);
             })?;
             settle(window, cx).await;
             Ok(json!({ "ok": true }))

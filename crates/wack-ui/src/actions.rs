@@ -34,9 +34,18 @@ actions!(
         AddFolder,
         /// Start fresh after a damaged settings or credentials file refused to open, re-adopting saved sessions.
         RecoverFresh,
-        /// The New Chat screen's project name: opens or closes the list of projects under it.
+        /// The New Chat screen's project name, clicked: it becomes the field that finds another
+        /// project, or goes back.
         ToggleProjectPicker,
+        /// ⎋ or a click away: the new chat stays in its project, or the chat ⌘P left comes back.
         CloseProjectPicker,
+        /// ⌘P: the same field from anywhere in Code, on the project last left. Pressed again it
+        /// steps on, and letting go of ⌘ then picks.
+        SwitchProject,
+        /// Picks the project the field shows (↩).
+        PickAimedProject,
+        /// Every project's name, not only the few (`project_picker::SHOWN`).
+        UnfoldProjects,
         OpenSettings,
         CloseSettings,
         /// Send the composer's text, or queue it behind the run.
@@ -866,13 +875,33 @@ pub struct ToggleProject {
     pub id: String,
 }
 
-/// A project picked in the New Chat screen's list: the new chat on screen moves there, its words
-/// with it.
+/// A project picked on the New Chat screen: the new chat there moves to it, its words with it.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = wackcode, no_json)]
 pub struct ChooseNewChatProject {
-    /// The project's id; `None` is the list's No project row.
+    /// The project's id; `None` is No project.
     pub project: Option<String>,
+}
+
+/// Moves along the New Chat screen's names while one is being picked.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = wackcode, no_json)]
+pub struct StepProject {
+    pub by: isize,
+}
+
+/// Up or down a row of them, once they are unfolded.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = wackcode, no_json)]
+pub struct ClimbProjects {
+    pub by: isize,
+}
+
+/// ⌘1–9: a new chat in that project, counted as the New Chat screen lists them. ⌘0: No project.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = wackcode, no_json)]
+pub struct PickProjectNumber {
+    pub number: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Action)]
@@ -1511,6 +1540,24 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("0", ZoomPicture { by: 0 }, Some(crate::pictures::LIGHTBOX_CONTEXT)),
         KeyBinding::new("shift-tab", CycleAgentMode, Some(CONTEXT)),
         KeyBinding::new("shift-tab", TerminalBackTab, Some(TERMINAL_CONTEXT)),
+        KeyBinding::new("cmd-p", SwitchProject, Some(CONTEXT)),
+    ]);
+    // A canvas and an open picture have ⌘0s of their own, in deeper contexts, which win there.
+    cx.bind_keys((0..=9).map(|number| KeyBinding::new(&format!("cmd-{number}"), PickProjectNumber { number }, Some(CONTEXT))));
+    // Added after the text field's own keys, at the same depth, so these win inside the name.
+    let picking = format!("{} > TextField", crate::project_picker::CONTEXT);
+    let picking = Some(picking.as_str());
+    cx.bind_keys([
+        KeyBinding::new("right", StepProject { by: 1 }, picking),
+        KeyBinding::new("left", StepProject { by: -1 }, picking),
+        KeyBinding::new("tab", StepProject { by: 1 }, picking),
+        KeyBinding::new("shift-tab", StepProject { by: -1 }, picking),
+        KeyBinding::new("ctrl-n", StepProject { by: 1 }, picking),
+        KeyBinding::new("ctrl-p", StepProject { by: -1 }, picking),
+        KeyBinding::new("down", ClimbProjects { by: 1 }, picking),
+        KeyBinding::new("up", ClimbProjects { by: -1 }, picking),
+        KeyBinding::new("enter", PickAimedProject, picking),
+        KeyBinding::new("escape", CloseProjectPicker, picking),
     ]);
 }
 

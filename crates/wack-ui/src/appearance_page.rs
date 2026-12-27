@@ -4,7 +4,7 @@
 //! Everything applies the moment it is chosen, so the page itself is the preview: the Blur and
 //! Dim sliders save as they are dragged. The picture is placed in the Position editor, a
 //! miniature of the window: drag to move it (the whole window follows live, and the place is saved
-//! when the button comes up), the slider to zoom in, keeping the middle where it is. A theme is chosen from WackCode's fifteen, never made:
+//! when the button comes up), the slider to zoom in, keeping the middle where it is. A theme is chosen from WackCode's twenty, never made:
 //! each tile is a small window drawn in that theme's own tokens, in the
 //! appearance showing now, so it shows what choosing it gives. Pictures are a library shown as a
 //! strip, each captioned with the theme it remembers: choosing one
@@ -105,7 +105,7 @@ pub struct Thumbnail {
 const TILE_WIDTH: f32 = 124.;
 const TILE_HEIGHT: f32 = 78.;
 
-/// The fifteen themes as tiles, the chosen one ringed.
+/// The twenty themes as tiles, the chosen one ringed.
 fn themes(chosen: ThemeName, theme: &Theme) -> impl IntoElement {
     div().w_full().flex().flex_wrap().gap(px(12.)).children(ThemeName::ALL.into_iter().map(|name| {
         let look = Theme::derive(ThemeInput { appearance: theme.appearance, theme: name, ground: None });
@@ -124,12 +124,17 @@ fn tag(name: ThemeName) -> &'static str {
         ThemeName::Moss => "theme-moss",
         ThemeName::Lagoon => "theme-lagoon",
         ThemeName::Midnight => "theme-midnight",
+        ThemeName::Glacier => "theme-glacier",
         ThemeName::Aurora => "theme-aurora",
         ThemeName::Grape => "theme-grape",
+        ThemeName::Violet => "theme-violet",
         ThemeName::Nebula => "theme-nebula",
         ThemeName::Rose => "theme-rose",
+        ThemeName::Fever => "theme-fever",
+        ThemeName::Silk => "theme-silk",
         ThemeName::Crimson => "theme-crimson",
         ThemeName::Solar => "theme-solar",
+        ThemeName::Gilded => "theme-gilded",
         ThemeName::Ember => "theme-ember",
         ThemeName::Amber => "theme-amber",
         ThemeName::Sand => "theme-sand",

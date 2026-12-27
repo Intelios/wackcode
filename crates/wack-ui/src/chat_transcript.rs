@@ -24,7 +24,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use gpui::{AnimationExt, AnyElement, ElementId, SharedString, div, prelude::*, px, relative};
+use gpui::{AnyElement, ElementId, SharedString, div, prelude::*, px, relative};
 use serde_json::Value;
 use wack_core::clock;
 
@@ -840,12 +840,16 @@ fn activity_chip(activity: &Activity, still: bool, theme: &Theme) -> AnyElement 
         .child(icon.view(px(11.), icon_colour))
         .child(div().max_w(px(320.)).truncate().typography(Type::Meta).text_color(words).child(activity.label.clone()));
     if activity.status == Status::Live && !still {
-        chip.with_animation(
-            ElementId::Name(format!("chip-live-{}", activity.label).into()),
-            gpui::Animation::new(std::time::Duration::from_millis(1400)).repeat().with_easing(gpui::pulsating_between(0.55, 1.)),
-            |chip, t| chip.opacity(t),
+        crate::motion::paced(
+            std::time::Duration::from_millis(1400),
+            crate::motion::AMBIENT_SLOW_MS,
+            crate::motion::Inactive::Pause,
+            crate::motion::step_delay_ms,
+            move |t| match t {
+                Some(t) => chip.opacity(gpui::pulsating_between(0.55, 1.)(t)).into_any_element(),
+                None => chip.into_any_element(),
+            },
         )
-        .into_any_element()
     } else {
         chip.into_any_element()
     }
@@ -853,25 +857,41 @@ fn activity_chip(activity: &Activity, still: bool, theme: &Theme) -> AnyElement 
 
 /// The typing bubble: three dots that rise in turn, and what the duck is up to.
 fn typing(mood: Mood, still: bool, theme: &Theme) -> impl IntoElement {
-    let dots = div().flex().items_center().gap(px(4.)).children((0..3).map(|dot| {
-        let dot_view = div().size(px(6.)).rounded_full().bg(theme.text_dim);
-        if still {
-            dot_view.opacity(0.7).into_any_element()
-        } else {
-            dot_view
-                .with_animation(
-                    ElementId::Name(format!("typing-dot-{dot}").into()),
-                    gpui::Animation::new(std::time::Duration::from_millis(1200)).repeat(),
-                    move |dot_view, t| {
-                        // Each dot a third of a beat behind the last.
-                        let phase = (t - dot as f32 / 3.).rem_euclid(1.);
-                        let lift = (phase * std::f32::consts::TAU).sin().max(0.);
-                        dot_view.opacity(0.35 + 0.65 * lift).mt(px(-3. * lift))
-                    },
-                )
-                .into_any_element()
-        }
-    }));
+    let dot_colour = theme.text_dim;
+    let dots = if still {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .children((0..3).map(|_| div().size(px(6.)).rounded_full().bg(dot_colour).opacity(0.7)))
+            .into_any_element()
+    } else {
+        crate::motion::paced(
+            std::time::Duration::from_millis(1200),
+            crate::motion::AMBIENT_FAST_MS,
+            crate::motion::Inactive::Pause,
+            crate::motion::step_delay_ms,
+            move |t| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .children((0..3).map(|dot| {
+                        let dot_view = div().size(px(6.)).rounded_full().bg(dot_colour);
+                        match t {
+                            Some(t) => {
+                                // Each dot a third of a beat behind the last.
+                                let phase = (t - dot as f32 / 3.).rem_euclid(1.);
+                                let lift = (phase * std::f32::consts::TAU).sin().max(0.);
+                                dot_view.opacity(0.35 + 0.65 * lift).mt(px(-3. * lift))
+                            }
+                            None => dot_view.opacity(0.7),
+                        }
+                    }))
+                    .into_any_element()
+            },
+        )
+    };
     div()
         .h(px(36.))
         .px(px(14.))

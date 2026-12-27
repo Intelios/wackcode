@@ -28,11 +28,12 @@ use std::f32::consts::{PI, TAU};
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, Bounds, Context, ElementId, Hsla, IntoElement, ParentElement, Pixels, Render, SharedString,
+    AnyElement, Bounds, Context, Hsla, IntoElement, ParentElement, Pixels, Render, SharedString,
     Styled, Window, div, point, px, size,
 };
 
 use crate::{
+    motion,
     tags,
     theme::Theme,
     typography::{Type, Typography},
@@ -423,27 +424,43 @@ fn painted(tour: Tour, time: f32, colour: Hsla) -> gpui::Canvas<()> {
 }
 
 /// The board uses the fireflies figure throughout a live swarm.
-pub fn swarm_mark(key: SharedString, colour: Hsla, still: bool) -> AnyElement {
+pub fn swarm_mark(_key: SharedString, colour: Hsla, still: bool) -> AnyElement {
     let frame = move |t: f32| {
         gpui::canvas(|_, _, _| (), move |bounds, (), window, _| {
             let dots = std::array::from_fn(|i| swarm(i, t * CYCLE));
             paint_dots(window, bounds, &dots, colour, 1., 1.);
-        }).flex_none().size(px(MARK))
+        })
+        .flex_none()
+        .size(px(MARK))
+        .into_any_element()
     };
-    if still { return frame(0.).into_any_element(); }
-    frame(0.).with_animation(ElementId::Name(key), Animation::new(Duration::from_secs_f32(CYCLE)).repeat(), move |_, t| frame(t)).into_any_element()
+    if still {
+        return frame(0.);
+    }
+    motion::paced(
+        Duration::from_secs_f32(CYCLE),
+        motion::AMBIENT_FAST_MS,
+        motion::Inactive::Calm(motion::INACTIVE_WORKING_MS),
+        motion::step_delay_ms,
+        move |t| frame(t.unwrap_or(0.)),
+    )
 }
 
 /// The working mark, flocking on its own tour (seeded by `key`); `still` (Reduce Motion) holds
-/// it as the spark.
+/// it as the spark. Steps on the shared ambient pacemaker (~20 Hz active, ~2 Hz unfocused) rather
+/// than waking the window every display refresh.
 pub fn mark(key: SharedString, colour: Hsla, still: bool) -> AnyElement {
     if still {
         return painted(Tour::PLAIN, 0., colour).into_any_element();
     }
     let tour = Tour::for_key(&key);
-    painted(tour, 0., colour)
-        .with_animation(ElementId::Name(key), Animation::new(Duration::from_secs_f32(CYCLE)).repeat(), move |_, t| painted(tour, t * CYCLE, colour))
-        .into_any_element()
+    motion::paced(
+        Duration::from_secs_f32(CYCLE),
+        motion::AMBIENT_FAST_MS,
+        motion::Inactive::Calm(motion::INACTIVE_WORKING_MS),
+        motion::step_delay_ms,
+        move |t| painted(tour, t.unwrap_or(0.) * CYCLE, colour).into_any_element(),
+    )
 }
 
 /// The moment of each figure the sheet shows, how large it draws them, and its trail: how many

@@ -150,9 +150,27 @@ fn git(folder: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     }
 }
 
-/// The commit to compare with: HEAD, or the empty tree before the first commit.
-fn base(root: &Path) -> &'static str {
-    if git(root, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok() { "HEAD" } else { EMPTY_TREE }
+/// Runs `git diff <base> <tail...>` trying `HEAD` directly and falling back to [`EMPTY_TREE`]
+/// only when the repository has no commits yet, avoiding a `git rev-parse --verify HEAD` fork on
+/// normal repositories.
+fn diff_against_head(root: &Path, tail: &[&str]) -> Result<Vec<u8>, String> {
+    let mut head_args = Vec::with_capacity(tail.len() + 2);
+    head_args.push("diff");
+    head_args.push("HEAD");
+    head_args.extend_from_slice(tail);
+    match git(root, &head_args) {
+        Ok(bytes) => Ok(bytes),
+        Err(head_err) => {
+            if git(root, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok() {
+                return Err(head_err);
+            }
+            let mut empty_args = Vec::with_capacity(tail.len() + 2);
+            empty_args.push("diff");
+            empty_args.push(EMPTY_TREE);
+            empty_args.extend_from_slice(tail);
+            git(root, &empty_args)
+        }
+    }
 }
 
 /// Everything in `folder`'s repository that differs from its last commit, staged or not, with
@@ -163,9 +181,18 @@ pub fn changes(folder: &Path) -> Result<Changes, String> {
     };
     let root = PathBuf::from(String::from_utf8_lossy(&top).trim());
     let status = git(&root, &["status", "--porcelain=v1", "-z", "--untracked-files=all"])?;
-    let numstat = git(&root, &["diff", base(&root), "--numstat", "-z", "-M"])?;
-    let counts = parse_numstat(&numstat);
-    let mut files: Vec<ChangedFile> = parse_status(&status)
+    if status.is_empty() {
+        return Ok(Changes::Repository { root, files: Vec::new() });
+    }
+    let records = parse_status(&status);
+    let needs_numstat = records.iter().any(|(x, y, _, _)| !(*x == b'?' && *y == b'?'));
+    let counts = if needs_numstat {
+        let numstat = diff_against_head(&root, &["--numstat", "-z", "-M"])?;
+        parse_numstat(&numstat)
+    } else {
+        Vec::new()
+    };
+    let mut files: Vec<ChangedFile> = records
         .into_iter()
         .map(|(x, y, path, old_path)| {
             let status = match (x, y) {
@@ -211,12 +238,12 @@ pub fn file_diff(root: &Path, file: &ChangedFile) -> Result<String, String> {
         }
         return Ok(cap(diff));
     }
-    let mut args = vec!["diff", base(root), "-M", "--no-ext-diff", "--"];
+    let mut tail = vec!["-M", "--no-ext-diff", "--"];
     if let Some(old) = &file.old_path {
-        args.push(old);
+        tail.push(old);
     }
-    args.push(&file.path);
-    let bytes = git(root, &args)?;
+    tail.push(&file.path);
+    let bytes = diff_against_head(root, &tail)?;
     Ok(cap(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
@@ -336,7 +363,16 @@ mod tests {
         // Before the first commit everything is new, compared with the empty tree.
         let Changes::Repository { files, .. } = changes(root).unwrap() else { panic!() };
         assert!(files.iter().all(|file| file.status == FileStatus::Untracked));
+        // Staging a file on an unborn HEAD hits the EMPTY_TREE fallback in diff_against_head.
+        git(root, &["add", "kept.txt"]);
+        let Changes::Repository { files, .. } = changes(root).unwrap() else { panic!() };
+        let staged = files.iter().find(|file| file.path == "kept.txt").unwrap();
+        assert_eq!(staged.status, FileStatus::Added);
+        assert_eq!(staged.lines, Some((3, 0)));
         commit_all(root);
+        // Clean repository returns empty without running numstat.
+        let Changes::Repository { files, .. } = changes(root).unwrap() else { panic!() };
+        assert!(files.is_empty());
 
         std::fs::write(root.join("kept.txt"), "one\n2\nthree\nfour\n").unwrap();
         std::fs::remove_file(root.join("gone.txt")).unwrap();

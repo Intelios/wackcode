@@ -565,14 +565,17 @@ fn duck_tile(tone: &Tone, nods: usize, idle: bool, still: bool) -> gpui::AnyElem
         duck.into_any_element()
     };
     // The bob is the tile's contents rising and falling a few points, over and over.
-    let duck = if idle {
-        div()
-            .relative()
-            .child(duck)
-            .with_animation("question-bob", gpui::Animation::new(std::time::Duration::from_millis(3200)).repeat(), |duck, t| {
-                duck.top(px(-1.5 * (t * std::f32::consts::TAU).sin()))
-            })
-            .into_any_element()
+    let duck = if idle && !still {
+        crate::motion::paced(
+            std::time::Duration::from_millis(3200),
+            crate::motion::AMBIENT_SLOW_MS,
+            crate::motion::Inactive::Pause,
+            crate::motion::step_delay_ms,
+            move |t| {
+                let offset = t.map_or(0., |t| -1.5 * (t * std::f32::consts::TAU).sin());
+                div().relative().top(px(offset)).child(duck).into_any_element()
+            },
+        )
     } else {
         duck
     };

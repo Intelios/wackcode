@@ -19,7 +19,6 @@ use std::{
     cell::Cell,
     f32::consts::TAU,
     rc::Rc,
-    sync::OnceLock,
     time::{Duration, Instant},
 };
 
@@ -39,23 +38,26 @@ use crate::{
 /// How thick the prism's edge is, in points.
 pub const PRISM_EDGE: f32 = 1.5;
 /// How many horizontal slices paint each horizontal run of the prism's rounded border ring: fine
-/// enough that adjacent slices read as a continuous gradient without filling the interior behind
-/// a glassy card.
-const PRISM_SLICES: usize = 48;
+/// enough that adjacent slices read as a smooth continuous gradient across the 3-stop spectrum
+/// while keeping per-frame quad counts low.
+const PRISM_SLICES: usize = 24;
 /// Vertical slices along the card's left and right walls so vertical color shifts stay smooth.
-const PRISM_V_SLICES: usize = 8;
+const PRISM_V_SLICES: usize = 6;
 /// Vertical slices along the composer tab's left and right walls.
-const PRISM_TAB_V_SLICES: usize = 4;
+const PRISM_TAB_V_SLICES: usize = 3;
 /// Softness of the outer prism halo, in points.
 const PRISM_GLOW_BLUR: f32 = 28.;
 /// Grid resolution of non-overlapping hardware-clipped tiles for the shifting multi-colour halo.
-const PRISM_GLOW_COLS: usize = 24;
-const PRISM_GLOW_ROWS: usize = 6;
+/// With a 28 pt Gaussian blur, 12×3 tiles are visually indistinguishable from finer grids while
+/// cutting shadow draw instances ~5×.
+const PRISM_GLOW_COLS: usize = 12;
+const PRISM_GLOW_ROWS: usize = 3;
 /// How long one full 360° drift of the composer's prism spectrum takes, in milliseconds.
 pub const PRISM_CYCLE_MS: u64 = 12_000;
-/// Paced redraw interval for the live prism drift (~30 Hz): visually smooth for a slow 12-second
-/// orbit while keeping idle redraws low on 60/120 Hz displays.
-const PRISM_STEP_MS: u64 = 33;
+/// Paced redraw interval for the live prism drift (10 Hz = 100 ms, aligned with the shared
+/// ambient pacemaker): over a 12-second orbit each step rotates only 3°, visually smooth while
+/// slashing idle Plan-mode CPU/GPU cost (and pausing completely when the window is unfocused).
+const PRISM_STEP_MS: u64 = crate::motion::AMBIENT_SLOW_MS;
 /// Vertical weight in normalized composer coordinates so both horizontal and vertical moments of
 /// the shifting prism spread richly across a wide composer.
 const PRISM_ASPECT: f32 = 0.7;
@@ -137,13 +139,6 @@ impl IntoElement for BoundsProbe {
     fn into_element(self) -> Self::Element {
         self
     }
-}
-
-/// Process-wide epoch for the prism drift so switching between Plan chats or opening/closing tabs
-/// never resets or jumps the spectrum's motion.
-fn prism_epoch() -> Instant {
-    static EPOCH: OnceLock<Instant> = OnceLock::new();
-    *EPOCH.get_or_init(Instant::now)
 }
 
 /// The prism's drift angle in radians (`0..TAU`) at `elapsed_ms`. Under Reduce Motion (`still`)
@@ -265,10 +260,6 @@ fn rect_inside(inner: Bounds<Pixels>, outer: Bounds<Pixels>) -> bool {
         && inner.bottom() <= outer.bottom()
 }
 
-struct PrismClock {
-    waiting: bool,
-}
-
 /// Wraps the Plan-mode composer card (and its optional top status tab) in one unified, slowly
 /// shifting prism border and outer halo.
 ///
@@ -276,10 +267,11 @@ struct PrismClock {
 /// both and the 1.5 pt border ring paints after both in hardware-clipped rim slices — keeping
 /// glassy cards transparent in the middle, cutting the card's top border cleanly where the tab
 /// joins it, and fading that seam out in lockstep with `tab_in` during first-send launch.
-/// Under Reduce Motion the prism rests at `phase = 0` with zero timer wakeups.
+/// Under Reduce Motion (or while the window is unfocused) the prism rests at `phase = 0` with zero
+/// timer wakeups.
 #[derive(IntoElement)]
 pub struct PrismFrame {
-    id: ElementId,
+    _id: ElementId,
     card_radius: f32,
     tab_radius: f32,
     glassiness: f32,
@@ -299,7 +291,7 @@ impl PrismFrame {
         child: impl IntoElement,
     ) -> Self {
         Self {
-            id: id.into(),
+            _id: id.into(),
             card_radius,
             tab_radius: 0.,
             glassiness,
@@ -330,28 +322,15 @@ impl PrismFrame {
 impl RenderOnce for PrismFrame {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
-        let still = cx.reduce_motion();
+        let still = cx.reduce_motion() || !window.is_window_active();
         let phase = if let Some(forced) = self.phase_override {
             forced
         } else if still {
             0.
         } else {
-            let elapsed = Instant::now().saturating_duration_since(prism_epoch()).as_millis() as u64;
-            let clock = window.use_keyed_state(self.id, cx, |_, _| PrismClock { waiting: false });
-            if !clock.read(cx).waiting {
-                clock.update(cx, |clock, _| clock.waiting = true);
-                let wait = Duration::from_millis(PRISM_STEP_MS - elapsed % PRISM_STEP_MS);
-                let clock = clock.clone();
-                window
-                    .spawn(cx, async move |cx| {
-                        cx.background_executor().timer(wait).await;
-                        clock.update(cx, |clock, cx| {
-                            clock.waiting = false;
-                            cx.notify();
-                        });
-                    })
-                    .detach();
-            }
+            let elapsed = crate::motion::clock_ms();
+            let wait = crate::motion::step_delay_ms(elapsed, PRISM_CYCLE_MS, PRISM_STEP_MS);
+            crate::motion::schedule_after(Duration::from_millis(wait), window, cx);
             prism_phase(elapsed, false)
         };
         PrismLayer {
@@ -532,9 +511,9 @@ fn paint_prism_glow(
             };
             let tab_blur = 24.;
             let tab_margin = 3. * tab_blur;
-            let cols = ((tab_w / 24.).ceil() as usize).clamp(10, PRISM_GLOW_COLS);
+            let cols = ((tab_w / 40.).ceil() as usize).clamp(6, PRISM_GLOW_COLS);
             let txs = split_shadow_axis(tab_shadow_bounds.left(), tab_shadow_bounds.right(), tab_margin, cols, scale);
-            let tys = split_shadow_axis(tab_shadow_bounds.top(), tab_shadow_bounds.bottom(), tab_margin, 3, scale);
+            let tys = split_shadow_axis(tab_shadow_bounds.top(), tab_shadow_bounds.bottom(), tab_margin, 2, scale);
             for &(y0, y1, ym) in &tys {
                 for &(x0, x1, xm) in &txs {
                     let tile = Bounds::from_corners(point(x0, y0), point(x1, y1));
@@ -670,7 +649,7 @@ fn paint_prism_border(
             bottom: px(0.),
             left: px(PRISM_EDGE),
         };
-        let tab_h_slices = ((tab_w / 14.).ceil() as usize).clamp(12, PRISM_SLICES);
+        let tab_h_slices = ((tab_w / 28.).ceil() as usize).clamp(8, PRISM_SLICES);
         let y_tab_curve = snap_px(f32::from(ty0) + tab_outer.min(tab_h), scale).min(cy0);
         let y_tab_flat = snap_px(f32::from(ty0) + rim_pad, scale).min(y_tab_curve);
         let tx_left_curve = f32::from(tx0) + tab_outer;
@@ -790,7 +769,6 @@ const STOPS: [usize; 8] = [0, 1, 2, 3, 4, 3, 2, 1];
 /// A mark's clock: when it started animating, and whether its next step is already on its way.
 struct Clock {
     since: Option<Instant>,
-    waiting: bool,
 }
 
 /// Ultra's mark: a 3×3 grid of pixels that spells a wildcard. Animated, a lit pixel orbits the
@@ -829,8 +807,8 @@ impl UltraMark {
 impl RenderOnce for UltraMark {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
-        let live = self.animated && !cx.reduce_motion();
-        let clock = window.use_keyed_state(self.id.clone(), cx, |_, _| Clock { since: None, waiting: false });
+        let live = self.animated && !cx.reduce_motion() && window.is_window_active();
+        let clock = window.use_keyed_state(self.id.clone(), cx, |_, _| Clock { since: None });
         let now = Instant::now();
         let since = clock.update(cx, |clock, _| {
             clock.since = if live { Some(clock.since.unwrap_or(now)) } else { None };
@@ -844,19 +822,9 @@ impl RenderOnce for UltraMark {
                 if elapsed < ARRIVE_MS {
                     // The pop is the one part that moves every frame.
                     window.request_animation_frame();
-                } else if !clock.read(cx).waiting {
-                    clock.update(cx, |clock, _| clock.waiting = true);
+                } else {
                     let wait = Duration::from_millis(frame_holds(elapsed));
-                    let clock = clock.clone();
-                    window
-                        .spawn(cx, async move |cx| {
-                            cx.background_executor().timer(wait).await;
-                            clock.update(cx, |clock, cx| {
-                                clock.waiting = false;
-                                cx.notify();
-                            });
-                        })
-                        .detach();
+                    crate::motion::schedule_after(wait, window, cx);
                 }
                 (mark_frame(elapsed), pop)
             }
@@ -1162,14 +1130,13 @@ struct Field {
     noise: Vec<f32>,
     seed: u32,
     rolled_at: u64,
-    waiting: bool,
 }
 
 impl Field {
     fn new(columns: usize) -> Self {
         let mut seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(7, |since| since.subsec_nanos()) | 1;
         let noise = (0..columns).map(|_| random(&mut seed)).collect();
-        Self { since: Instant::now(), noise, seed, rolled_at: 0, waiting: false }
+        Self { since: Instant::now(), noise, seed, rolled_at: 0 }
     }
 
     /// Keeps the noise in step with a track that has been resized.
@@ -1221,7 +1188,7 @@ impl UltraField {
 impl RenderOnce for UltraField {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
-        let still = cx.reduce_motion();
+        let still = cx.reduce_motion() || !window.is_window_active();
         let font = font(MONO_FONT);
         let font_size = px(FIELD_TEXT);
         let font_id = window.text_system().resolve_font(&font);
@@ -1237,19 +1204,9 @@ impl RenderOnce for UltraField {
             }
             (field_frame(elapsed, columns, &field.noise, field.seed, still), elapsed)
         });
-        if !still && !field.read(cx).waiting {
-            field.update(cx, |field, _| field.waiting = true);
+        if !still {
             let wait = Duration::from_millis(FIELD_STEP_MS - elapsed % FIELD_STEP_MS);
-            let field = field.clone();
-            window
-                .spawn(cx, async move |cx| {
-                    cx.background_executor().timer(wait).await;
-                    field.update(cx, |field, cx| {
-                        field.waiting = false;
-                        cx.notify();
-                    });
-                })
-                .detach();
+            crate::motion::schedule_after(wait, window, cx);
         }
         canvas(|_, _, _| {}, move |bounds, _, window, cx| paint_field(&cells, bounds, &theme, window, cx))
             .absolute()

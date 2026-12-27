@@ -59,16 +59,18 @@
 //! items from a conversation is `work.rs`; parsing replies is `markdown.rs`.
 
 use std::{
+    cell::RefCell,
     collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher},
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, ElementId, FontStyle, FontWeight, Hsla, SharedString,
-    StrikethroughStyle, StyledText, TextRun, Transformation, UnderlineStyle, Window, div, font, prelude::*, px, radians,
-    relative,
+    Animation, AnimationExt, AnyElement, App, Bounds, Element, ElementId, FontStyle, FontWeight, GlobalElementId,
+    Hsla, InspectorElementId, LayoutId, Pixels, ShapedLine, SharedString, StrikethroughStyle, StyledText, TextRun,
+    Transformation, UnderlineStyle, Window, div, font, prelude::*, px, radians, relative,
 };
 
 use crate::{
@@ -541,13 +543,15 @@ struct Reveal {
     /// When the reveal last stepped, and when it last showed more.
     stepped: Instant,
     grew: Instant,
-    /// The shown text parsed.
-    blocks: Rc<Vec<markdown::Block>>,
+    /// The shown text parsed incrementally across completed paragraph/block boundaries.
+    parsed: crate::work::IncrementalMarkdown,
 }
 
 /// How long the newest words take to settle into plain ink once no more come.
 const FRESH_SETTLE: Duration = Duration::from_millis(450);
-/// One frame of the reveal's pace.
+/// One frame of the reveal's pace (aligned with `chat.rs`'s 33 ms `EVENT_PACE` so streaming
+/// reveals smoothly at ~30 Hz without spinning `CVDisplayLink` at 60/120 Hz).
+const REVEAL_STEP_MS: u64 = 33;
 const REVEAL_FRAME: f32 = 1. / 60.;
 
 /// How far `shown` (bytes) of `source` reveals after `frames` frames: `backlog / 6` characters a
@@ -575,7 +579,12 @@ impl Reveals {
     fn step(&self, key: &SharedString, source: &SharedString) -> (Rc<Vec<markdown::Block>>, f32, bool) {
         let now = Instant::now();
         let mut map = self.0.borrow_mut();
-        let reveal = map.entry(key.clone()).or_insert_with(|| Reveal { shown: source.len(), stepped: now, grew: now - FRESH_SETTLE, blocks: Rc::new(markdown::parse(source)) });
+        let reveal = map.entry(key.clone()).or_insert_with(|| Reveal {
+            shown: source.len(),
+            stepped: now,
+            grew: now - FRESH_SETTLE,
+            parsed: crate::work::IncrementalMarkdown::new(source),
+        });
         if reveal.shown > source.len() || !source.is_char_boundary(reveal.shown) {
             // The text was replaced, not added to: start over at the same place, or its end.
             reveal.shown = reveal.shown.min(source.len());
@@ -586,13 +595,32 @@ impl Reveals {
             reveal.shown = reveal_step(source, reveal.shown, frames);
             reveal.stepped = now;
         }
-        if reveal.shown != before {
+        let blocks = if reveal.shown != before {
             reveal.grew = now;
-            reveal.blocks = Rc::new(markdown::parse(&source[..reveal.shown]));
-        }
+            reveal.parsed.update(&source[..reveal.shown])
+        } else {
+            reveal.parsed.blocks()
+        };
         let fresh = 1. - (now.duration_since(reveal.grew).as_secs_f32() / FRESH_SETTLE.as_secs_f32()).clamp(0., 1.);
         let moving = reveal.shown < source.len() || fresh > 0.;
-        (reveal.blocks.clone(), fresh, moving)
+        (blocks, fresh, moving)
+    }
+
+    /// Snaps the reveal straight to `source`'s current end with settled ink (used when the window
+    /// is unfocused so streaming text stays up to date with zero extra smooth-reveal wakeups).
+    fn snap(&self, key: &SharedString, source: &SharedString) -> Rc<Vec<markdown::Block>> {
+        let now = Instant::now();
+        let mut map = self.0.borrow_mut();
+        let reveal = map.entry(key.clone()).or_insert_with(|| Reveal {
+            shown: source.len(),
+            stepped: now,
+            grew: now - FRESH_SETTLE,
+            parsed: crate::work::IncrementalMarkdown::new(source),
+        });
+        reveal.shown = source.len();
+        reveal.stepped = now;
+        reveal.grew = now - FRESH_SETTLE;
+        reveal.parsed.update(source)
     }
 
     /// A reply that settled: what it showed is no longer needed.
@@ -844,12 +872,14 @@ pub fn item(item: &Item, previous: Option<&Item>, theme: &Theme, handlers: &Hand
         Item::Earlier { key, label, open } => fold_line(key, label, *open, theme, handlers),
         Item::Commit(commit) => crate::commit::view(commit, theme, handlers),
         Item::Reply { key, blocks, images, live, source } => match source.as_ref().filter(|_| *live && !handlers.still) {
-            Some(source) => {
-                let (shown, fresh, moving) = handlers.reveals.step(key, source);
-                let reply = reply_inked(key, &shown, images, fresh, theme, handlers).into_any_element();
-                // While it reveals or settles, a frame is wanted each refresh.
-                if moving { keep_drawing(format!("{key}-reveal"), reply) } else { reply }
+            Some(source) => LiveReply {
+                key: key.clone(),
+                source: source.clone(),
+                images: images.clone(),
+                theme: theme.clone(),
+                handlers: handlers.clone(),
             }
+            .into_any_element(),
             None => {
                 handlers.reveals.forget(key);
                 reply_inked(key, blocks, images, 0., theme, handlers).into_any_element()
@@ -1245,12 +1275,16 @@ fn retry_banner(banner: &RetryBanner, theme: &Theme, handlers: &Handlers) -> Any
     let icon: AnyElement = if handlers.still {
         icon.into_any_element()
     } else {
-        icon.with_animation(
-            SharedString::from(format!("{}-spin", banner.key)),
-            Animation::new(Duration::from_millis(1600)).repeat(),
-            |icon, t| icon.with_transformation(Transformation::rotate(radians(t * std::f32::consts::TAU))),
+        crate::motion::paced(
+            Duration::from_millis(1600),
+            crate::motion::AMBIENT_FAST_MS,
+            crate::motion::Inactive::Pause,
+            crate::motion::step_delay_ms,
+            move |t| match t {
+                Some(t) => icon.with_transformation(Transformation::rotate(radians(t * std::f32::consts::TAU))).into_any_element(),
+                None => icon.into_any_element(),
+            },
         )
-        .into_any_element()
     };
     let badge = div()
         .flex_none()
@@ -1666,11 +1700,22 @@ const STREAM_FADE: f32 = 0.28;
 /// Where along the stream the words have brightened from dim to soft.
 const STREAM_SOFT: f32 = 0.7;
 
+fn hsla_bits(c: Hsla) -> [u32; 4] {
+    [c.h.to_bits(), c.s.to_bits(), c.l.to_bits(), c.a.to_bits()]
+}
+
+thread_local! {
+    /// Small LRU cache of shaped thought-stream lines so unrelated redraws (clock ticks, tab
+    /// switches, animations) reuse the already-shaped line instead of calling CoreText twice per
+    /// frame.
+    static THOUGHT_STREAM_CACHE: RefCell<Vec<(u64, Arc<ShapedLine>)>> = const { RefCell::new(Vec::new()) };
+}
+
 /// A live thought's newest words running past, version 2's stream: anchored at the right, so
 /// each new word slides the line left and the oldest drift out through a fade at the left edge;
 /// dim old words brighten towards the accent at a blinking caret, the write head. The line is
 /// shaped as it is painted, so each letter's colour comes from where it lands.
-fn thought_stream(key: &SharedString, text: SharedString, kind: Type, theme: &Theme, still: bool) -> AnyElement {
+fn thought_stream(_key: &SharedString, text: SharedString, kind: Type, theme: &Theme, still: bool) -> AnyElement {
     let (dim, soft) = (theme.text_dim, theme.text_soft);
     let head = theme.text.blend(Hsla { a: 0.6, ..theme.accent_text });
     let style = kind.style();
@@ -1678,31 +1723,57 @@ fn thought_stream(key: &SharedString, text: SharedString, kind: Type, theme: &Th
         |_, _, _| (),
         move |bounds, (), window, cx| {
             let size = px(style.size);
-            let run = |len: usize, color: Hsla| TextRun { len, font: font(UI_FONT), color, background_color: None, underline: None, strikethrough: None };
-            let plain = window.text_system().shape_line(text.clone(), size, &[run(text.len(), soft)], None);
-            let left = bounds.right() - plain.width();
             let width = f32::from(bounds.size.width).max(1.);
-            // Each letter's colour by where it lands, in steps, so neighbours share a run.
-            let colour_at = |x: f32| -> Hsla {
-                let at = ((x / width).clamp(0., 1.) * 32.).round() / 32.;
-                if at < STREAM_FADE {
-                    Hsla { a: dim.a * (at / STREAM_FADE), ..dim }
-                } else if at < STREAM_SOFT {
-                    dim.blend(Hsla { a: (at - STREAM_FADE) / (STREAM_SOFT - STREAM_FADE), ..soft })
-                } else {
-                    soft.blend(Hsla { a: (at - STREAM_SOFT) / (1. - STREAM_SOFT), ..head })
+            let width_key = (width * 2.).round() as u32;
+            let mut hasher = DefaultHasher::new();
+            (text.as_ref(), width_key, style.size.to_bits(), hsla_bits(dim), hsla_bits(soft), hsla_bits(head)).hash(&mut hasher);
+            let cache_key = hasher.finish();
+
+            let line = THOUGHT_STREAM_CACHE.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                if let Some(pos) = cache.iter().position(|(k, _)| *k == cache_key) {
+                    let entry = cache.remove(pos);
+                    let line = entry.1.clone();
+                    cache.push(entry);
+                    return Some(line);
                 }
-            };
-            let mut runs: Vec<TextRun> = Vec::new();
-            for (at, letter) in text.char_indices() {
-                let x = f32::from(left + plain.x_for_index(at) - bounds.left());
-                let colour = colour_at(x);
-                match runs.last_mut() {
-                    Some(last) if last.color == colour => last.len += letter.len_utf8(),
-                    _ => runs.push(run(letter.len_utf8(), colour)),
+                None
+            });
+            let line = line.unwrap_or_else(|| {
+                let run = |len: usize, color: Hsla| TextRun { len, font: font(UI_FONT), color, background_color: None, underline: None, strikethrough: None };
+                let plain = window.text_system().shape_line(text.clone(), size, &[run(text.len(), soft)], None);
+                let left_rel = width - f32::from(plain.width());
+                // Each letter's colour by where it lands, in steps, so neighbours share a run.
+                let colour_at = |x: f32| -> Hsla {
+                    let at = ((x / width).clamp(0., 1.) * 32.).round() / 32.;
+                    if at < STREAM_FADE {
+                        Hsla { a: dim.a * (at / STREAM_FADE), ..dim }
+                    } else if at < STREAM_SOFT {
+                        dim.blend(Hsla { a: (at - STREAM_FADE) / (STREAM_SOFT - STREAM_FADE), ..soft })
+                    } else {
+                        soft.blend(Hsla { a: (at - STREAM_SOFT) / (1. - STREAM_SOFT), ..head })
+                    }
+                };
+                let mut runs: Vec<TextRun> = Vec::new();
+                for (at, letter) in text.char_indices() {
+                    let x = left_rel + f32::from(plain.x_for_index(at));
+                    let colour = colour_at(x);
+                    match runs.last_mut() {
+                        Some(last) if last.color == colour => last.len += letter.len_utf8(),
+                        _ => runs.push(run(letter.len_utf8(), colour)),
+                    }
                 }
-            }
-            let line = window.text_system().shape_line(text.clone(), size, &runs, None);
+                let shaped = Arc::new(window.text_system().shape_line(text.clone(), size, &runs, None));
+                THOUGHT_STREAM_CACHE.with(|cache| {
+                    let mut cache = cache.borrow_mut();
+                    if cache.len() >= 8 {
+                        cache.remove(0);
+                    }
+                    cache.push((cache_key, shaped.clone()));
+                });
+                shaped
+            });
+            let left = bounds.right() - line.width();
             let height = px(style.line_height);
             let origin = gpui::point(left, bounds.top() + (bounds.size.height - height) / 2.);
             window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
@@ -1717,10 +1788,15 @@ fn thought_stream(key: &SharedString, text: SharedString, kind: Type, theme: &Th
     let caret = if still {
         caret.into_any_element()
     } else {
-        // On, then off, as a text caret blinks.
-        caret
-            .with_animation(SharedString::from(format!("{key}-caret")), Animation::new(Duration::from_millis(900)).repeat(), |caret, t| caret.opacity(if t < 0.5 { 1. } else { 0. }))
-            .into_any_element()
+        // On, then off, as a text caret blinks — scheduled only on its 450 ms toggles (~2.2 Hz),
+        // never every display refresh.
+        crate::motion::paced(
+            Duration::from_millis(900),
+            crate::motion::AMBIENT_FAST_MS,
+            crate::motion::Inactive::Pause,
+            crate::motion::toggle_delay_ms,
+            move |t| caret.opacity(if t.is_none_or(|t| t < 0.5) { 1. } else { 0. }).into_any_element(),
+        )
     };
     div().flex_1().min_w_0().flex().items_center().gap(px(2.)).child(stream).child(caret).tag("thought-stream").into_any_element()
 }
@@ -2107,13 +2183,82 @@ fn bullet(depth: usize) -> &'static str {
     }
 }
 
-/// `element`, drawn again every frame while it is shown: for what moves on its own between the
-/// chat's rebuilds (a reply revealing, its ink settling).
-fn keep_drawing(id: String, element: AnyElement) -> AnyElement {
-    div()
-        .child(element)
-        .with_animation(SharedString::from(id), Animation::new(Duration::from_secs(1)).repeat(), |element, _| element)
-        .into_any_element()
+/// Renders a streaming reply with paced smooth reveal (~30 Hz) while the window is active, and
+/// snaps directly to the latest received text with zero extra timers when unfocused or under
+/// Reduce Motion.
+struct LiveReply {
+    key: SharedString,
+    source: SharedString,
+    images: Vec<crate::pictures::ReplyImage>,
+    theme: Theme,
+    handlers: Handlers,
+}
+
+impl IntoElement for LiveReply {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for LiveReply {
+    type RequestLayoutState = AnyElement;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let (shown, fresh) = if cx.reduce_motion() || !window.is_window_active() {
+            (self.handlers.reveals.snap(&self.key, &self.source), 0.)
+        } else {
+            let (shown, fresh, moving) = self.handlers.reveals.step(&self.key, &self.source);
+            if moving {
+                crate::motion::schedule_after(Duration::from_millis(REVEAL_STEP_MS), window, cx);
+            }
+            (shown, fresh)
+        };
+        let mut child = reply_inked(&self.key, &shown, &self.images, fresh, &self.theme, &self.handlers).into_any_element();
+        let layout = child.request_layout(window, cx);
+        (layout, child)
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        child: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        child: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        child.paint(window, cx);
+    }
 }
 
 /// How many of a streaming reply's newest characters are still fresh ink.

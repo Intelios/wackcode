@@ -28,7 +28,7 @@ use std::{
 };
 
 use gpui::{
-    Animation, AnimationExt, Bounds, Context, Entity, FocusHandle, Hsla, Pixels, SharedString, Subscription, Window,
+    Bounds, Context, Entity, FocusHandle, Hsla, Pixels, SharedString, Subscription, Window,
     canvas, deferred, div, prelude::*, px, relative,
 };
 use gpui_tokio::Tokio;
@@ -721,14 +721,18 @@ impl BrowserPane {
         if still {
             return track.child(div().size_full().rounded_full().bg(Hsla { a: 0.6, ..theme.accent_line })).into_any_element();
         }
+        let bar_colour = theme.accent_line;
         track
-            .child(
-                div().absolute().top_0().h_full().w(relative(0.3)).rounded_full().bg(theme.accent_line).with_animation(
-                    "browser-loading",
-                    Animation::new(Duration::from_millis(1100)).repeat(),
-                    |bar, t| bar.left(relative(t * 1.3 - 0.3)),
-                ),
-            )
+            .child(crate::motion::paced(
+                Duration::from_millis(1100),
+                crate::motion::AMBIENT_FAST_MS,
+                crate::motion::Inactive::Pause,
+                crate::motion::step_delay_ms,
+                move |t| match t {
+                    Some(t) => div().absolute().top_0().h_full().w(relative(0.3)).rounded_full().bg(bar_colour).left(relative(t * 1.3 - 0.3)).into_any_element(),
+                    None => div().size_full().rounded_full().bg(Hsla { a: 0.6, ..bar_colour }).into_any_element(),
+                },
+            ))
             .into_any_element()
     }
 

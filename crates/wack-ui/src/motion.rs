@@ -48,15 +48,21 @@
 //! in the flow: wrap an absolutely placed element in its own positioned box first.
 
 use std::{
-    sync::atomic::{AtomicUsize, Ordering},
+    cell::RefCell,
+    collections::HashMap,
+    sync::{
+        OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use std::f32::consts::PI;
 
 use gpui::{
-    AnimationExt, AnyElement, Animation, App, ElementId, HighlightStyle, Hsla, IntoElement, ParentElement, SharedString, Styled, StyledText, div,
-    linear_color_stop, linear_gradient, px, relative,
+    Animation, AnimationExt, AnyElement, App, Bounds, Element, ElementId, EntityId, GlobalElementId, HighlightStyle,
+    Hsla, InspectorElementId, IntoElement, LayoutId, ParentElement, Pixels, SharedString, Styled, StyledText, Task,
+    Window, WindowId, div, linear_color_stop, linear_gradient, px, relative,
 };
 
 /// How long an arrival takes.
@@ -67,8 +73,294 @@ pub const HOP: f32 = 36.;
 const FADE: Duration = Duration::from_millis(450);
 /// How far an arriving thing rises, in points.
 const RISE: f32 = 8.;
-/// How long the working duck holds each step of its paddle.
-pub const PADDLE_STEP: Duration = Duration::from_millis(320);
+/// How long the working duck holds each step of its paddle while active (aligned to the shared
+/// 50 ms ambient motion grid so it coalesces with every other working indicator).
+pub const PADDLE_STEP: Duration = Duration::from_millis(300);
+/// Active cadence for fluid ambient working indicators (~20 Hz), snapped to the shared epoch so
+/// every live indicator updates in one coalesced frame instead of firing CVDisplayLink at 60/120 Hz.
+pub const AMBIENT_FAST_MS: u64 = 50;
+/// Active cadence for slow multi-second ambient drifts (~10 Hz: prism orbit, breathing, ripples,
+/// idle duck bob). Multiple of [`AMBIENT_FAST_MS`] so both tiers stay phase-locked.
+pub const AMBIENT_SLOW_MS: u64 = 100;
+/// Calm cadence while the window is unfocused (~2 Hz) for vital working indicators (duck paddle,
+/// working mark) so side-by-side glances still show progress at ~1% CPU/GPU.
+pub const INACTIVE_WORKING_MS: u64 = 500;
+/// Coalescing window for the per-window pacemaker: deadlines within this tolerance share one wakeup.
+const COALESCE_SLOP_MS: u64 = 6;
+/// Minimum timer delay to prevent tight wakeups from rounding jitter.
+const MIN_PACE_MS: u64 = 16;
+
+/// Process-wide epoch shared by every ambient animation so phase never jumps across tab switches
+/// or view rebuilds, and animations with compatible steps land on the exact same frames.
+fn clock_epoch() -> Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+/// Milliseconds elapsed since [`clock_epoch`].
+pub fn clock_ms() -> u64 {
+    Instant::now().saturating_duration_since(clock_epoch()).as_millis() as u64
+}
+
+/// How an ambient repeating animation behaves while its window is not active (behind another app).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Inactive {
+    /// Holds cleanly at its rest pose with zero timer wakeups until the window is focused again.
+    Pause,
+    /// Steps calmly at this millisecond interval (e.g. [`INACTIVE_WORKING_MS`]).
+    Calm(u64),
+}
+
+struct WindowPace {
+    armed: Option<(Instant, Task<()>)>,
+    pending: HashMap<EntityId, Instant>,
+}
+
+impl WindowPace {
+    fn new() -> Self {
+        Self { armed: None, pending: HashMap::new() }
+    }
+}
+
+thread_local! {
+    static PACEMAKER: RefCell<HashMap<WindowId, WindowPace>> = RefCell::new(HashMap::new());
+}
+
+/// Schedules a coalesced redraw of `window`'s current view after `delay`.
+///
+/// Multiple elements in the same window share one timer; GPUI only invalidates the specific
+/// view(s) whose deadline arrived (`cx.notify(view)`) and stops `CVDisplayLink` immediately after
+/// presenting the frame instead of spinning at 60–120 Hz.
+pub fn schedule_after(delay: Duration, window: &mut Window, cx: &mut App) {
+    let now = Instant::now();
+    let delay = delay.max(Duration::from_millis(MIN_PACE_MS));
+    let target = now + delay;
+    let window_id = window.window_handle().window_id();
+    let view = window.current_view();
+
+    let arm_at = PACEMAKER.with(|map| {
+        let mut map = map.borrow_mut();
+        let pace = map.entry(window_id).or_insert_with(WindowPace::new);
+        pace.pending
+            .entry(view)
+            .and_modify(|existing| {
+                if target < *existing {
+                    *existing = target;
+                }
+            })
+            .or_insert(target);
+
+        let earliest = pace.pending.values().copied().min().unwrap_or(target);
+        let slop = Duration::from_millis(COALESCE_SLOP_MS);
+        let already_soon_enough = pace
+            .armed
+            .as_ref()
+            .is_some_and(|(deadline, _)| *deadline > now && *deadline <= earliest + slop);
+        if already_soon_enough { None } else { Some(earliest) }
+    });
+
+    if let Some(deadline) = arm_at {
+        arm_window_pace(window_id, deadline, window, cx);
+    }
+}
+
+fn arm_window_pace(window_id: WindowId, deadline: Instant, window: &mut Window, cx: &mut App) {
+    let wait = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(MIN_PACE_MS));
+    let task = window.spawn(cx, async move |cx| {
+        cx.background_executor().timer(wait).await;
+        let (due_views, next_deadline) = PACEMAKER.with(|map| {
+            let mut map = map.borrow_mut();
+            let Some(pace) = map.get_mut(&window_id) else {
+                return (Vec::new(), None);
+            };
+            let now = Instant::now();
+            let cutoff = now + Duration::from_millis(COALESCE_SLOP_MS);
+            let mut due = Vec::new();
+            pace.pending.retain(|&view, &mut due_at| {
+                if due_at <= cutoff {
+                    due.push(view);
+                    false
+                } else {
+                    true
+                }
+            });
+            pace.armed = None;
+            let next = pace.pending.values().copied().min();
+            if pace.pending.is_empty() {
+                map.remove(&window_id);
+            }
+            (due, next)
+        });
+        let updated = cx.update(|window, cx| {
+            for view in due_views {
+                cx.notify(view);
+            }
+            if let Some(next) = next_deadline {
+                arm_window_pace(window_id, next, window, cx);
+            }
+        });
+        if updated.is_err() {
+            PACEMAKER.with(|map| {
+                map.borrow_mut().remove(&window_id);
+            });
+        }
+    });
+    PACEMAKER.with(|map| {
+        if let Some(pace) = map.borrow_mut().get_mut(&window_id) {
+            pace.armed = Some((deadline, task));
+        }
+    });
+}
+
+/// Cancels any pending ambient pacemaker timer for `window` (called when a window loses focus so
+/// pending fast active-mode timers drop cleanly).
+pub fn cancel_window(window: &Window) {
+    let window_id = window.window_handle().window_id();
+    PACEMAKER.with(|map| {
+        map.borrow_mut().remove(&window_id);
+    });
+}
+
+/// Delay until the next `step_ms` boundary on the shared clock. Steps past boundaries closer than
+/// [`COALESCE_SLOP_MS`] so slight timer jitter stays locked onto the shared phase grid.
+pub fn step_delay_ms(elapsed_ms: u64, _period_ms: u64, step_ms: u64) -> u64 {
+    let step = step_ms.max(1);
+    let wait = step - (elapsed_ms % step);
+    if wait < COALESCE_SLOP_MS { wait + step } else { wait }
+}
+
+/// Delay until the next visible frame of a [`SHEEN`] pass: steps at `step_ms` while the light
+/// crosses (`0..SHEEN_CROSS`), then sleeps through the entire rest phase with zero redraws.
+pub fn sheen_delay_ms(elapsed_ms: u64, period_ms: u64, step_ms: u64) -> u64 {
+    let period = period_ms.max(1);
+    let phase = elapsed_ms % period;
+    let cross_ms = (period as f32 * SHEEN_CROSS).ceil() as u64;
+    if phase < cross_ms {
+        let to_end = cross_ms - phase;
+        let step = step_delay_ms(elapsed_ms, period, step_ms);
+        // Land just past `cross_ms` at the end of the sweep so the very next draw enters the rest
+        // phase cleanly and schedules the full rest sleep.
+        if to_end <= step { to_end.max(MIN_PACE_MS) } else { step }
+    } else {
+        let to_next = period - phase;
+        if to_next < COALESCE_SLOP_MS { to_next + step_ms.max(1) } else { to_next }
+    }
+}
+
+/// Delay until the next half-period toggle of a 50% duty square wave (such as a blinking caret).
+pub fn toggle_delay_ms(elapsed_ms: u64, period_ms: u64, _step_ms: u64) -> u64 {
+    let half = (period_ms / 2).max(1);
+    let wait = half - (elapsed_ms % half);
+    if wait < COALESCE_SLOP_MS { wait + half } else { wait }
+}
+
+/// An ambient repeating animation driven by the shared per-window pacemaker rather than GPUI's
+/// display-rate `with_animation().repeat()`.
+pub struct Paced {
+    period_ms: u64,
+    step_ms: u64,
+    inactive: Inactive,
+    next_delay: fn(u64, u64, u64) -> u64,
+    build: Option<Box<dyn FnOnce(Option<f32>) -> AnyElement>>,
+}
+
+/// Builds a [`Paced`] element: `build` receives `Some(t)` (`0.0..1.0`) when animating, or `None`
+/// under Reduce Motion or while the window is unfocused with [`Inactive::Pause`].
+pub fn paced(
+    period: Duration,
+    step_ms: u64,
+    inactive: Inactive,
+    next_delay: fn(u64, u64, u64) -> u64,
+    build: impl FnOnce(Option<f32>) -> AnyElement + 'static,
+) -> AnyElement {
+    Paced {
+        period_ms: (period.as_millis() as u64).max(1),
+        step_ms: step_ms.max(1),
+        inactive,
+        next_delay,
+        build: Some(Box::new(build)),
+    }
+    .into_any_element()
+}
+
+impl IntoElement for Paced {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for Paced {
+    type RequestLayoutState = AnyElement;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let build = self.build.take().expect("Paced::request_layout called once");
+        let t = if cx.reduce_motion() {
+            None
+        } else if !window.is_window_active() {
+            match self.inactive {
+                Inactive::Pause => None,
+                Inactive::Calm(calm_ms) => {
+                    let elapsed = clock_ms();
+                    let t = (elapsed % self.period_ms) as f32 / self.period_ms as f32;
+                    let wait = step_delay_ms(elapsed, self.period_ms, calm_ms);
+                    schedule_after(Duration::from_millis(wait), window, cx);
+                    Some(t)
+                }
+            }
+        } else {
+            let elapsed = clock_ms();
+            let t = (elapsed % self.period_ms) as f32 / self.period_ms as f32;
+            let wait = (self.next_delay)(elapsed, self.period_ms, self.step_ms);
+            schedule_after(Duration::from_millis(wait), window, cx);
+            Some(t)
+        };
+        let mut child = build(t);
+        let layout = child.request_layout(window, cx);
+        (layout, child)
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        child: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        child: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        child.paint(window, cx);
+    }
+}
 /// The paddle's steps: how far above its rest the duck sits, in points.
 const PADDLE: [f32; 4] = [0., -1., -1.5, -1.];
 /// The paddle's current step; 0 is at rest.
@@ -265,14 +557,15 @@ pub const BREATH: Duration = Duration::from_millis(1600);
 pub const BREATH_LOW: f32 = 0.45;
 
 /// Breathes, for a step still under way: it dims and brightens again, over and over. With Reduce
-/// Motion it holds still, fully lit.
-pub fn breathing<E: IntoElement + Styled + 'static>(id: impl Into<ElementId>, element: E, still: bool) -> AnyElement {
+/// Motion (or while the window is unfocused) it holds still, fully lit.
+pub fn breathing<E: IntoElement + Styled + 'static>(_id: impl Into<ElementId>, element: E, still: bool) -> AnyElement {
     if still {
         return element.into_any_element();
     }
-    element
-        .with_animation(id, Animation::new(BREATH).repeat(), |element, t| element.opacity(breath(t)))
-        .into_any_element()
+    paced(BREATH, AMBIENT_SLOW_MS, Inactive::Pause, step_delay_ms, move |t| match t {
+        Some(t) => element.opacity(breath(t)).into_any_element(),
+        None => element.into_any_element(),
+    })
 }
 
 /// How lit a breathing step is `t` (0–1) of the way through a breath: full at both ends.
@@ -307,42 +600,45 @@ fn smooth(x: f32) -> f32 {
 }
 
 /// `text` with a light passing along it again and again, for words about something at work.
-/// With Reduce Motion it is just the words.
-pub fn shining_text(id: impl Into<ElementId>, text: SharedString, colour: Hsla, light: Hsla, still: bool) -> AnyElement {
+/// With Reduce Motion (or while the window is unfocused) it is just the words.
+pub fn shining_text(_id: impl Into<ElementId>, text: SharedString, colour: Hsla, light: Hsla, still: bool) -> AnyElement {
     if still {
         return text.into_any_element();
     }
-    StyledText::new(text.clone())
-        .with_animation(id, Animation::new(SHEEN).repeat(), move |_, t| match sheen_at(t) {
-            Some(across) => glint_text(text.clone(), -GLINT_BAND + (1. + 2. * GLINT_BAND) * across, colour, light),
-            None => StyledText::new(text.clone()),
-        })
-        .into_any_element()
+    paced(SHEEN, AMBIENT_FAST_MS, Inactive::Pause, sheen_delay_ms, move |t| match t.and_then(sheen_at) {
+        Some(across) => glint_text(text, -GLINT_BAND + (1. + 2. * GLINT_BAND) * across, colour, light).into_any_element(),
+        None => StyledText::new(text).into_any_element(),
+    })
 }
 
 /// A soft band of `light` crossing its parent again and again, under what the parent holds: a
 /// sheen on something at work. The parent must be relative, and `radius` its corners, so the
-/// band's ends round as its parent's do. With Reduce Motion there is none.
-pub fn sheen_band(id: impl Into<ElementId>, light: Hsla, radius: f32, still: bool) -> Option<AnyElement> {
+/// band's ends round as its parent's do. With Reduce Motion (or while unfocused/resting) there is
+/// none, emitting zero quads while keeping absolute positioning so parent flex gaps stay unchanged.
+pub fn sheen_band(_id: impl Into<ElementId>, light: Hsla, radius: f32, still: bool) -> Option<AnyElement> {
     if still {
         return None;
     }
     let clear = Hsla { a: 0., ..light };
-    let half = |from: Hsla, to: Hsla| div().flex_1().h_full().bg(linear_gradient(90., linear_color_stop(from, 0.), linear_color_stop(to, 1.)));
-    let band = div()
-        .absolute()
-        .top_0()
-        .h_full()
-        .w(relative(SHEEN_BAND))
-        .flex()
-        .child(half(clear, light).rounded_l(px(radius)))
-        .child(half(light, clear).rounded_r(px(radius)))
-        .with_animation(id, Animation::new(SHEEN).repeat(), |band, t| match sheen_at(t) {
-            // It fades in from one end and out at the other, so it never shows a hard edge.
-            Some(across) => band.left(relative(across * (1. - SHEEN_BAND))).opacity((across * PI).sin()),
-            None => band.opacity(0.),
-        });
-    Some(band.into_any_element())
+    let element = paced(SHEEN, AMBIENT_FAST_MS, Inactive::Pause, sheen_delay_ms, move |t| match t.and_then(sheen_at) {
+        // It fades in from one end and out at the other, so it never shows a hard edge.
+        Some(across) => {
+            let half = |from: Hsla, to: Hsla| div().flex_1().h_full().bg(linear_gradient(90., linear_color_stop(from, 0.), linear_color_stop(to, 1.)));
+            div()
+                .absolute()
+                .top_0()
+                .left(relative(across * (1. - SHEEN_BAND)))
+                .h_full()
+                .w(relative(SHEEN_BAND))
+                .opacity((across * PI).sin())
+                .flex()
+                .child(half(clear, light).rounded_l(px(radius)))
+                .child(half(light, clear).rounded_r(px(radius)))
+                .into_any_element()
+        }
+        None => div().absolute().into_any_element(),
+    });
+    Some(element)
 }
 
 /// One continuous pass of the accent wave sweeping across a running command's text.
@@ -373,17 +669,18 @@ pub fn sweep_text_at(text: SharedString, head: f32, span: (f32, f32), colour: Hs
 
 /// Continuously sweeps a wide accent wave across `text` with no resting gap, for a running
 /// command. `span` places `text` within a shared `0.0..=1.0` pass so a verb and its command sweep
-/// as one continuous wave. With Reduce Motion it renders plain `text`.
-pub fn sweeping_text(id: impl Into<ElementId>, text: SharedString, span: (f32, f32), colour: Hsla, light: Hsla, still: bool) -> AnyElement {
+/// as one continuous wave. With Reduce Motion (or while unfocused) it renders plain `text`.
+pub fn sweeping_text(_id: impl Into<ElementId>, text: SharedString, span: (f32, f32), colour: Hsla, light: Hsla, still: bool) -> AnyElement {
     if still {
         return text.into_any_element();
     }
-    StyledText::new(text.clone())
-        .with_animation(id, Animation::new(SWEEP).repeat(), move |_, t| {
+    paced(SWEEP, AMBIENT_FAST_MS, Inactive::Pause, step_delay_ms, move |t| match t {
+        Some(t) => {
             let head = -SWEEP_BAND + (1. + 2. * SWEEP_BAND) * t;
-            sweep_text_at(text.clone(), head, span, colour, light)
-        })
-        .into_any_element()
+            sweep_text_at(text, head, span, colour, light).into_any_element()
+        }
+        None => StyledText::new(text).into_any_element(),
+    })
 }
 
 /// How long the composer's send moment lasts: it lifts and settles while a glint crosses it.
@@ -423,6 +720,21 @@ pub fn paddling<E: Styled>(element: E) -> E {
     element.relative().top(px(PADDLE[PADDLE_AT.load(Ordering::Relaxed) % PADDLE.len()]))
 }
 
+/// Advances the duck's paddle step from the shared clock and schedules the next step on the
+/// window's coalesced pacemaker (`PADDLE_STEP` when active, `INACTIVE_WORKING_MS` when unfocused).
+/// Puts the duck back at rest when nothing is working or Reduce Motion is on.
+pub fn paddle_sync(working: bool, window: &mut Window, cx: &mut App) {
+    if !working || cx.reduce_motion() {
+        paddle_rest();
+        return;
+    }
+    let step_ms = if window.is_window_active() { PADDLE_STEP.as_millis() as u64 } else { INACTIVE_WORKING_MS };
+    let elapsed = clock_ms();
+    PADDLE_AT.store((elapsed / step_ms) as usize, Ordering::Relaxed);
+    let wait = step_delay_ms(elapsed, step_ms * PADDLE.len() as u64, step_ms);
+    schedule_after(Duration::from_millis(wait), window, cx);
+}
+
 /// Takes the paddle's next step.
 pub fn paddle_on() {
     PADDLE_AT.fetch_add(1, Ordering::Relaxed);
@@ -451,6 +763,25 @@ mod tests {
         let middle = sheen_at(SHEEN_CROSS / 2.).unwrap();
         assert!((middle - 0.5).abs() < 1e-5);
         assert_eq!(sheen_at(SHEEN_CROSS + 0.01), None, "it rests before the next pass");
+    }
+
+    #[test]
+    fn paced_delays_align_to_grid_and_sleep_through_rests() {
+        // Continuous grid snaps cleanly to 50 ms boundaries and skips tiny near-boundary remainders.
+        assert_eq!(step_delay_ms(0, 1500, 50), 50);
+        assert_eq!(step_delay_ms(20, 1500, 50), 30);
+        assert_eq!(step_delay_ms(48, 1500, 50), 52, "avoids 2 ms jitter wakeup");
+
+        // Sheen steps during its 0..1430 ms crossing, then sleeps through the entire 1170 ms rest.
+        let period = SHEEN.as_millis() as u64;
+        assert_eq!(sheen_delay_ms(100, period, AMBIENT_FAST_MS), 50);
+        assert_eq!(sheen_delay_ms(1450, period, AMBIENT_FAST_MS), period - 1450);
+        assert!(sheen_delay_ms(1450, period, AMBIENT_FAST_MS) > 1000, "rest sleeps in one timer");
+
+        // Blinking caret wakes only on half-period toggles (450 ms for a 900 ms cycle).
+        assert_eq!(toggle_delay_ms(0, 900, 50), 450);
+        assert_eq!(toggle_delay_ms(200, 900, 50), 250);
+        assert_eq!(toggle_delay_ms(448, 900, 50), 452);
     }
 
     #[test]

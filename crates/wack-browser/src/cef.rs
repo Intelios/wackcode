@@ -252,7 +252,8 @@ fn pump() {
 fn heartbeat() {
     if RUNNING.load(Ordering::Acquire) {
         pump();
-        main_thread::post_after(33, heartbeat);
+        let idle = with_main(|main| main.pages.is_empty() && main.popups.is_empty() && main.waiting.is_empty());
+        main_thread::post_after(if idle { 250 } else { 33 }, heartbeat);
     }
 }
 

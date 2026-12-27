@@ -33,8 +33,8 @@
 use std::{path::PathBuf, sync::Arc};
 
 use gpui::{
-    App, Bounds, Corners, Global, Hsla, ImageSource, ObjectFit, Pixels, RenderImage, SharedString, Window, canvas,
-    div, img, point, prelude::*, px, size,
+    App, Bounds, Corners, Global, Hsla, ImageSource, ObjectFit, Pixels, RenderImage, Rgba, SharedString, Window,
+    canvas, div, img, point, prelude::*, px, size,
 };
 use wack_core::Texture;
 
@@ -134,12 +134,14 @@ pub fn blur_plan(blur: f32) -> (bool, f32) {
 }
 
 /// The picture across the whole `window`, blurred and dimmed as the user chose: `dim` of
-/// `ground` (the window's colour) over it. Drawn from the `baked` copy when there is one;
-/// otherwise the GPU blurs it, starting from the softened copy for a heavy blur.
+/// `ground` (the window's colour) over it. Drawn from the `baked` copy (which already has the
+/// dim veil pre-composited into its pixels, saving a full-window alpha-blend pass every frame)
+/// when ready; otherwise the GPU blurs and dims live.
 pub fn behind(picture: &Picture, window: Rect, ground: Hsla, dim: f32, baked: Option<Arc<RenderImage>>) -> impl IntoElement + use<> {
     let drawn = cover(window, (picture.width, picture.height), picture.focus, picture.zoom);
     let (soft, blur) = blur_plan(picture.blur);
-    let blur = if baked.is_some() { 0. } else { blur };
+    let has_baked = baked.is_some();
+    let blur = if has_baked { 0. } else { blur };
     let source: ImageSource = match baked {
         Some(baked) => baked.into(),
         None => PathBuf::from(if soft { picture.soft_path.as_ref() } else { picture.path.as_ref() }).into(),
@@ -178,7 +180,9 @@ pub fn behind(picture: &Picture, window: Rect, ground: Hsla, dim: f32, baked: Op
                 .size_full(),
             )
         })
-        .child(div().absolute().left_0().top_0().size_full().bg(Hsla { a: dim.clamp(0., 1.), ..ground }))
+        .when(!has_baked, |behind| {
+            behind.child(div().absolute().left_0().top_0().size_full().bg(Hsla { a: dim.clamp(0., 1.), ..ground }))
+        })
 }
 
 /// The clear picture filling its parent (the stage), fitted to the whole `window` like
@@ -377,8 +381,18 @@ const BAKE_STEP: f32 = 1.08;
 /// How far a ready copy's blur may be from the one wanted, as a share, to stand in for it.
 const BAKE_SLACK: f32 = 0.2;
 
-/// A baked copy's key: the picture, the copy's width, and its blur in quarter pixels.
-type BakeKey = (SharedString, u32, u32);
+/// A quantized RGBA tint key (matches 8-bit UNORM framebuffer precision).
+type TintKey = [u8; 4];
+
+fn tint_key(colour: Hsla) -> TintKey {
+    let rgba = Rgba::from(colour);
+    let byte = |v: f32| (v.clamp(0., 1.) * 255.).round() as u8;
+    [byte(rgba.r), byte(rgba.g), byte(rgba.b), byte(rgba.a)]
+}
+
+/// A baked copy's key: the picture, the copy's width, its blur in quarter pixels, and the plain
+/// veil + vibrant glass tints baked into its pixels.
+type BakeKey = (SharedString, u32, u32, TintKey, TintKey);
 
 /// Baked copies by key; `None` while one is being made. Beside them, each picture decoded once at
 /// no more than [`BAKE_EDGE`], so a new copy (the window resized, the blur changed) starts from
@@ -405,11 +419,13 @@ fn bake_plan(picture: &Picture, drawn: f32) -> Option<(u32, f32)> {
     Some((width, picture.blur * width as f32 / drawn))
 }
 
-/// The picture baked for drawing `drawn` points wide, or `None` when it needs no blur or no copy
-/// close enough is ready yet (the windows redraw when it is): blur live meanwhile.
-pub fn baked(picture: &Picture, drawn: f32, cx: &mut App) -> Option<Baked> {
+/// The picture baked for drawing `drawn` points wide with `plain_veil` and `vibrant_tint`
+/// pre-composited into the blurred copies, or `None` when it needs no blur or no copy close enough
+/// is ready yet (the windows redraw when it is): blur and tint live meanwhile.
+pub fn baked(picture: &Picture, drawn: f32, plain_veil: Hsla, vibrant_tint: Hsla, cx: &mut App) -> Option<Baked> {
     let (width, sigma) = bake_plan(picture, drawn)?;
-    let key: BakeKey = (picture.path.clone(), width, (sigma * 4.).round() as u32);
+    let (plain_key, vibrant_key) = (tint_key(plain_veil), tint_key(vibrant_tint));
+    let key: BakeKey = (picture.path.clone(), width, (sigma * 4.).round() as u32, plain_key, vibrant_key);
     let copies = cx.default_global::<BakedCopies>();
     if let Some((_, Some(copy))) = copies.copies.iter().find(|(cached, _)| *cached == key) {
         return Some(copy.clone());
@@ -417,7 +433,7 @@ pub fn baked(picture: &Picture, drawn: f32, cx: &mut App) -> Option<Baked> {
     let near = copies
         .copies
         .iter()
-        .filter(|((path, _, _), _)| *path == picture.path)
+        .filter(|((path, _, _, pk, vk), _)| *path == picture.path && *pk == plain_key && *vk == vibrant_key)
         .filter_map(|(_, copy)| copy.as_ref())
         .map(|copy| (copy, (copy.blur_at(drawn) / picture.blur - 1.).abs()))
         .filter(|(_, off)| *off <= BAKE_SLACK)
@@ -444,7 +460,7 @@ pub fn baked(picture: &Picture, drawn: f32, cx: &mut App) -> Option<Baked> {
                     Some(source) => source,
                     None => Arc::new(image::open(path.as_ref()).ok()?.thumbnail(BAKE_EDGE, BAKE_EDGE)),
                 };
-                let baked = bake(&source, width, height, sigma);
+                let baked = bake(&source, width, height, sigma, plain_veil, vibrant_tint);
                 Some((path, source, baked))
             })
             .await;
@@ -519,9 +535,10 @@ pub fn clear_caches(cx: &mut App) -> usize {
     count
 }
 
-/// `source` brought down to `width` by `height` and blurred `sigma` of those pixels, as it is and
-/// with its colour boosted by [`VIBRANCY`] first, in the BGRA order GPUI draws.
-fn bake(source: &image::DynamicImage, width: u32, height: u32, sigma: f32) -> Baked {
+/// `source` brought down to `width` by `height`, blurred `sigma` of those pixels, and tinted with
+/// `plain_veil` (behind everything) and `vibrant_tint` (over the [`VIBRANCY`]-boosted glass copy),
+/// in the BGRA order GPUI draws.
+fn bake(source: &image::DynamicImage, width: u32, height: u32, sigma: f32, plain_veil: Hsla, vibrant_tint: Hsla) -> Baked {
     let small = source.thumbnail_exact(width, height).to_rgba8();
     let mut boosted = small.clone();
     for pixel in boosted.pixels_mut() {
@@ -529,14 +546,28 @@ fn bake(source: &image::DynamicImage, width: u32, height: u32, sigma: f32) -> Ba
         let [r, g, b] = boost([r, g, b], VIBRANCY);
         pixel.0 = [r, g, b, a];
     }
-    let finish = |pixels: &image::RgbaImage| {
+    let finish = |pixels: &image::RgbaImage, tint: Hsla| {
         let mut blurred = image::imageops::fast_blur(pixels, sigma);
+        let over = Rgba::from(tint);
+        let alpha = over.a.clamp(0., 1.);
+        let inv = 1. - alpha;
+        let (or, og, ob) = (over.r * 255. * alpha, over.g * 255. * alpha, over.b * 255. * alpha);
         for pixel in blurred.pixels_mut() {
-            pixel.0.swap(0, 2);
+            let [r, g, b, a] = pixel.0;
+            let (r, g, b) = if alpha > 0. {
+                (
+                    (or + r as f32 * inv).round().clamp(0., 255.) as u8,
+                    (og + g as f32 * inv).round().clamp(0., 255.) as u8,
+                    (ob + b as f32 * inv).round().clamp(0., 255.) as u8,
+                )
+            } else {
+                (r, g, b)
+            };
+            pixel.0 = [b, g, r, a];
         }
         Arc::new(RenderImage::new([image::Frame::new(blurred)]))
     };
-    Baked { plain: finish(&small), vibrant: finish(&boosted), width, sigma }
+    Baked { plain: finish(&small, plain_veil), vibrant: finish(&boosted, vibrant_tint), width, sigma }
 }
 
 /// The picture as it is, up to [`PLAIN_EDGE`] on its long side, in the BGRA order GPUI draws.
@@ -753,7 +784,8 @@ mod tests {
                 sharp.put_pixel(x, y, image::Rgba([220, 200, 60, 255]));
             }
         }
-        let baked = bake(&image::DynamicImage::ImageRgba8(sharp), 32, 18, 2.);
+        let clear = Hsla { h: 0., s: 0., l: 0., a: 0. };
+        let baked = bake(&image::DynamicImage::ImageRgba8(sharp.clone()), 32, 18, 2., clear, clear);
         let pixels = |image: &RenderImage| image::RgbaImage::from_raw(32, 18, image.as_bytes(0).unwrap().to_vec()).unwrap();
         let (plain, vibrant) = (pixels(&baked.plain), pixels(&baked.vibrant));
         // GPUI's order: blue first. Far from the edge it is the picture's own colour…
@@ -763,6 +795,12 @@ mod tests {
         assert!(b > 60 && b < 160, "softened across the edge: {b}");
         let [vb, vg, vr, _] = vibrant.get_pixel(1, 9).0;
         assert!(vb > 160 && vr < 40, "the vibrant copy has more colour: {:?}", [vr, vg, vb]);
+
+        // Pre-composited tint matches alpha blending over the blurred pixel.
+        let half_black = Hsla { h: 0., s: 0., l: 0., a: 0.5 };
+        let tinted = bake(&image::DynamicImage::ImageRgba8(sharp), 32, 18, 2., half_black, half_black);
+        let tinted_plain = pixels(&tinted.plain);
+        assert_eq!(tinted_plain.get_pixel(1, 9).0, [80, 45, 20, 255]);
     }
 
     #[test]

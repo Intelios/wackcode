@@ -30,12 +30,57 @@ const CONTEXT_LINES: usize = 2;
 /// A reply's text with its parse, so the same text is never parsed twice.
 type Parsed = (String, Rc<Vec<markdown::Block>>);
 
+/// Incrementally parses growing Markdown text across safe top-level block boundaries so finished
+/// paragraphs and code blocks are never re-parsed while a reply or thought streams.
+pub(crate) struct IncrementalMarkdown {
+    text: String,
+    settled_len: usize,
+    settled: Vec<markdown::Block>,
+    blocks: Rc<Vec<markdown::Block>>,
+}
+
+impl IncrementalMarkdown {
+    pub(crate) fn new(text: &str) -> Self {
+        let settled_len = safe_markdown_split(text);
+        let settled = if settled_len > 0 { markdown::parse(&text[..settled_len]) } else { Vec::new() };
+        let mut all = settled.clone();
+        all.extend(markdown::parse(&text[settled_len..]));
+        Self { text: text.to_string(), settled_len, settled, blocks: Rc::new(all) }
+    }
+
+    pub(crate) fn update(&mut self, text: &str) -> Rc<Vec<markdown::Block>> {
+        if self.text == text {
+            return self.blocks.clone();
+        }
+        if text.starts_with(&self.text) {
+            let tail = &text[self.settled_len..];
+            let advance = safe_markdown_split(tail);
+            if advance > 0 {
+                self.settled.extend(markdown::parse(&tail[..advance]));
+                self.settled_len += advance;
+            }
+            let mut all = self.settled.clone();
+            all.extend(markdown::parse(&text[self.settled_len..]));
+            let old_len = self.text.len();
+            self.text.push_str(&text[old_len..]);
+            self.blocks = Rc::new(all);
+            return self.blocks.clone();
+        }
+        *self = Self::new(text);
+        self.blocks.clone()
+    }
+
+    pub(crate) fn blocks(&self) -> Rc<Vec<markdown::Block>> {
+        self.blocks.clone()
+    }
+}
+
 /// Parsed replies, so a chat is not parsed again every time it is rebuilt. Keyed by entry index
 /// and checked against the whole text: a reply can be moved into the work log and replaced by
 /// one of the same length.
 #[derive(Default)]
 pub struct ReplyCache {
-    parsed: Vec<Option<Parsed>>,
+    parsed: Vec<Option<IncrementalMarkdown>>,
     /// A Chat reply's bubbles, by entry and by the bubble's place in it, so one streaming never
     /// pushes out another.
     pieces: HashMap<(usize, usize), Parsed>,
@@ -137,15 +182,26 @@ impl ReplyCache {
         self.lines.values().any(|line| line.due(now))
     }
 
+    /// Time until the earliest held live line is due to reveal newer words, if any is waiting.
+    pub fn next_line_due(&self) -> Option<Duration> {
+        let now = Instant::now();
+        self.lines
+            .values()
+            .filter(|line| line.waiting)
+            .map(|line| LINE_HOLD.saturating_sub(now.saturating_duration_since(line.since)))
+            .min()
+    }
+
     fn get(&mut self, index: usize, text: &str) -> Rc<Vec<markdown::Block>> {
         if self.parsed.len() <= index {
-            self.parsed.resize(index + 1, None);
+            self.parsed.resize_with(index + 1, || None);
         }
-        match &self.parsed[index] {
-            Some((parsed, blocks)) if parsed == text => blocks.clone(),
-            _ => {
-                let blocks = Rc::new(markdown::parse(text));
-                self.parsed[index] = Some((text.to_string(), blocks.clone()));
+        match &mut self.parsed[index] {
+            Some(parsed) => parsed.update(text),
+            slot => {
+                let parsed = IncrementalMarkdown::new(text);
+                let blocks = parsed.blocks();
+                *slot = Some(parsed);
                 blocks
             }
         }
@@ -1384,7 +1440,7 @@ fn last_chars(text: &str, max: usize) -> String {
 /// Byte offset of the last top-level blank-line boundary in `text` where Markdown blocks before
 /// and after parse independently (outside fenced code blocks, indented continuations, loose lists,
 /// quotes, and tables). Returns `0` when no safe boundary exists yet.
-fn safe_markdown_split(text: &str) -> usize {
+pub(crate) fn safe_markdown_split(text: &str) -> usize {
     let mut fence: Option<(u8, usize)> = None;
     let mut last_safe = 0usize;
     let mut after_blank = false;
@@ -4667,5 +4723,18 @@ mod tests {
         assert_eq!(shape(&folded), ["prompt", "notice", "folded", "reply", "notice"]);
         assert!(matches!(&folded[1], Item::Notice { text, failed: false } if text.as_ref() == wack_core::title::FAILED));
         assert!(matches!(&folded[4], Item::Notice { text, failed: false } if text.as_ref() == "In-turn notice."));
+    }
+
+    #[test]
+    fn incremental_markdown_matches_full_parse_while_streaming_and_resets_on_replace() {
+        let full = "Intro paragraph with **bold**.\n\n```rust\nfn one() {}\n\nfn two() {}\n```\n\n- first\n- second\n\nClosing line.";
+        let mut inc = IncrementalMarkdown::new("");
+        for end in [1, 10, 32, 48, 62, 74, 88, full.len()] {
+            let blocks = inc.update(&full[..end]);
+            assert_eq!(blocks.as_ref(), &markdown::parse(&full[..end]), "mismatch at prefix len {end}");
+        }
+        assert!(inc.settled_len > 0, "finished prefix should settle across paragraph boundaries");
+        let replaced = inc.update("Replaced reply.");
+        assert_eq!(replaced.as_ref(), &markdown::parse("Replaced reply."));
     }
 }

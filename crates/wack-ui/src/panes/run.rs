@@ -7,7 +7,7 @@
 use std::{path::PathBuf, time::Duration};
 
 use gpui::{
-    Animation, AnimationExt, App, Bounds, ClipboardItem, Context, Entity, FocusHandle, Hsla, KeyDownEvent, MouseButton,
+    App, Bounds, ClipboardItem, Context, Entity, FocusHandle, Hsla, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, Pixels, ScrollWheelEvent, SharedString, Window, canvas, div, prelude::*, px,
 };
 use wack_core::{
@@ -380,12 +380,16 @@ fn status_pill(kind: CommandKind, status: &CommandStatus, theme: &Theme) -> impl
     };
     let dot_el = div().size(px(6.)).rounded_full().bg(dot);
     let dot_el = if *status == CommandStatus::Running {
-        dot_el
-            .with_animation(("run-status-dot", kind as usize), Animation::new(PULSE).repeat(), |el, t| {
-                let alpha = 0.55 + 0.45 * ((t * std::f32::consts::TAU).cos() * 0.5 + 0.5);
-                el.opacity(alpha)
-            })
-            .into_any_element()
+        crate::motion::paced(
+            PULSE,
+            crate::motion::AMBIENT_SLOW_MS,
+            crate::motion::Inactive::Pause,
+            crate::motion::step_delay_ms,
+            move |t| {
+                let alpha = t.map_or(1., |t| 0.55 + 0.45 * ((t * std::f32::consts::TAU).cos() * 0.5 + 0.5));
+                dot_el.opacity(alpha).into_any_element()
+            },
+        )
     } else {
         dot_el.into_any_element()
     };

@@ -63,6 +63,17 @@ const MAX_EVENT_BATCH: usize = 4_096;
 /// to AppKit and GPUI between batches so high-rate token streams cannot starve the main run loop.
 const EVENT_PACE: Duration = Duration::from_millis(33);
 
+/// The subset of a [`ChatSession`]'s state visible outside its own transcript (sidebar rows,
+/// tab strip, area switcher dot, and project picker waiting dots). Used by [`crate::app::AppState`]
+/// to skip forwarding background-chat redraws when none of these indicators changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BackgroundSummary {
+    pub running: bool,
+    pub unread: bool,
+    pub asking: bool,
+    pub computer_ask: bool,
+}
+
 /// How many files differ from the last commit, and the lines added and removed across them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ChangeCount {
@@ -527,8 +538,9 @@ impl ChatSession {
         chat
     }
 
-    /// Asks Git for the changed files again, off the UI thread. A request made while one runs
-    /// runs once more after it, so the count never stays behind the files.
+    /// Asks Git for the changed files again, off the UI thread, and shares the result with any
+    /// visible Changes pane so one Git call feeds both the composer badge and the diff viewer.
+    /// A request made while one runs runs once more after it, so the count never stays behind.
     pub fn count_changes(&mut self, cx: &mut Context<Self>) {
         if self.chat_area {
             return;
@@ -543,10 +555,11 @@ impl ChatSession {
             let result = lookup.await;
             let _ = chat.update(cx, |chat, cx| {
                 chat.counting = None;
-                let count = match result {
-                    Ok(wack_core::git::Changes::Repository { files, .. }) => Some(ChangeCount::of(&files)),
+                let count = match &result {
+                    Ok(wack_core::git::Changes::Repository { files, .. }) => Some(ChangeCount::of(files)),
                     _ => None,
                 };
+                chat.panes.apply_changes(&result, cx);
                 if chat.changes != count {
                     chat.changes = count;
                     cx.notify();
@@ -622,6 +635,15 @@ impl ChatSession {
 
     pub fn running(&self) -> bool {
         self.run.is_some()
+    }
+
+    pub fn background_summary(&self) -> BackgroundSummary {
+        BackgroundSummary {
+            running: self.running(),
+            unread: self.unread,
+            asking: self.asking.is_some(),
+            computer_ask: self.computer.as_ref().and_then(|c| c.card()).is_some(),
+        }
     }
 
     pub fn compacting(&self) -> bool {
@@ -723,14 +745,23 @@ impl ChatSession {
                 }
             });
         });
-        // Ten beats a second: a live thought's clock counts tenths; everything else that counts
-        // (the run's time, a command's) moves on each tenth beat.
+        // Dynamic run clock: 100 ms only while a live thought's tenths or retry progress bar is
+        // visible; otherwise wakes once a second (or when a held work-log line is due) instead of
+        // polling ten times a second throughout the whole run.
         let tick = cx.spawn(async move |this, cx| {
-            let mut beats = 0u32;
+            let mut last_second = std::time::Instant::now();
             loop {
-                cx.background_executor().timer(Duration::from_millis(100)).await;
-                beats = beats.wrapping_add(1);
-                if this.update(cx, |chat, cx| chat.tick(beats.is_multiple_of(10), cx)).is_err() {
+                let wait = match this.read_with(cx, |chat, cx| chat.next_tick_wait(last_second, cx)) {
+                    Ok(Some(wait)) => wait,
+                    _ => return,
+                };
+                cx.background_executor().timer(wait).await;
+                let now = std::time::Instant::now();
+                let second = now.duration_since(last_second) >= Duration::from_secs(1);
+                if second {
+                    last_second = now;
+                }
+                if this.update(cx, |chat, cx| chat.tick(second, cx)).is_err() {
                     return;
                 }
             }
@@ -1334,8 +1365,8 @@ impl ChatSession {
                                 }
                             }
                         }
-                        // A tool may have changed files.
-                        Event::ToolResult { .. } => refresh_changes = true,
+                        // Only tools that can mutate the repository need a Git refresh.
+                        Event::ToolResult { name, .. } if tool_may_modify_files(name) => refresh_changes = true,
                         Event::Noted { tag, .. } if tag.starts_with(wack_core::ask::ANSWER_PREFIX) => {
                             from = from.min(work::run_start(&self.conversation.entries));
                         }
@@ -1371,7 +1402,6 @@ impl ChatSession {
             }
         }
         if refresh_changes {
-            self.panes.refresh_changes(cx);
             self.count_changes(cx);
         }
         // A finished run folds every turn of it, back over the messages that steered it.
@@ -1730,19 +1760,50 @@ impl ChatSession {
             .sum()
     }
 
-    /// A beat of the run's clock: each second the live turn is rebuilt, so its times move;
-    /// between, a live thought's clock or an active retry progress bar redraws cleanly.
+    /// How long the run clock should sleep before the next visible time or held-line update.
+    fn next_tick_wait(&self, last_second: std::time::Instant, cx: &gpui::App) -> Option<Duration> {
+        self.run.as_ref()?;
+        if self.compacting() {
+            return Some(Duration::from_secs(1));
+        }
+        if self.thinking_now() || (self.retrying_now() && !cx.reduce_motion()) {
+            return Some(Duration::from_millis(100));
+        }
+        let to_second = Duration::from_secs(1).saturating_sub(last_second.elapsed());
+        let to_line = self.cache.next_line_due().unwrap_or(Duration::from_secs(1));
+        Some(to_second.min(to_line).max(Duration::from_millis(50)))
+    }
+
+    /// A beat of the run's clock: rebuilds the live turn only when its transcript items actually
+    /// carry a ticking clock, retry countdown, or due line hold; otherwise just notifies so the
+    /// composer's elapsed-time label ticks without re-measuring the transcript list.
     fn tick(&mut self, second: bool, cx: &mut Context<Self>) {
         if self.run.is_none() || self.compacting() {
             return;
         }
-        // A live line holding its words past their time lets the newer ones in on time.
-        if second || (self.retrying_now() && !cx.reduce_motion()) || self.cache.line_due() {
+        let needs_rebuild = (self.retrying_now() && !cx.reduce_motion())
+            || self.cache.line_due()
+            || (second && (self.retrying_now() || self.live_turn_has_clock()));
+        if needs_rebuild {
             self.refresh_from(self.conversation.entries.len().saturating_sub(1));
             cx.notify();
-        } else if self.thinking_now() {
+        } else if second || self.thinking_now() {
             cx.notify();
         }
+    }
+
+    /// Whether the live turn currently shows a per-second clock inside the transcript itself
+    /// (such as a running shell command's elapsed timer).
+    fn live_turn_has_clock(&self) -> bool {
+        self.items.iter().rev().take(8).any(|item| {
+            matches!(
+                item,
+                Item::Work(work) if work.live && (
+                    matches!(work.doing, Some(crate::transcript::Doing::Step { clock: Some(_), .. }))
+                    || work.rows.iter().any(|row| matches!(row.meta, crate::transcript::Meta::Clock(_)))
+                )
+            )
+        })
     }
 
     /// The live turn is currently counting down an automatic retry backoff wait.
@@ -1963,20 +2024,29 @@ impl ChatSession {
 /// How full the context was after the last reply in a saved chat. Unknown after a compaction,
 /// until the next reply.
 /// Redraws the chat as its tasks change, and tells the app when one has news. While any runs, it
-/// also redraws each second, so their times keep counting.
+/// also redraws each second, so their times keep counting; when idle, it parks with zero timers.
 fn watch_tasks(tasks: &Tasks, cx: &mut Context<ChatSession>) -> Task<()> {
     let (sender, mut receiver) = mpsc::unbounded::<Signal>();
     tasks.observe(move |signal| {
         let _ = sender.unbounded_send(signal);
     });
+    let initially_running = !tasks.running().is_empty();
     cx.spawn(async move |this, cx| {
+        let mut active = initially_running;
         loop {
-            let first = futures::select_biased! {
-                signal = receiver.next() => match signal {
+            let first = if active {
+                futures::select_biased! {
+                    signal = receiver.next() => match signal {
+                        Some(signal) => Some(signal),
+                        None => return,
+                    },
+                    () = futures::FutureExt::fuse(cx.background_executor().timer(Duration::from_secs(1))) => None,
+                }
+            } else {
+                match receiver.next().await {
                     Some(signal) => Some(signal),
                     None => return,
-                },
-                () = futures::FutureExt::fuse(cx.background_executor().timer(Duration::from_secs(1))) => None,
+                }
             };
             let mut news = first == Some(Signal::News);
             for _ in 0..MAX_EVENT_BATCH {
@@ -1986,18 +2056,23 @@ fn watch_tasks(tasks: &Tasks, cx: &mut Context<ChatSession>) -> Task<()> {
                 }
             }
             let kept = this.update(cx, |chat, cx| {
-                if first.is_some() || !chat.tasks.running().is_empty() {
+                let running = !chat.tasks.running().is_empty();
+                if first.is_some() || running {
                     cx.notify();
                 }
                 if news {
                     cx.emit(ChatEvent::TasksNews);
                 }
+                running
             });
-            if kept.is_err() {
+            let Ok(running) = kept else {
                 return;
+            };
+            active = running;
+            // Output can arrive in a flood: throttle signal bursts to 10 Hz, never 1 s clock ticks.
+            if first.is_some() {
+                cx.background_executor().timer(Duration::from_millis(100)).await;
             }
-            // Output can arrive in a flood: redraw at most ten times a second.
-            cx.background_executor().timer(Duration::from_millis(100)).await;
         }
     })
 }
@@ -2156,14 +2231,23 @@ fn watch_agents(agents: &Agents, cx: &mut Context<ChatSession>) -> Task<()> {
     agents.set_observer(move |signal| {
         let _ = sender.unbounded_send(signal);
     });
+    let initially_active = !agents.active().is_empty();
     cx.spawn(async move |this, cx| {
+        let mut active = initially_active;
         loop {
-            let first = futures::select_biased! {
-                signal = receiver.next() => match signal {
+            let first = if active {
+                futures::select_biased! {
+                    signal = receiver.next() => match signal {
+                        Some(signal) => Some(signal),
+                        None => return,
+                    },
+                    () = futures::FutureExt::fuse(cx.background_executor().timer(Duration::from_secs(1))) => None,
+                }
+            } else {
+                match receiver.next().await {
                     Some(signal) => Some(signal),
                     None => return,
-                },
-                () = futures::FutureExt::fuse(cx.background_executor().timer(Duration::from_secs(1))) => None,
+                }
             };
             let mut news = first == Some(AgentSignal::News);
             for _ in 0..MAX_EVENT_BATCH {
@@ -2173,7 +2257,8 @@ fn watch_agents(agents: &Agents, cx: &mut Context<ChatSession>) -> Task<()> {
                 }
             }
             let kept = this.update(cx, |chat, cx| {
-                if first.is_some() || !chat.agents.active().is_empty() {
+                let working = !chat.agents.active().is_empty();
+                if first.is_some() || working {
                     chat.sync_agents();
                     chat.panes.refresh_agents(cx);
                     cx.notify();
@@ -2186,13 +2271,54 @@ fn watch_agents(agents: &Agents, cx: &mut Context<ChatSession>) -> Task<()> {
                 if news {
                     cx.emit(ChatEvent::AgentsNews);
                 }
+                working
             });
-            if kept.is_err() {
+            let Ok(working) = kept else {
                 return;
+            };
+            active = working;
+            if first.is_some() {
+                cx.background_executor().timer(Duration::from_millis(100)).await;
             }
-            cx.background_executor().timer(Duration::from_millis(100)).await;
         }
     })
+}
+
+/// Whether a completed tool call could have modified files inside the project's Git repository.
+/// Skipping read-only and app-data tools avoids spawning `git status`/`git diff` after every
+/// `read`, `grep`, `find`, `ls`, or planning/UI tool call.
+fn tool_may_modify_files(name: &str) -> bool {
+    !matches!(
+        name,
+        "read"
+            | "grep"
+            | "find"
+            | "ls"
+            | "todo"
+            | "tool_search"
+            | "web_search"
+            | "web_fetch"
+            | "read_image"
+            | "list_images"
+            | "memory_save"
+            | "memory_recall"
+            | "memory_forget"
+            | "read_plan"
+            | "plan_write"
+            | "plan_edit"
+            | "plan_mode_complete"
+            | "ask_user_question"
+            | "wait_for_user_answer"
+            | "wait_for_tasks"
+            | "watch"
+            | "stop_task"
+            | "suggest_task"
+            | "read_chat"
+            | "canvas"
+            | "canvas_guide"
+            | "canvas_look"
+    ) && !name.starts_with("browser_")
+        && !name.starts_with("computer_")
 }
 
 /// The agents a saved chat last listed.
@@ -2306,5 +2432,29 @@ mod tests {
         follow_tail(&list);
         assert!(list.is_following_tail());
         assert_eq!(list.logical_scroll_top().item_ix, 5);
+    }
+
+    #[test]
+    fn tool_may_modify_files_skips_read_only_and_app_data_tools() {
+        for benign in [
+            "read",
+            "grep",
+            "find",
+            "ls",
+            "todo",
+            "web_search",
+            "web_fetch",
+            "read_image",
+            "memory_save",
+            "plan_write",
+            "canvas",
+            "browser_click",
+            "computer_screenshot",
+        ] {
+            assert!(!tool_may_modify_files(benign), "{benign} should not trigger git refresh");
+        }
+        for mutating in ["edit", "write", "bash", "agent", "mcp__github__push"] {
+            assert!(tool_may_modify_files(mutating), "{mutating} should trigger git refresh");
+        }
     }
 }

@@ -4705,7 +4705,20 @@ impl AppState {
         let words = if chat.is_chat_area() { CHAT_FOLLOW_UP_PLACEHOLDER } else { placeholder(chat.mode, false) };
         composer.update(cx, |composer, cx| composer.set_placeholder(words, cx));
         let subscriptions = vec![
-            cx.observe(&session, |_, _, cx| cx.notify()),
+            {
+                let id = id.clone();
+                let last = std::cell::Cell::new(session.read(cx).background_summary());
+                cx.observe(&session, move |app, session, cx| {
+                    let now = session.read(cx).background_summary();
+                    let changed = last.replace(now) != now;
+                    // Only forward notifications from background chats when a sidebar/tab/picker
+                    // indicator actually changed; otherwise streaming and ticks in another tab
+                    // would redraw the foreground window needlessly.
+                    if matches!(&app.selection, Selection::Chat(selected) if selected == &id) || changed {
+                        cx.notify();
+                    }
+                })
+            },
             cx.subscribe(&session, {
                 let id = id.clone();
                 move |app, _, event: &ChatEvent, cx| match event {

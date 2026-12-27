@@ -1,7 +1,6 @@
 //! The lead's live plan. Only explicit assignments on this request make branches.
 //! A removed task, an older session or an unassigned worker still has a roster entry.
 use super::*;
-use gpui::{Animation, AnimationExt};
 use wack_core::todo::{Status as TaskStatus, Task};
 
 fn branch(info: &AgentInfo, subject: Option<&str>, now: u64, t: &Theme, still: bool) -> AnyElement {
@@ -10,15 +9,29 @@ fn branch(info: &AgentInfo, subject: Option<&str>, now: u64, t: &Theme, still: b
     let edge = if running { t.accent_line } else { t.border_strong };
     let mut joint = div().relative().flex_none().w(px(20.)).h(px(26.)).border_l_1().border_b_1().rounded_bl(px(10.)).border_color(edge);
     if running && !still {
-        joint = joint.child(div().absolute().size(px(5.)).rounded_full().bg(t.accent_text).with_animation(
-            SharedString::from(format!("assignment-{}", info.id)),
-            Animation::new(std::time::Duration::from_millis(2200)).repeat(),
-            |dot, t| {
-                let d = t * 48.;
-                let angle = ((d - 16.) / 10.).clamp(0., std::f32::consts::FRAC_PI_2);
-                let x = 10. * (1. - angle.cos()) + (d - 16. - 5. * std::f32::consts::PI).max(0.);
-                let y = d.min(16.) + 10. * angle.sin();
-                dot.left(px(x - 3.)).top(px(y - 3.)).opacity((t * 6.).min((1. - t) * 4.).clamp(0., 1.))
+        let dot_colour = t.accent_text;
+        joint = joint.child(crate::motion::paced(
+            std::time::Duration::from_millis(2200),
+            crate::motion::AMBIENT_SLOW_MS,
+            crate::motion::Inactive::Pause,
+            crate::motion::step_delay_ms,
+            move |t| match t {
+                Some(t) => {
+                    let d = t * 48.;
+                    let angle = ((d - 16.) / 10.).clamp(0., std::f32::consts::FRAC_PI_2);
+                    let x = 10. * (1. - angle.cos()) + (d - 16. - 5. * std::f32::consts::PI).max(0.);
+                    let y = d.min(16.) + 10. * angle.sin();
+                    div()
+                        .absolute()
+                        .size(px(5.))
+                        .rounded_full()
+                        .bg(dot_colour)
+                        .left(px(x - 3.))
+                        .top(px(y - 3.))
+                        .opacity((t * 6.).min((1. - t) * 4.).clamp(0., 1.))
+                        .into_any_element()
+                }
+                None => div().absolute().into_any_element(),
             },
         ));
     }

@@ -127,6 +127,14 @@ impl ChangesPane {
         }));
     }
 
+    /// Applies an already-computed `git::changes` result (shared from `ChatSession::count_changes`
+    /// so the chat and Changes pane do not fork Git twice in parallel).
+    pub fn apply_result(&mut self, result: Result<Changes, String>, cx: &mut Context<Self>) {
+        self.refreshing = None;
+        self.again = false;
+        self.apply(result, cx);
+    }
+
     fn apply(&mut self, result: Result<Changes, String>, cx: &mut Context<Self>) {
         self.state = match result {
             Ok(Changes::NotARepository) => State::NotARepository,

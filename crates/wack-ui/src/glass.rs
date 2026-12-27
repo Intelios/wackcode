@@ -55,6 +55,9 @@ pub struct Under {
     pub veil: Hsla,
     /// How much to blur the copy live: the user's blur, less what the copy already has.
     pub blur: f32,
+    /// True when `image` already has `laid_over(fill, veil)` baked into its pixels, so painting
+    /// the full-pane tint quad can be skipped entirely.
+    pub tinted: bool,
 }
 
 /// How a pane catches the light.
@@ -160,33 +163,38 @@ impl Element for Glass {
                 let _ = window.paint_image_fitted(bounds, under.fitted, corners, under.image.clone(), 0, false);
             });
         }
-        window.paint_layer(bounds, |window| {
-            let fill = |colour: Hsla| quad(bounds, corners, colour, px(0.), clear, Default::default());
-            match &self.under {
-                Some(under) if under.blur > 0.5 => {
-                    window.paint_quad(fill(under.veil));
-                    window.paint_backdrop_blur(bounds, corners, px(under.blur));
-                    window.paint_quad(fill(self.fill));
-                }
-                // With nothing between them, the veil and the fill are painted as the one colour
-                // the two make together.
-                Some(under) => window.paint_quad(fill(laid_over(self.fill, under.veil))),
-                None => {
-                    if self.blur > 0. {
-                        window.paint_backdrop_blur(bounds, corners, px(self.blur));
+        let needs_tint_pass = !matches!(&self.under, Some(under) if under.blur <= 0.5 && under.tinted);
+        if needs_tint_pass || self.lit.is_some() {
+            window.paint_layer(bounds, |window| {
+                let fill = |colour: Hsla| quad(bounds, corners, colour, px(0.), clear, Default::default());
+                if needs_tint_pass {
+                    match &self.under {
+                        Some(under) if under.blur > 0.5 => {
+                            window.paint_quad(fill(under.veil));
+                            window.paint_backdrop_blur(bounds, corners, px(under.blur));
+                            window.paint_quad(fill(self.fill));
+                        }
+                        // With nothing between them, the veil and the fill are painted as the one
+                        // colour the two make together.
+                        Some(under) => window.paint_quad(fill(laid_over(self.fill, under.veil))),
+                        None => {
+                            if self.blur > 0. {
+                                window.paint_backdrop_blur(bounds, corners, px(self.blur));
+                            }
+                            window.paint_quad(fill(self.fill));
+                        }
                     }
-                    window.paint_quad(fill(self.fill));
                 }
-            }
-            if let Some(lit) = self.lit {
-                // The sheen is clear below SHEEN_DEPTH of the way down, so only the top is worked out.
-                let sheen = linear_gradient(180., linear_color_stop(lit.sheen, 0.), linear_color_stop(Hsla { a: 0., ..lit.sheen }, SHEEN_DEPTH));
-                let depth = f32::from(bounds.size.height) * SHEEN_DEPTH;
-                window.with_content_mask(Some(ContentMask { bounds: top_band(bounds, depth, scale) }), |window| {
-                    window.paint_quad(quad(bounds, corners, sheen, px(0.), clear, Default::default()));
-                });
-            }
-        });
+                if let Some(lit) = self.lit {
+                    // The sheen is clear below SHEEN_DEPTH of the way down, so only the top is worked out.
+                    let sheen = linear_gradient(180., linear_color_stop(lit.sheen, 0.), linear_color_stop(Hsla { a: 0., ..lit.sheen }, SHEEN_DEPTH));
+                    let depth = f32::from(bounds.size.height) * SHEEN_DEPTH;
+                    window.with_content_mask(Some(ContentMask { bounds: top_band(bounds, depth, scale) }), |window| {
+                        window.paint_quad(quad(bounds, corners, sheen, px(0.), clear, Default::default()));
+                    });
+                }
+            });
+        }
         window.paint_layer(bounds, |window| {
             if let Some(lit) = self.lit {
                 // The highlight is a line along the top that bends down round the top corners.
@@ -223,7 +231,7 @@ const SHEEN_DEPTH: f32 = 0.36;
 
 /// `top` laid over `under`, as one colour: painting it once looks as painting `under` and then
 /// `top` does, over any ground.
-fn laid_over(top: Hsla, under: Hsla) -> Hsla {
+pub(crate) fn laid_over(top: Hsla, under: Hsla) -> Hsla {
     let (top_rgb, under_rgb) = (Rgba::from(top), Rgba::from(under));
     let under_share = under.a * (1. - top.a);
     let alpha = top.a + under_share;

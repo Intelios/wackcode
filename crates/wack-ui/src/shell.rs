@@ -37,7 +37,7 @@
 use std::{cell::RefCell, rc::Rc};
 
 use wack_core::{AgentMode, ChatKind};
-use gpui::{AnimationExt as _, 
+use gpui::{
     App, Context, DragMoveEvent, ElementId, Entity, FocusHandle, Focusable, FollowMode, Hsla, ListAlignment, ListState, MouseButton, PathPromptOptions, Pixels,
     PromptLevel, SharedString, Size, Subscription, Window, WindowControlArea, div, list,
     point, prelude::*, px, relative,
@@ -230,8 +230,6 @@ pub struct Shell {
     last_window: Option<wack_core::WindowState>,
     /// Holds focus while a screen has no text field, so its clicks and keys reach the shell.
     focus: Option<FocusHandle>,
-    /// The duck's next paddle step is on its way.
-    paddling: bool,
     /// How clear the picture on the stage is: 1 on the new-chat and welcome screens, easing to 0
     /// (the glass) once a chat opens. `None` until the first frame.
     clear: Option<motion::Ease>,
@@ -346,8 +344,10 @@ impl Shell {
                 motion::follow_system(cx);
                 shell.with_app(cx, |app, cx| app.sync_active_plans_from_disk(cx));
             } else {
+                motion::cancel_window(window);
                 shell.with_app(cx, |app, cx| app.hide_project_numbers(cx));
             }
+            cx.notify();
         });
         let last_window = crate::window_state::snapshot(window, cx);
         let bounds = cx.observe_window_bounds(window, |shell, window, cx| {
@@ -378,7 +378,6 @@ impl Shell {
             _bounds: Some(bounds),
             last_window,
             focus: Some(focus),
-            paddling: false,
             clear: None,
             had_command_editor: false,
             had_settings_editor: false,
@@ -439,7 +438,6 @@ impl Shell {
             _bounds: None,
             last_window: None,
             focus: None,
-            paddling: false,
             clear: None,
             had_command_editor: false,
             had_settings_editor: false,
@@ -1046,26 +1044,22 @@ impl Shell {
         }
     }
 
-    /// While an agent works, the duck takes a paddle step every [`motion::PADDLE_STEP`]; each
-    /// step redraws the window, which schedules the next. Under Reduce Motion it stays at rest.
-    fn paddle(&mut self, sidebar: &SidebarData, cx: &mut Context<Self>) {
-        let working = sidebar.pinned.iter().chain(&sidebar.projects).flat_map(|project| &project.chats).any(|chat| chat.state == ChatState::Working);
-        if !working || cx.reduce_motion() || !matches!(self.source, Source::Live(_)) {
+    /// While an agent works, the duck takes a paddle step on the shared ambient pacemaker
+    /// (`motion::PADDLE_STEP` when active, `motion::INACTIVE_WORKING_MS` when unfocused).
+    fn paddle(&mut self, sidebar: &SidebarData, strip: &StripData, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.source, Source::Live(_)) {
             motion::paddle_rest();
             return;
         }
-        if !self.paddling {
-            self.paddling = true;
-            cx.spawn(async move |shell, cx| {
-                cx.background_executor().timer(motion::PADDLE_STEP).await;
-                let _ = shell.update(cx, |shell, cx| {
-                    shell.paddling = false;
-                    motion::paddle_on();
-                    cx.notify();
-                });
-            })
-            .detach();
-        }
+        let working = sidebar
+            .pinned
+            .iter()
+            .chain(&sidebar.projects)
+            .flat_map(|project| &project.chats)
+            .chain(sidebar.groups.iter().flat_map(|group| &group.chats))
+            .any(|chat| chat.state == ChatState::Working)
+            || strip.tabs.iter().any(|tab| tab.state == ChatState::Working);
+        motion::paddle_sync(working, window, cx);
     }
 
     /// Opens Settings › Memory's editor and puts the caret in its title.
@@ -1247,7 +1241,7 @@ impl Render for Shell {
             }
             _ => self.scene_dev_overlay.clone(),
         };
-        self.paddle(&sidebar_data, cx);
+        self.paddle(&sidebar_data, &strip, window, cx);
         // A chat's right-click menu, over everything.
         let chat_menu = match &self.source {
             Source::Live(app) => {
@@ -1459,11 +1453,15 @@ impl Render for Shell {
             window.request_animation_frame();
         }
         let whole = Rect { x: 0., y: 0., width: window_width, height: window_height };
-        // The picture blurred once, for behind everything and under the glass, once that is ready:
-        // a live blur over the window and each pane every frame cost more than a frame's time.
+        // The picture blurred and tinted once, for behind everything and under the glass, once
+        // that is ready: a live blur or full-window tint quad over each pane every frame costs
+        // millions of extra blended pixels.
+        let plain_veil = Hsla { a: theme.veil.clamp(0., 1.), ..theme.window };
+        let glass_fill = Hsla { a: theme.glass, ..theme.glass_tone };
+        let vibrant_tint = crate::glass::laid_over(glass_fill, plain_veil);
         let baked = picture.as_ref().and_then(|picture| {
             let drawn = backdrop::cover(whole, (picture.width, picture.height), picture.focus, picture.zoom);
-            backdrop::baked(picture, drawn.width, cx)
+            backdrop::baked(picture, drawn.width, plain_veil, vibrant_tint, cx)
         });
         let (behind, hero) = match &picture {
             Some(picture) => {
@@ -1490,19 +1488,20 @@ impl Render for Shell {
         // beside the lit stage.
         let pane_blur = picture.as_ref().map_or(GLASS_BLUR, |picture| picture.blur);
         let under = picture.as_ref().and_then(|picture| {
-            let (image, blur) = match &baked {
-                Some(baked) => (baked.vibrant.clone(), 0.),
+            let (image, blur, tinted) = match &baked {
+                Some(baked) => (baked.vibrant.clone(), 0., true),
                 None => {
                     let (soft, blur) = backdrop::blur_plan(picture.blur);
-                    (backdrop::vibrant(picture, soft, cx)?, blur)
+                    (backdrop::vibrant(picture, soft, cx)?, blur, false)
                 }
             };
             let fitted = backdrop::cover(whole, (picture.width, picture.height), picture.focus, picture.zoom);
             Some(Under {
                 image,
                 fitted: gpui::Bounds::new(point(px(fitted.x), px(fitted.y)), gpui::size(px(fitted.width), px(fitted.height))),
-                veil: Hsla { a: theme.veil, ..theme.window },
+                veil: plain_veil,
                 blur,
+                tinted,
             })
         });
         // Without a picture the stage is the lit window and the side panel is lit beside it, a step
@@ -4411,32 +4410,34 @@ fn duck_on_pond(pond: bool, still: bool, theme: &Theme) -> impl IntoElement {
         .border_1()
         .border_color(theme.border)
         .child(Icon::Duck.view(px(22.), theme.accent_text));
-    let ripples = (0..3).filter(|_| pond).map(|ring| {
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size(px(SIZE))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child({
-                let ring_at = move |ripple: gpui::Div, t: f32| {
-                    let size = 44. + (SIZE - 44.) * t;
-                    ripple.size(px(size)).opacity(0.35 * (1. - t))
-                };
-                let ripple = div().rounded_full().border_1().border_color(theme.accent);
-                if still {
-                    ring_at(ripple, ring as f32 / 3.).into_any_element()
-                } else {
-                    ripple
-                        .with_animation(ElementId::Name(format!("ripple-{ring}").into()), gpui::Animation::new(RIPPLE).repeat(), move |ripple, t| {
-                            // Each ripple a third of the way behind the last.
-                            ring_at(ripple, (t + ring as f32 / 3.) % 1.)
-                        })
-                        .into_any_element()
-                }
+    let ring_color = theme.accent;
+    let ripples = pond.then(|| {
+        let rings_at = move |base_t: f32| {
+            let mut layer = div().absolute().top_0().left_0().size(px(SIZE));
+            for ring in 0..3 {
+                let t = (base_t + ring as f32 / 3.) % 1.;
+                let size = 44. + (SIZE - 44.) * t;
+                layer = layer.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size(px(SIZE))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(div().rounded_full().border_1().border_color(ring_color).size(px(size)).opacity(0.35 * (1. - t))),
+                );
+            }
+            layer.into_any_element()
+        };
+        if still {
+            rings_at(0.)
+        } else {
+            motion::paced(RIPPLE, motion::AMBIENT_SLOW_MS, motion::Inactive::Pause, motion::step_delay_ms, move |t| {
+                rings_at(t.unwrap_or(0.))
             })
+        }
     });
     div()
         .relative()

@@ -537,6 +537,17 @@ impl ChatPanes {
         self.models.insert(id, (model, subscription));
     }
 
+    /// Pushes a shared `git::changes` result into every visible Changes pane without spawning a
+    /// duplicate Git run.
+    pub fn apply_changes(&self, result: &Result<wack_core::git::Changes, String>, cx: &mut App) {
+        for pane in self.layout.visible() {
+            if let Some(PaneModel::Changes(changes)) = self.model(pane.id) {
+                let copy = result.clone();
+                changes.update(cx, |changes, cx| changes.apply_result(copy, cx));
+            }
+        }
+    }
+
     /// Asks every Changes pane on screen to look again.
     pub fn refresh_changes(&self, cx: &mut App) {
         for pane in self.layout.visible() {

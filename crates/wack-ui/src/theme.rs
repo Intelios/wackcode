@@ -8,7 +8,7 @@
 //!
 //! - **Appearance** picks a lightness ramp. Lightness is fixed per token and appearance, so text
 //!   contrast never depends on the theme.
-//! - **Theme**: one of WackCode's twenty ([`palette`]), each a background and an accent, ten with
+//! - **Theme**: one of WackCode's fifteen ([`palette`]), each a background and an accent, five with
 //!   a sweep. The user chooses one; nobody picks colours.
 //!   - The background gives the neutrals their hue, and its chroma sets how strongly they are
 //!     tinted against the ramp: Mono gives true greys, Nebula a clearly violet app. In dark the
@@ -58,13 +58,13 @@ impl From<WindowAppearance> for Appearance {
     }
 }
 
-/// A theme's own colours (the original ten from WackCode 2's `THEME_PRESETS`, plus ten additions).
+/// A theme's own colours (the original ten from WackCode 2's `THEME_PRESETS`, plus five additions).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Palette {
     /// The dark window, exactly; its hue and chroma tint every neutral in both appearances.
     pub background: &'static str,
     pub accent: &'static str,
-    /// Three stops the accent's fills sweep through, for the ten themes that have one. Every
+    /// Three stops the accent's fills sweep through, for the five themes that have one. Every
     /// stop reads under `on_accent`.
     pub sweep: Option<[&'static str; 3]>,
 }
@@ -78,17 +78,12 @@ pub fn palette(theme: ThemeName) -> Palette {
         ThemeName::Moss => ("#101511", "#82ba84", None),
         ThemeName::Lagoon => ("#0d1517", "#5fd4c8", Some(["#54e0a8", "#4fd4e0", "#6aa8f2"])),
         ThemeName::Midnight => ("#0f1218", "#6cc4ff", None),
-        ThemeName::Glacier => ("#0b111e", "#1260e6", Some(["#0069bd", "#0e52ec", "#0a3eb7"])),
         ThemeName::Aurora => ("#0e1120", "#76c8ec", Some(["#5ce6b4", "#68bcf2", "#b08cf8"])),
         ThemeName::Grape => ("#14111b", "#b69cff", None),
-        ThemeName::Violet => ("#120e1e", "#703ec4", Some(["#7d44c9", "#6430ba", "#441b92"])),
         ThemeName::Nebula => ("#1a0e20", "#c085f0", Some(["#9f8cf7", "#d47ae8", "#f77fb2"])),
         ThemeName::Rose => ("#181114", "#ff8fb8", None),
-        ThemeName::Fever => ("#1c1113", "#b42e62", Some(["#b82b65", "#a44149", "#883d30"])),
-        ThemeName::Silk => ("#160b20", "#b22242", Some(["#bd302d", "#a61446", "#7c0639"])),
         ThemeName::Crimson => ("#1d0d0e", "#d2303c", None),
         ThemeName::Solar => ("#1c1606", "#ff9f70", Some(["#ffc15e", "#ff8a66", "#f26d9b"])),
-        ThemeName::Gilded => ("#19100a", "#f2942c", Some(["#f2d684", "#f5962a", "#ee661a"])),
         ThemeName::Ember => ("#17120f", "#ff9a5c", None),
         ThemeName::Amber => ("#17130a", "#ecc048", None),
         ThemeName::Sand => ("#151311", "#d4baa2", None),
@@ -1091,21 +1086,16 @@ mod tests {
             }
         }
         let sweeping = ThemeName::ALL.into_iter().filter(|theme| palette(*theme).sweep.is_some()).count();
-        assert_eq!(sweeping, 10, "Verdant, Lagoon, Glacier, Aurora, Violet, Nebula, Fever, Silk, Solar and Gilded sweep");
+        assert_eq!(sweeping, 5, "Lagoon, Verdant, Aurora, Nebula and Solar sweep");
     }
 
-    /// Crimson and the deep jewel sweeps use bright ink on their fills; Gilded keeps dark ink
-    /// on its molten gold-to-orange sweep; Sand keeps warm chroma rather than mirroring like
-    /// Mono's grey accent.
+    /// Crimson uses bright ink on its deep red fill; Sand keeps warm chroma rather than mirroring
+    /// like Mono's grey accent.
     #[test]
-    fn crimson_and_deep_sweeps_use_light_on_accent_while_gilded_uses_dark() {
+    fn crimson_uses_light_on_accent_and_sand_stays_warm() {
         for appearance in [Appearance::Light, Appearance::Dark] {
-            for deep in [ThemeName::Crimson, ThemeName::Glacier, ThemeName::Violet, ThemeName::Fever, ThemeName::Silk] {
-                let theme = Theme::derive(ThemeInput { appearance, theme: deep, ground: None });
-                assert!(srgb(theme.on_accent).to_lch().l > 0.9, "{deep:?} in {appearance:?}");
-            }
-            let gilded = Theme::derive(ThemeInput { appearance, theme: ThemeName::Gilded, ground: None });
-            assert!(srgb(gilded.on_accent).to_lch().l < 0.25, "Gilded in {appearance:?}");
+            let crimson = Theme::derive(ThemeInput { appearance, theme: ThemeName::Crimson, ground: None });
+            assert!(srgb(crimson.on_accent).to_lch().l > 0.9, "{appearance:?}");
             let sand = Theme::derive(ThemeInput { appearance, theme: ThemeName::Sand, ground: None });
             assert!(srgb(sand.accent).to_lch().c >= GREY_ACCENT, "{appearance:?}");
             assert_eq!(hex(sand.accent), palette(ThemeName::Sand).accent, "{appearance:?}");

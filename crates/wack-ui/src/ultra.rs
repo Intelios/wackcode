@@ -8,15 +8,24 @@
 //!
 //! Motion budget: the mark changes in whole LED steps, so a live mark redraws only when its frame
 //! changes (about nine times a second through the orbit, then not at all through the hold), never
-//! every display frame; the field steps about twenty-five times a second, not sixty. Only the
-//! mark's arrival and the label's decode, each under 600 ms, draw every frame. Under Reduce Motion
-//! the mark shows its settled wildcard, the label never decodes, and the field paints one still
-//! frame.
+//! every display frame; the field steps about twenty-five times a second, not sixty; the composer's
+//! prism edge drifts through a slow twelve-second orbit at thirty steps a second so idle Plan chats
+//! stay calm on 60/120 Hz displays. Only the mark's arrival and the label's decode, each under
+//! 600 ms, draw every frame. Under Reduce Motion the mark shows its settled wildcard, the label
+//! never decodes, the field paints one still frame, and the prism edge rests in its classic
+//! cyan-to-peach pose.
 
-use std::time::{Duration, Instant};
+use std::{
+    cell::Cell,
+    f32::consts::TAU,
+    rc::Rc,
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
 
 use gpui::{
-    App, BoxShadow, Bounds, ContentMask, Corners, ElementId, HighlightStyle, Hsla, Pixels, SharedString, StyledText, TextAlign,
+    AnyElement, App, BoxShadow, Bounds, ContentMask, Corners, Edges, Element, ElementId, GlobalElementId,
+    HighlightStyle, Hsla, InspectorElementId, IntoElement, LayoutId, Pixels, SharedString, StyledText, TextAlign,
     TextRun, Window, canvas, div, font, point, prelude::*, px, quad,
 };
 
@@ -28,73 +37,674 @@ use crate::{
 // ── The edge ──────────────────────────────────────────
 
 /// How thick the prism's edge is, in points.
-const EDGE: f32 = 1.5;
-/// How many horizontal slices paint the prism's rounded border ring: fine enough that adjacent
-/// slices read as a continuous gradient without filling the interior behind a glassy card.
+pub const PRISM_EDGE: f32 = 1.5;
+/// How many horizontal slices paint each horizontal run of the prism's rounded border ring: fine
+/// enough that adjacent slices read as a continuous gradient without filling the interior behind
+/// a glassy card.
 const PRISM_SLICES: usize = 48;
+/// Vertical slices along the card's left and right walls so vertical color shifts stay smooth.
+const PRISM_V_SLICES: usize = 8;
+/// Vertical slices along the composer tab's left and right walls.
+const PRISM_TAB_V_SLICES: usize = 4;
+/// Softness of the outer prism halo, in points.
+const PRISM_GLOW_BLUR: f32 = 28.;
+/// Grid resolution of non-overlapping hardware-clipped tiles for the shifting multi-colour halo.
+const PRISM_GLOW_COLS: usize = 24;
+const PRISM_GLOW_ROWS: usize = 6;
+/// How long one full 360° drift of the composer's prism spectrum takes, in milliseconds.
+pub const PRISM_CYCLE_MS: u64 = 12_000;
+/// Paced redraw interval for the live prism drift (~30 Hz): visually smooth for a slow 12-second
+/// orbit while keeping idle redraws low on 60/120 Hz displays.
+const PRISM_STEP_MS: u64 = 33;
+/// Vertical weight in normalized composer coordinates so both horizontal and vertical moments of
+/// the shifting prism spread richly across a wide composer.
+const PRISM_ASPECT: f32 = 0.7;
 
-/// Splits `bounds` horizontally into `count` non-overlapping bands on whole device pixels, paired
-/// with each band's position (`0..1`) along the prism.
-fn prism_slices(bounds: Bounds<Pixels>, count: usize, scale: f32) -> Vec<(Bounds<Pixels>, f32)> {
+/// Shared slot populated during prepaint so [`PrismFrame`] sees the card's and tab's exact layout
+/// bounds on the same frame with zero one-frame lag.
+pub type BoundsSlot = Rc<Cell<Option<Bounds<Pixels>>>>;
+
+/// Creates an empty [`BoundsSlot`].
+pub fn bounds_slot() -> BoundsSlot {
+    Rc::new(Cell::new(None))
+}
+
+/// Wraps `child` and records its prepainted [`Bounds`] into `slot` on the same frame without
+/// adding layout boxes, hitboxes, or paint work.
+pub struct BoundsProbe {
+    slot: BoundsSlot,
+    child: AnyElement,
+}
+
+impl BoundsProbe {
+    pub fn new(slot: BoundsSlot, child: impl IntoElement) -> Self {
+        Self { slot, child: child.into_any_element() }
+    }
+}
+
+impl Element for BoundsProbe {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.slot.set(Some(bounds));
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
+}
+
+impl IntoElement for BoundsProbe {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+/// Process-wide epoch for the prism drift so switching between Plan chats or opening/closing tabs
+/// never resets or jumps the spectrum's motion.
+fn prism_epoch() -> Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+/// The prism's drift angle in radians (`0..TAU`) at `elapsed_ms`. Under Reduce Motion (`still`)
+/// it rests at `0.0` (cyan on the left through orchid to peach on the right).
+pub fn prism_phase(elapsed_ms: u64, still: bool) -> f32 {
+    if still {
+        return 0.;
+    }
+    ((elapsed_ms % PRISM_CYCLE_MS) as f32 / PRISM_CYCLE_MS as f32) * TAU
+}
+
+/// Where `(x, y)` sits along the prism (`0..=1`, cyan to peach) for a composer at `card_bounds`
+/// and drift angle `phase` (radians). Smooth (`C∞`) everywhere in 2D space so the card, its
+/// rounded corners, the top status tab, and the outer halo all share one continuous shifting field
+/// without seams or chasing spots.
+pub fn prism_along(x: f32, y: f32, card_bounds: Bounds<Pixels>, phase: f32) -> f32 {
+    let hw = (f32::from(card_bounds.size.width) * 0.5).max(1.);
+    let hh = (f32::from(card_bounds.size.height) * 0.5).max(1.);
+    let cx = f32::from(card_bounds.left()) + hw;
+    let cy = f32::from(card_bounds.top()) + hh;
+    let nx = (x - cx) / hw;
+    let ny = ((y - cy) / hh) * PRISM_ASPECT;
+    let len = nx.hypot(ny);
+    if len < 1e-4 {
+        return 0.5;
+    }
+    let proj = (nx * phase.cos() + ny * phase.sin()) / len;
+    (0.5 + 0.5 * proj).clamp(0., 1.)
+}
+
+fn snap_px(value: f32, scale: f32) -> Pixels {
+    px((value * scale).round() / scale)
+}
+
+/// Splits `[start, end]` into `count` contiguous non-overlapping spans aligned to whole device
+/// pixels.
+fn split_span(start: Pixels, end: Pixels, count: usize, scale: f32) -> Vec<(Pixels, Pixels)> {
     let count = count.max(1);
-    let left = f32::from(bounds.left());
-    let width = f32::from(bounds.size.width).max(0.);
-    let snap = |value: f32| px((value * scale).round() / scale);
+    let a = f32::from(start);
+    let len = (f32::from(end) - a).max(0.);
     let mut out = Vec::with_capacity(count);
     for index in 0..count {
-        let x0 = if index == 0 { bounds.left() } else { snap(left + width * index as f32 / count as f32) };
-        let x1 = if index + 1 == count { bounds.right() } else { snap(left + width * (index + 1) as f32 / count as f32) };
-        if x1 > x0 {
-            let slice = Bounds::from_corners(point(x0, bounds.top()), point(x1, bounds.bottom()));
-            let along = (index as f32 + 0.5) / count as f32;
-            out.push((slice, along));
+        let p0 = if index == 0 { start } else { snap_px(a + len * index as f32 / count as f32, scale) };
+        let p1 = if index + 1 == count { end } else { snap_px(a + len * (index + 1) as f32 / count as f32, scale) };
+        if p1 > p0 {
+            out.push((p0, p1));
         }
     }
     out
 }
 
-/// `child` (a card rounded by `radius`) inside a hairline of the prism, cyan to peach from left to
-/// right, glowing faintly: Ultra Plan's composer. The prism is painted after `child` as a
-/// border-only ring in clipped slices so a translucent glassy card shows the backdrop cleanly
-/// through its middle rather than painting a solid gradient behind it. `glassiness` (`0..=1`)
-/// softens the outer glow while the card is glass. It never moves, so Reduce Motion has nothing
-/// to stop.
-pub fn prism_edge(radius: f32, glassiness: f32, child: impl IntoElement, theme: &Theme) -> gpui::Div {
-    let outer = radius + EDGE;
-    let glow_alpha = 0.22 - 0.10 * glassiness.clamp(0., 1.);
-    let theme = theme.clone();
-    div()
-        .relative()
-        .p(px(EDGE))
-        .rounded(px(outer))
-        .shadow(vec![BoxShadow {
-            color: Hsla { a: glow_alpha, ..theme.ultra },
-            offset: point(px(0.), px(0.)),
-            blur_radius: px(28.),
-            spread_radius: px(0.),
-            inset: false,
-        }])
-        .child(child)
-        .child(
-            canvas(
-                |_, _, _| {},
-                move |bounds: Bounds<Pixels>, _, window: &mut Window, _| {
-                    let corners = Corners::all(px(outer));
-                    let clear = Hsla { a: 0., ..theme.ultra };
-                    let scale = window.scale_factor();
-                    for (slice, along) in prism_slices(bounds, PRISM_SLICES, scale) {
-                        let colour = theme.ultra_at(along);
-                        window.with_content_mask(Some(ContentMask { bounds: slice }), |window| {
-                            window.paint_quad(quad(bounds, corners, clear, px(EDGE), colour, Default::default()));
+/// Splits `[x0, x1]` against an optional cutout `[c0, c1]` into up to three contiguous
+/// non-overlapping spans tagged with whether each lies inside the cutout.
+fn split_for_cutout(x0: Pixels, x1: Pixels, cutout: Option<(Pixels, Pixels)>) -> Vec<(Pixels, Pixels, bool)> {
+    let Some((c0, c1)) = cutout else {
+        return if x1 > x0 { vec![(x0, x1, false)] } else { Vec::new() };
+    };
+    let mut out = Vec::with_capacity(3);
+    let left_end = x1.min(c0);
+    if left_end > x0 {
+        out.push((x0, left_end, false));
+    }
+    let mid_start = x0.max(c0);
+    let mid_end = x1.min(c1);
+    if mid_end > mid_start {
+        out.push((mid_start, mid_end, true));
+    }
+    let right_start = x0.max(c1);
+    if x1 > right_start {
+        out.push((right_start, x1, false));
+    }
+    out
+}
+
+/// The `y` coordinate along a rounded rectangle's top (`top = true`) or bottom (`top = false`)
+/// outer contour at horizontal coordinate `x`, curving smoothly onto the corner arcs so corner
+/// slices match the adjacent vertical walls.
+fn corner_arc_y(x: f32, left: f32, right: f32, edge_y: f32, radius: f32, top: bool) -> f32 {
+    if radius <= 0. {
+        return edge_y;
+    }
+    let dx = if x < left + radius {
+        (left + radius - x).min(radius)
+    } else if x > right - radius {
+        (x - (right - radius)).min(radius)
+    } else {
+        0.
+    };
+    let offset = radius - (radius * radius - dx * dx).max(0.).sqrt();
+    if top { edge_y + offset } else { edge_y - offset }
+}
+
+/// Splits `[start, end]` into `count` contiguous device-pixel-snapped intervals, extending the
+/// outermost intervals by `margin` on each side so every tile still intersects `[start, end]`
+/// (preventing GPUI's scene culler from dropping outer shadow tails) while pairing each tile with
+/// its in-bounds sample coordinate.
+fn split_shadow_axis(start: Pixels, end: Pixels, margin: f32, count: usize, scale: f32) -> Vec<(Pixels, Pixels, f32)> {
+    let spans = split_span(start, end, count, scale);
+    let len = spans.len();
+    spans
+        .into_iter()
+        .enumerate()
+        .map(|(index, (a, b))| {
+            let sample = (f32::from(a) + f32::from(b)) * 0.5;
+            let mask_a = if index == 0 { snap_px(f32::from(start) - margin, scale) } else { a };
+            let mask_b = if index + 1 == len { snap_px(f32::from(end) + margin, scale) } else { b };
+            (mask_a, mask_b, sample)
+        })
+        .collect()
+}
+
+/// Whether `inner` lies strictly inside `outer` (used to skip shadow tiles hidden behind an
+/// opaque solid card interior).
+fn rect_inside(inner: Bounds<Pixels>, outer: Bounds<Pixels>) -> bool {
+    !outer.is_empty()
+        && inner.left() >= outer.left()
+        && inner.right() <= outer.right()
+        && inner.top() >= outer.top()
+        && inner.bottom() <= outer.bottom()
+}
+
+struct PrismClock {
+    waiting: bool,
+}
+
+/// Wraps the Plan-mode composer card (and its optional top status tab) in one unified, slowly
+/// shifting prism border and outer halo.
+///
+/// The card and tab report their prepainted bounds via [`BoundsProbe`] so the glow paints behind
+/// both and the 1.5 pt border ring paints after both in hardware-clipped rim slices — keeping
+/// glassy cards transparent in the middle, cutting the card's top border cleanly where the tab
+/// joins it, and fading that seam out in lockstep with `tab_in` during first-send launch.
+/// Under Reduce Motion the prism rests at `phase = 0` with zero timer wakeups.
+#[derive(IntoElement)]
+pub struct PrismFrame {
+    id: ElementId,
+    card_radius: f32,
+    tab_radius: f32,
+    glassiness: f32,
+    tab_in: f32,
+    phase_override: Option<f32>,
+    card_bounds: BoundsSlot,
+    tab_bounds: BoundsSlot,
+    child: AnyElement,
+}
+
+impl PrismFrame {
+    pub fn new(
+        id: impl Into<ElementId>,
+        card_radius: f32,
+        glassiness: f32,
+        card_bounds: BoundsSlot,
+        child: impl IntoElement,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            card_radius,
+            tab_radius: 0.,
+            glassiness,
+            tab_in: 0.,
+            phase_override: None,
+            card_bounds,
+            tab_bounds: bounds_slot(),
+            child: child.into_any_element(),
+        }
+    }
+
+    /// Seamlessly includes the composer's top status tab (rounded by `tab_radius`, emerging at
+    /// `tab_in` `0..=1`, with prepainted bounds in `tab_bounds`).
+    pub fn tab(mut self, tab_radius: f32, tab_in: f32, tab_bounds: BoundsSlot) -> Self {
+        self.tab_radius = tab_radius;
+        self.tab_in = tab_in;
+        self.tab_bounds = tab_bounds;
+        self
+    }
+
+    /// Pins the prism drift angle (radians) for deterministic gallery scenes and visual tests.
+    pub fn phase(mut self, radians: Option<f32>) -> Self {
+        self.phase_override = radians;
+        self
+    }
+}
+
+impl RenderOnce for PrismFrame {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let theme = Theme::get(cx).clone();
+        let still = cx.reduce_motion();
+        let phase = if let Some(forced) = self.phase_override {
+            forced
+        } else if still {
+            0.
+        } else {
+            let elapsed = Instant::now().saturating_duration_since(prism_epoch()).as_millis() as u64;
+            let clock = window.use_keyed_state(self.id, cx, |_, _| PrismClock { waiting: false });
+            if !clock.read(cx).waiting {
+                clock.update(cx, |clock, _| clock.waiting = true);
+                let wait = Duration::from_millis(PRISM_STEP_MS - elapsed % PRISM_STEP_MS);
+                let clock = clock.clone();
+                window
+                    .spawn(cx, async move |cx| {
+                        cx.background_executor().timer(wait).await;
+                        clock.update(cx, |clock, cx| {
+                            clock.waiting = false;
+                            cx.notify();
                         });
-                    }
-                },
-            )
-            .absolute()
-            .left_0()
-            .top_0()
-            .size_full(),
+                    })
+                    .detach();
+            }
+            prism_phase(elapsed, false)
+        };
+        PrismLayer {
+            card_radius: self.card_radius,
+            tab_radius: self.tab_radius,
+            glassiness: self.glassiness.clamp(0., 1.),
+            tab_in: self.tab_in.clamp(0., 1.),
+            phase,
+            card_bounds: self.card_bounds,
+            tab_bounds: self.tab_bounds,
+            theme,
+            child: self.child,
+        }
+    }
+}
+
+struct PrismLayer {
+    card_radius: f32,
+    tab_radius: f32,
+    glassiness: f32,
+    tab_in: f32,
+    phase: f32,
+    card_bounds: BoundsSlot,
+    tab_bounds: BoundsSlot,
+    theme: Theme,
+    child: AnyElement,
+}
+
+impl Element for PrismLayer {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.card_bounds.set(None);
+        self.tab_bounds.set(None);
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let card = self.card_bounds.get().unwrap_or(bounds);
+        let tab = self.tab_bounds.get().filter(|tb| self.tab_in > 0.001 && f32::from(tb.size.width) > 2. * PRISM_EDGE);
+        let union = match tab {
+            Some(tb) => card.union(&tb),
+            None => card,
+        };
+        let glow_margin = px(3. * PRISM_GLOW_BLUR);
+        let glow_layer_bounds = Bounds::from_corners(
+            point(union.left() - glow_margin, union.top() - glow_margin),
+            point(union.right() + glow_margin, union.bottom() + glow_margin),
+        );
+
+        window.paint_layer(glow_layer_bounds, |window| {
+            paint_prism_glow(card, tab, self.card_radius, self.tab_radius, self.glassiness, self.tab_in, self.phase, &self.theme, window);
+        });
+        self.child.paint(window, cx);
+        window.paint_layer(union, |window| {
+            paint_prism_border(card, tab, self.card_radius, self.tab_radius, self.tab_in, self.phase, &self.theme, window);
+        });
+    }
+}
+
+impl IntoElement for PrismLayer {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+/// Paints the soft multi-colour prism halo behind the card and (when present) its top tab as
+/// non-overlapping hardware-clipped shadow tiles so all tiles batch into one shadow draw call
+/// while shading no more pixels than a single shadow.
+#[allow(clippy::too_many_arguments)]
+fn paint_prism_glow(
+    card: Bounds<Pixels>,
+    tab: Option<Bounds<Pixels>>,
+    card_radius: f32,
+    tab_radius: f32,
+    glassiness: f32,
+    tab_in: f32,
+    phase: f32,
+    theme: &Theme,
+    window: &mut Window,
+) {
+    let scale = window.scale_factor();
+    let card_outer = card_radius + PRISM_EDGE;
+    let tab_outer = tab_radius + PRISM_EDGE;
+    let card_corners = Corners::all(px(card_outer));
+    let glow_alpha = 0.22 - 0.10 * glassiness;
+    let margin = 3. * PRISM_GLOW_BLUR;
+
+    // On an opaque solid card, tiles tucked completely inside the card's fill are invisible.
+    let opaque_card = if glassiness <= 0.001
+        && f32::from(card.size.width) > 2. * card_outer
+        && f32::from(card.size.height) > 2. * card_outer
+    {
+        Bounds::from_corners(
+            point(card.left() + px(card_outer), card.top() + px(card_outer)),
+            point(card.right() - px(card_outer), card.bottom() - px(card_outer)),
         )
+    } else {
+        Bounds::default()
+    };
+
+    let xs = split_shadow_axis(card.left(), card.right(), margin, PRISM_GLOW_COLS, scale);
+    let ys = split_shadow_axis(card.top(), card.bottom(), margin, PRISM_GLOW_ROWS, scale);
+
+    for &(y0, y1, ym) in &ys {
+        for &(x0, x1, xm) in &xs {
+            let tile = Bounds::from_corners(point(x0, y0), point(x1, y1));
+            if rect_inside(tile, opaque_card) {
+                continue;
+            }
+            let colour = Hsla { a: glow_alpha, ..theme.ultra_at(prism_along(xm, ym, card, phase)) };
+            let shadow = [BoxShadow {
+                color: colour,
+                offset: point(px(0.), px(0.)),
+                blur_radius: px(PRISM_GLOW_BLUR),
+                spread_radius: px(0.),
+                inset: false,
+            }];
+            window.with_content_mask(Some(ContentMask { bounds: tile }), |window| {
+                window.paint_drop_shadows(card, card_corners, &shadow);
+            });
+        }
+    }
+
+    if let Some(tb) = tab {
+        let tab_w = f32::from(tb.size.width);
+        let tab_glow_alpha = glow_alpha * tab_in * 0.85;
+        if tab_glow_alpha > 0.002 && card.top() > tb.top() {
+            // Tuck the tab shadow slightly behind the solid card top edge so its glow never cuts
+            // off sharply at the seam while staying well clear of the card's bottom.
+            let tab_shadow_bounds = Bounds::from_corners(
+                point(tb.left(), tb.top()),
+                point(tb.right(), (card.top() + px(10.)).min(card.bottom())),
+            );
+            let tab_corners = Corners {
+                top_left: px(tab_outer),
+                top_right: px(tab_outer),
+                bottom_right: px(0.),
+                bottom_left: px(0.),
+            };
+            let tab_blur = 24.;
+            let tab_margin = 3. * tab_blur;
+            let cols = ((tab_w / 24.).ceil() as usize).clamp(10, PRISM_GLOW_COLS);
+            let txs = split_shadow_axis(tab_shadow_bounds.left(), tab_shadow_bounds.right(), tab_margin, cols, scale);
+            let tys = split_shadow_axis(tab_shadow_bounds.top(), tab_shadow_bounds.bottom(), tab_margin, 3, scale);
+            for &(y0, y1, ym) in &tys {
+                for &(x0, x1, xm) in &txs {
+                    let tile = Bounds::from_corners(point(x0, y0), point(x1, y1));
+                    if rect_inside(tile, opaque_card) {
+                        continue;
+                    }
+                    let colour = Hsla { a: tab_glow_alpha, ..theme.ultra_at(prism_along(xm, ym, card, phase)) };
+                    let shadow = [BoxShadow {
+                        color: colour,
+                        offset: point(px(0.), px(0.)),
+                        blur_radius: px(tab_blur),
+                        spread_radius: px(0.),
+                        inset: false,
+                    }];
+                    window.with_content_mask(Some(ContentMask { bounds: tile }), |window| {
+                        window.paint_drop_shadows(tab_shadow_bounds, tab_corners, &shadow);
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Paints the unified 1.5 pt prism border ring around `card` and (when present) its top `tab`,
+/// clipping tightly to the rim so the interior of glassy cards stays untouched and cutting the
+/// card's top border smoothly out where the tab joins it.
+#[allow(clippy::too_many_arguments)]
+fn paint_prism_border(
+    card: Bounds<Pixels>,
+    tab: Option<Bounds<Pixels>>,
+    card_radius: f32,
+    tab_radius: f32,
+    tab_in: f32,
+    phase: f32,
+    theme: &Theme,
+    window: &mut Window,
+) {
+    let scale = window.scale_factor();
+    let card_outer = card_radius + PRISM_EDGE;
+    let tab_outer = tab_radius + PRISM_EDGE;
+    let card_corners = Corners::all(px(card_outer));
+    let card_edges = Edges::all(px(PRISM_EDGE));
+    let clear = Hsla { a: 0., ..theme.ultra };
+    let rim_pad = PRISM_EDGE + 1.;
+
+    let (cx0, cy0, cx1, cy1) = (card.left(), card.top(), card.right(), card.bottom());
+    let half_h = (f32::from(cy1) - f32::from(cy0)) * 0.5;
+    let y_top_end = snap_px(f32::from(cy0) + card_outer.min(half_h), scale);
+    let y_bot_start = snap_px(f32::from(cy1) - card_outer.min(half_h), scale);
+    let y_top_flat = snap_px(f32::from(cy0) + rim_pad, scale).min(y_top_end);
+    let y_bot_flat = snap_px(f32::from(cy1) - rim_pad, scale).max(y_bot_start);
+    let x_left_curve = f32::from(cx0) + card_outer;
+    let x_right_curve = f32::from(cx1) - card_outer;
+
+    // Leave the card's top border intact through the two 1.5×1.5 junction miters and open the
+    // span strictly between the tab's inner walls (`[tx0 + EDGE, tx1 - EDGE]`), fading it out by
+    // `1 - tab_in` as the tab emerges during launch.
+    let cutout = tab.and_then(|tb| {
+        let c0 = (tb.left() + px(PRISM_EDGE)).max(cx0);
+        let c1 = (tb.right() - px(PRISM_EDGE)).min(cx1);
+        (c1 > c0).then_some((c0, c1))
+    });
+
+    // 1. Card top band (corners + straight top edge, with tab cutout).
+    for (x0, x1) in split_span(cx0, cx1, PRISM_SLICES, scale) {
+        for (sx0, sx1, inside_cut) in split_for_cutout(x0, x1, cutout) {
+            let alpha = if inside_cut { 1. - tab_in } else { 1. };
+            if alpha <= 0.001 {
+                continue;
+            }
+            let xm = (f32::from(sx0) + f32::from(sx1)) * 0.5;
+            let ym = corner_arc_y(xm, f32::from(cx0), f32::from(cx1), f32::from(cy0), card_outer, true);
+            let y_end = if f32::from(sx0) < x_left_curve || f32::from(sx1) > x_right_curve { y_top_end } else { y_top_flat };
+            let colour = Hsla { a: alpha, ..theme.ultra_at(prism_along(xm, ym, card, phase)) };
+            let mask = Bounds::from_corners(point(sx0, cy0), point(sx1, y_end));
+            window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
+                window.paint_quad(quad(card, card_corners, clear, card_edges, colour, Default::default()));
+            });
+        }
+    }
+
+    // 2. Card vertical walls between the top and bottom corner curves.
+    if y_bot_start > y_top_end {
+        let left_rim_end = snap_px(f32::from(cx0) + rim_pad, scale).min(cx1);
+        let right_rim_start = snap_px(f32::from(cx1) - rim_pad, scale).max(cx0);
+        for (y0, y1) in split_span(y_top_end, y_bot_start, PRISM_V_SLICES, scale) {
+            let ym = (f32::from(y0) + f32::from(y1)) * 0.5;
+            let left_colour = theme.ultra_at(prism_along(f32::from(cx0), ym, card, phase));
+            let left_mask = Bounds::from_corners(point(cx0, y0), point(left_rim_end, y1));
+            window.with_content_mask(Some(ContentMask { bounds: left_mask }), |window| {
+                window.paint_quad(quad(card, card_corners, clear, card_edges, left_colour, Default::default()));
+            });
+            let right_colour = theme.ultra_at(prism_along(f32::from(cx1), ym, card, phase));
+            let right_mask = Bounds::from_corners(point(right_rim_start, y0), point(cx1, y1));
+            window.with_content_mask(Some(ContentMask { bounds: right_mask }), |window| {
+                window.paint_quad(quad(card, card_corners, clear, card_edges, right_colour, Default::default()));
+            });
+        }
+    }
+
+    // 3. Card bottom band (corners + straight bottom edge).
+    for (x0, x1) in split_span(cx0, cx1, PRISM_SLICES, scale) {
+        let xm = (f32::from(x0) + f32::from(x1)) * 0.5;
+        let ym = corner_arc_y(xm, f32::from(cx0), f32::from(cx1), f32::from(cy1), card_outer, false);
+        let y_start = if f32::from(x0) < x_left_curve || f32::from(x1) > x_right_curve { y_bot_start } else { y_bot_flat };
+        let colour = theme.ultra_at(prism_along(xm, ym, card, phase));
+        let mask = Bounds::from_corners(point(x0, y_start), point(x1, cy1));
+        window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
+            window.paint_quad(quad(card, card_corners, clear, card_edges, colour, Default::default()));
+        });
+    }
+
+    // 4. Tab border: top rounded corners, top edge, and left/right vertical walls meeting the
+    // card's top border cleanly at `y = cy0` with zero bottom-edge antialiasing bleed.
+    if let Some(tb) = tab
+        && cy0 > tb.top()
+    {
+        let (tx0, ty0, tx1) = (tb.left(), tb.top(), tb.right());
+        let tab_w = f32::from(tx1) - f32::from(tx0);
+        let tab_h = f32::from(cy0) - f32::from(ty0);
+        // Extend the quad slightly past `cy0` so its bottom edge sits far away from the clip at
+        // `y = cy0`, leaving the vertical stroke 100% solid right down to the card join.
+        let tab_quad_bounds = Bounds::from_corners(point(tx0, ty0), point(tx1, cy0 + px(PRISM_EDGE + 4.)));
+        let tab_corners = Corners {
+            top_left: px(tab_outer),
+            top_right: px(tab_outer),
+            bottom_right: px(0.),
+            bottom_left: px(0.),
+        };
+        let tab_edges = Edges {
+            top: px(PRISM_EDGE),
+            right: px(PRISM_EDGE),
+            bottom: px(0.),
+            left: px(PRISM_EDGE),
+        };
+        let tab_h_slices = ((tab_w / 14.).ceil() as usize).clamp(12, PRISM_SLICES);
+        let y_tab_curve = snap_px(f32::from(ty0) + tab_outer.min(tab_h), scale).min(cy0);
+        let y_tab_flat = snap_px(f32::from(ty0) + rim_pad, scale).min(y_tab_curve);
+        let tx_left_curve = f32::from(tx0) + tab_outer;
+        let tx_right_curve = f32::from(tx1) - tab_outer;
+
+        for (x0, x1) in split_span(tx0, tx1, tab_h_slices, scale) {
+            let xm = (f32::from(x0) + f32::from(x1)) * 0.5;
+            let ym = corner_arc_y(xm, f32::from(tx0), f32::from(tx1), f32::from(ty0), tab_outer, true);
+            let y_end = if f32::from(x0) < tx_left_curve || f32::from(x1) > tx_right_curve { y_tab_curve } else { y_tab_flat };
+            let colour = Hsla { a: tab_in, ..theme.ultra_at(prism_along(xm, ym, card, phase)) };
+            let mask = Bounds::from_corners(point(x0, ty0), point(x1, y_end));
+            window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
+                window.paint_quad(quad(tab_quad_bounds, tab_corners, clear, tab_edges, colour, Default::default()));
+            });
+        }
+
+        if cy0 > y_tab_curve {
+            let left_rim_end = snap_px(f32::from(tx0) + rim_pad, scale).min(tx1);
+            let right_rim_start = snap_px(f32::from(tx1) - rim_pad, scale).max(tx0);
+            for (y0, y1) in split_span(y_tab_curve, cy0, PRISM_TAB_V_SLICES, scale) {
+                let ym = (f32::from(y0) + f32::from(y1)) * 0.5;
+                let left_colour = Hsla { a: tab_in, ..theme.ultra_at(prism_along(f32::from(tx0), ym, card, phase)) };
+                let left_mask = Bounds::from_corners(point(tx0, y0), point(left_rim_end, y1));
+                window.with_content_mask(Some(ContentMask { bounds: left_mask }), |window| {
+                    window.paint_quad(quad(tab_quad_bounds, tab_corners, clear, tab_edges, left_colour, Default::default()));
+                });
+                let right_colour = Hsla { a: tab_in, ..theme.ultra_at(prism_along(f32::from(tx1), ym, card, phase)) };
+                let right_mask = Bounds::from_corners(point(right_rim_start, y0), point(tx1, y1));
+                window.with_content_mask(Some(ContentMask { bounds: right_mask }), |window| {
+                    window.paint_quad(quad(tab_quad_bounds, tab_corners, clear, tab_edges, right_colour, Default::default()));
+                });
+            }
+        }
+    }
 }
 
 // ── The mark ──────────────────────────────────────────
@@ -800,20 +1410,85 @@ mod tests {
     }
 
     #[test]
-    fn prism_slices_tile_the_width_on_device_pixels() {
-        let bounds = Bounds::new(point(px(12.5), px(40.)), gpui::size(px(683.), px(130.)));
-        let slices = prism_slices(bounds, PRISM_SLICES, 2.);
-        assert_eq!(slices.len(), PRISM_SLICES);
-        assert_eq!(slices.first().unwrap().0.left(), bounds.left());
-        assert_eq!(slices.last().unwrap().0.right(), bounds.right());
-        for pair in slices.windows(2) {
-            assert_eq!(pair[0].0.right(), pair[1].0.left(), "contiguous with no gap or overlap");
-            assert!(pair[0].1 < pair[1].1);
+    fn split_span_tiles_the_width_on_device_pixels() {
+        let spans = split_span(px(12.5), px(695.5), PRISM_SLICES, 2.);
+        assert_eq!(spans.len(), PRISM_SLICES);
+        assert_eq!(spans.first().unwrap().0, px(12.5));
+        assert_eq!(spans.last().unwrap().1, px(695.5));
+        for pair in spans.windows(2) {
+            assert_eq!(pair[0].1, pair[1].0, "contiguous with no gap or overlap");
         }
-        for (slice, _) in &slices[1..slices.len() - 1] {
-            for edge in [slice.left(), slice.right()] {
+        for &(a, b) in &spans[1..spans.len() - 1] {
+            for edge in [a, b] {
                 assert_eq!(f32::from(edge) * 2., (f32::from(edge) * 2.).round(), "aligned to 2x pixel grid");
             }
         }
+    }
+
+    #[test]
+    fn split_for_cutout_partitions_spans_without_gaps_or_overlap() {
+        let cut = Some((px(100.), px(260.)));
+        assert_eq!(split_for_cutout(px(20.), px(80.), cut), vec![(px(20.), px(80.), false)]);
+        assert_eq!(split_for_cutout(px(120.), px(200.), cut), vec![(px(120.), px(200.), true)]);
+        assert_eq!(
+            split_for_cutout(px(80.), px(140.), cut),
+            vec![(px(80.), px(100.), false), (px(100.), px(140.), true)]
+        );
+        assert_eq!(
+            split_for_cutout(px(60.), px(300.), cut),
+            vec![(px(60.), px(100.), false), (px(100.), px(260.), true), (px(260.), px(300.), false)]
+        );
+    }
+
+    #[test]
+    fn prism_phase_rests_under_reduce_motion_and_cycles_smoothly() {
+        assert_eq!(prism_phase(0, true), 0.);
+        assert_eq!(prism_phase(5_432, true), 0.);
+        assert_eq!(prism_phase(0, false), 0.);
+        assert!((prism_phase(PRISM_CYCLE_MS / 2, false) - std::f32::consts::PI).abs() < 1e-5);
+        assert_eq!(prism_phase(PRISM_CYCLE_MS, false), 0.);
+    }
+
+    #[test]
+    fn prism_along_starts_cyan_to_peach_and_rotates_continuously() {
+        let card = Bounds::new(point(px(0.), px(0.)), gpui::size(px(680.), px(100.)));
+        // At rest (phase 0): left is cyan (0), top/bottom center is orchid (0.5), right is peach (1).
+        assert!(prism_along(0., 50., card, 0.) < 1e-5);
+        assert!((prism_along(340., 0., card, 0.) - 0.5).abs() < 1e-5);
+        assert!((prism_along(680., 50., card, 0.) - 1.).abs() < 1e-5);
+        // Quarter turn clockwise: top shifts to cyan (0), bottom shifts to peach (1), sides orchid (0.5).
+        let quarter = std::f32::consts::FRAC_PI_2;
+        assert!(prism_along(340., 0., card, quarter) < 1e-5);
+        assert!((prism_along(340., 100., card, quarter) - 1.).abs() < 1e-5);
+        assert!((prism_along(0., 50., card, quarter) - 0.5).abs() < 1e-5);
+        // Half turn swaps left and right seamlessly.
+        assert!((prism_along(0., 50., card, std::f32::consts::PI) - 1.).abs() < 1e-5);
+        assert!(prism_along(680., 50., card, std::f32::consts::PI) < 1e-5);
+        // Tab above the card evaluates smoothly in the same 2D field.
+        let junction = prism_along(20., 0., card, 0.4);
+        let tab_wall = prism_along(20., -1., card, 0.4);
+        assert!((junction - tab_wall).abs() < 0.02, "continuous across the card-to-tab join");
+    }
+
+    #[test]
+    fn split_shadow_axis_always_intersects_the_shadow_bounds_and_covers_the_margin() {
+        let tiles = split_shadow_axis(px(100.), px(400.), 84., 12, 2.);
+        assert_eq!(tiles.len(), 12);
+        assert_eq!(tiles.first().unwrap().0, px(16.));
+        assert_eq!(tiles.last().unwrap().1, px(484.));
+        for &(a, b, sample) in &tiles {
+            assert!(b > px(100.) && a < px(400.), "tile {a:?}..{b:?} must intersect [100..400]");
+            assert!((100. ..=400.).contains(&sample), "sample {sample} stays on the border");
+        }
+        for pair in tiles.windows(2) {
+            assert_eq!(pair[0].1, pair[1].0, "contiguous with no gap or overlap");
+        }
+    }
+
+    #[test]
+    fn corner_arc_y_curves_onto_corners_and_stays_flat_between() {
+        assert_eq!(corner_arc_y(300., 0., 680., 10., 19.5, true), 10.);
+        assert!((corner_arc_y(0., 0., 680., 10., 19.5, true) - 29.5).abs() < 1e-4);
+        assert!((corner_arc_y(680., 0., 680., 110., 19.5, false) - 90.5).abs() < 1e-4);
     }
 }

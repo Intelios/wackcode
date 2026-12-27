@@ -1466,6 +1466,50 @@ pub fn all() -> Vec<Scene> {
             },
         },
         Scene {
+            name: "composer-plan-prism",
+            description: "Plan mode's animated prism seamlessly wrapping both the composer and its top tab across four phases of its drift (wide, working, crowded, narrow).",
+            size: size(px(760.), px(960.)),
+            build: |_, cx| {
+                use std::f32::consts::TAU;
+                use wack_core::AgentMode;
+                let drawn = Input::Drawn { text: None, placeholder: crate::app::placeholder(AgentMode::Plan, false).into() };
+                let between = ComposerData {
+                    mode: AgentMode::Plan,
+                    tasks: crate::shell::task_lines(&fixtures::tasks()),
+                    changes: Some(crate::chat::ChangeCount { files: 3, added: 42, removed: 7 }),
+                    todos: Some(fixtures::todos()),
+                    ..fixtures::composer_after_turn(drawn.clone())
+                };
+                let working = ComposerData {
+                    mode: AgentMode::Plan,
+                    input: drawn.clone(),
+                    foreground: true,
+                    changes: Some(crate::chat::ChangeCount { files: 1, added: 3, removed: 1 }),
+                    waiting: Vec::new(),
+                    ..fixtures::composer_working()
+                };
+                let crowded = ComposerData {
+                    mode: AgentMode::Plan,
+                    input: drawn,
+                    activity: Some("Working for 1m 5s".into()),
+                    crew_at_work: Some(crate::composer::CrewAtWork { working: 2, queued: 1, done: 2 }),
+                    todos: Some(fixtures::todos()),
+                    tasks: crate::shell::task_lines(&fixtures::tasks()),
+                    changes: Some(crate::chat::ChangeCount { files: 12, added: 1_204, removed: 380 }),
+                    foreground: true,
+                    waiting: Vec::new(),
+                    ..fixtures::composer_working()
+                };
+                let rows = vec![
+                    ("At rest (phase 0°)", between, Some(0.)),
+                    ("Quarter drift (phase 90°)", working, Some(0.25 * TAU)),
+                    ("Half drift, crowded tab (phase 180°)", crowded.clone(), Some(0.5 * TAU)),
+                    ("Narrow", crowded, Some(0.75 * TAU)),
+                ];
+                cx.new(|_| PrismSheet { rows }).into()
+            },
+        },
+        Scene {
             name: "composer-attachments",
             description: "Pictures, picked text files, terminal output chips, a model without Vision, and attached files past the cap holding Send.",
             size: size(px(760.), px(960.)),
@@ -4657,6 +4701,31 @@ impl Render for ComposerSheet {
                 .gap(px(8.))
                 .child(gpui::div().typography(Type::Label).text_color(theme.text_dim).child(*caption))
                 .child(gpui::div().when(*caption == "Narrow", |row| row.w(px(Self::NARROW))).child(crate::composer::Composer::new(data.clone())))
+        }))
+    }
+}
+
+/// Plan-mode composers pinned at chosen phases of the prism drift.
+struct PrismSheet {
+    rows: Vec<(&'static str, ComposerData, Option<f32>)>,
+}
+
+impl Render for PrismSheet {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::typography::Typography;
+        let theme = crate::theme::Theme::get(cx).clone();
+        gpui::div().size_full().bg(theme.window).p(px(32.)).flex().flex_col().justify_end().gap(px(22.)).children(self.rows.iter().enumerate().map(|(index, (caption, data, phase))| {
+            let mut composer = crate::composer::Composer::new(data.clone());
+            if let Some(radians) = *phase {
+                composer = composer.prism_phase(radians);
+            }
+            gpui::div()
+                .id(("prism-row", index))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(gpui::div().typography(Type::Label).text_color(theme.text_dim).child(*caption))
+                .child(gpui::div().when(*caption == "Narrow", |row| row.w(px(ComposerSheet::NARROW))).child(composer))
         }))
     }
 }

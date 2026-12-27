@@ -64,7 +64,7 @@ use crate::{
     theme::Theme,
     tooltip::tip,
     typography::{Type, Typography},
-    ultra::{UltraField, UltraLabel, UltraMark, prism_edge},
+    ultra::{BoundsProbe, PRISM_EDGE, PrismFrame, UltraField, UltraLabel, UltraMark, bounds_slot},
 };
 
 #[derive(Clone)]
@@ -323,11 +323,19 @@ pub struct Waiting {
 #[derive(IntoElement)]
 pub struct Composer {
     data: ComposerData,
+    /// Optional fixed prism drift angle (radians) for gallery scenes and visual tests.
+    prism_phase: Option<f32>,
 }
 
 impl Composer {
     pub fn new(data: ComposerData) -> Self {
-        Self { data }
+        Self { data, prism_phase: None }
+    }
+
+    /// Pins the Plan-mode prism's drift angle (radians) instead of reading the live clock.
+    pub fn prism_phase(mut self, radians: f32) -> Self {
+        self.prism_phase = Some(radians);
+        self
     }
 }
 
@@ -668,7 +676,17 @@ impl RenderOnce for Composer {
         } else {
             CardGround { surface: data.surface, border: !plan_mode, theme: theme.clone(), child: card.into_any_element() }.into_any_element()
         };
-        let card = if plan_mode { prism_edge(CARD_RADIUS, glassiness, card, &theme).into_any_element() } else { card };
+        let card_bounds = bounds_slot();
+        let tab_bounds = bounds_slot();
+        let card: AnyElement = if plan_mode {
+            BoundsProbe::new(
+                card_bounds.clone(),
+                div().p(px(PRISM_EDGE)).rounded(px(CARD_RADIUS + PRISM_EDGE)).child(card),
+            )
+            .into_any_element()
+        } else {
+            card
+        };
         // A message leaving: during first-send solidification the shell's Launch clock owns the
         // glint so the light band stays locked pixel-for-pixel to the glass-to-solid wipe (with no
         // upward lift fighting the downward glide); follow-up sends in a chat use `sent_at`.
@@ -697,7 +715,7 @@ impl RenderOnce for Composer {
                 f32::from(text_system.shape_line(SharedString::from(text.to_string()), px(style.size), &[run], None).width())
             }
         };
-        let tab = tab(&data, running_tasks, asking, viewport, room, &measure, &theme);
+        let tab = tab(&data, running_tasks, asking, plan_mode, viewport, room, &measure, &theme);
         let tab_in = data.launch.map_or(1., |launch| launch.tab_in.clamp(0., 1.));
         let card = div()
             .relative()
@@ -720,15 +738,20 @@ impl RenderOnce for Composer {
                 .absolute()
                 .size_full(),
             )
-            .children(moment.map(|moment| send_glint(moment, solidifying, plan_mode, &theme)))
             .children(tab.filter(|_| tab_in > 0.001).map(|tab| {
+                let wrapped: AnyElement = if plan_mode {
+                    BoundsProbe::new(tab_bounds.clone(), tab).into_any_element()
+                } else {
+                    tab
+                };
                 div()
                     .absolute()
                     .left(px(TAB_INSET))
                     .top(px(1. - TAB_HEIGHT + 4. * (1. - tab_in)))
                     .opacity(tab_in)
-                    .child(tab)
+                    .child(wrapped)
             }))
+            .children(moment.map(|moment| send_glint(moment, solidifying, plan_mode, &theme)))
             // The `/` menu rises from the card's top edge, over whatever is above it.
             .when_some(data.slash.clone(), |card, slash| {
                 card.child(
@@ -744,6 +767,14 @@ impl RenderOnce for Composer {
                     .with_priority(2),
                 )
             });
+        let card: AnyElement = if plan_mode {
+            PrismFrame::new("composer-prism", CARD_RADIUS, glassiness, card_bounds, card)
+                .tab(TAB_RADIUS, tab_in, tab_bounds)
+                .phase(self.prism_phase)
+                .into_any_element()
+        } else {
+            card.into_any_element()
+        };
 
         // Inside a capped column the card stays whole and the question gives way first.
         let mut column = div().w_full().min_h_0().flex().flex_col().gap(px(6.));
@@ -849,7 +880,7 @@ fn timer_sample(elapsed: &str) -> String {
 /// header), joined by hairlines, no wider than `room` (the card's width less the tab's insets,
 /// once known; `measure` gives a small text's width). `None` when there is nothing to say.
 #[allow(clippy::too_many_arguments)]
-fn tab(data: &ComposerData, running: usize, asking: bool, viewport: gpui::Size<Pixels>, room: Option<f32>, measure: &dyn Fn(&str) -> f32, theme: &Theme) -> Option<gpui::AnyElement> {
+fn tab(data: &ComposerData, running: usize, asking: bool, plan_mode: bool, viewport: gpui::Size<Pixels>, room: Option<f32>, measure: &dyn Fn(&str) -> f32, theme: &Theme) -> Option<gpui::AnyElement> {
     let opens = !asking;
     let activity_time = |time: &SharedString, fit: Fit| -> SharedString {
         if !fit.activity_words {
@@ -1046,6 +1077,38 @@ fn tab(data: &ComposerData, running: usize, asking: bool, viewport: gpui::Size<P
     if segments.is_empty() {
         return None;
     }
+    if plan_mode {
+        // Reserve the 1.5 pt prism rim on top, left, and right, and extend the inner surface 1 pt
+        // past the card's top rim into the card's opaque interior so the two merge seamlessly with
+        // no horizontal seam.
+        let mut inner = div()
+            .h_full()
+            .px(px(3.5))
+            .pt(px(2.5))
+            .pb(px(4.5))
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .bg(theme.surface)
+            .rounded_tl(px(TAB_RADIUS))
+            .rounded_tr(px(TAB_RADIUS));
+        for (index, segment) in segments.into_iter().enumerate() {
+            if index > 0 {
+                inner = inner.child(div().flex_none().w(px(1.)).h(px(12.)).bg(theme.border));
+            }
+            inner = inner.child(segment);
+        }
+        return Some(
+            div()
+                .h(px(TAB_HEIGHT + PRISM_EDGE))
+                .pt(px(PRISM_EDGE))
+                .pl(px(PRISM_EDGE))
+                .pr(px(PRISM_EDGE))
+                .child(inner)
+                .tag("composer-tab")
+                .into_any_element(),
+        );
+    }
     let mut tab = div()
         .h(px(TAB_HEIGHT))
         .px(px(4.))
@@ -1054,8 +1117,8 @@ fn tab(data: &ComposerData, running: usize, asking: bool, viewport: gpui::Size<P
         .items_center()
         .gap(px(2.))
         .bg(theme.surface)
-        .rounded_tl(px(12.))
-        .rounded_tr(px(12.))
+        .rounded_tl(px(TAB_RADIUS))
+        .rounded_tr(px(TAB_RADIUS))
         .border_t_1()
         .border_l_1()
         .border_r_1()
@@ -1764,7 +1827,7 @@ fn send_glint(moment: crate::motion::SendMoment, solidifying: bool, ultra_plan: 
     let core_clear = Hsla { a: 0., ..core };
     div()
         .absolute()
-        .when(ultra_plan, |glint| glint.inset(px(1.5)))
+        .when(ultra_plan, |glint| glint.inset(px(PRISM_EDGE)))
         .when(!ultra_plan, |glint| {
             glint
                 .top_0()
@@ -2229,9 +2292,11 @@ fn task_row(task: TaskLine, theme: &Theme) -> impl IntoElement {
 const WAITING_MAX_HEIGHT: f32 = 176.;
 /// About five commands; more scroll.
 const TASKS_MAX_HEIGHT: f32 = 280.;
-/// The tab on the card's top edge: its height, and how far in from the card's left it sits.
+/// The tab on the card's top edge: its height, corner radius, and inset from the card's left edge
+/// (past the card's outer corner arc so the tab always joins the flat top edge cleanly).
 const TAB_HEIGHT: f32 = 30.;
-const TAB_INSET: f32 = 16.;
+const TAB_RADIUS: f32 = 12.;
+const TAB_INSET: f32 = 20.;
 /// The ring round Send, its stroke, and the button inside it.
 const RING: f32 = 36.;
 const RING_WIDTH: f32 = 2.5;

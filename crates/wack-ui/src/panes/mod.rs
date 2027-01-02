@@ -35,7 +35,7 @@ pub use canvas::CanvasPane;
 pub use cargo_cleaner::{CargoCleanerPane, CargoCleanerState};
 pub use changes::ChangesPane;
 pub use layout::{Axis, Dock, Edge, Layout, Node, Pane, PaneId, PaneKind, Stack, Target};
-pub use plan::PlanPane;
+pub use plan::{PlanImageContext, PlanPane};
 pub use run::RunPane;
 pub use solve::{Rect, Solution, solve};
 pub use tasks::TasksPane;
@@ -91,6 +91,10 @@ pub struct ChatPanes {
     canvases: Option<wack_canvas::Canvases>,
     /// The chat's living plans store (`v3/plans/<chat>/`), for Plan Mode 2.0.
     live_plans: Option<wack_core::plan::Plans>,
+    /// The chat's saved picture store (`v3/sessions/<chat>/images/`), for `img:` refs in plans.
+    images: Option<wack_core::images::Images>,
+    /// Pictures seen in the chat's conversation (attachments, `read`, screenshots), for plans.
+    chat_pictures: std::sync::Arc<Vec<crate::pictures::Picture>>,
     /// Live plan folder & doc picked while the Plan pane was closed.
     selected_live_plan: Option<(String, String)>,
     /// The chat's legacy plans and selected revision, kept here so closing/reopening the Plan pane
@@ -117,6 +121,8 @@ impl ChatPanes {
             browser: None,
             canvases: None,
             live_plans: None,
+            images: None,
+            chat_pictures: std::sync::Arc::default(),
             selected_live_plan: None,
             plans: Vec::new(),
             selected_plan: None,
@@ -162,6 +168,19 @@ impl ChatPanes {
 
     pub fn set_live_plans(&mut self, plans: wack_core::plan::Plans) {
         self.live_plans = Some(plans);
+    }
+
+    pub fn set_images(&mut self, images: wack_core::images::Images) {
+        self.images = Some(images);
+    }
+
+    pub fn set_chat_pictures(&mut self, pictures: std::sync::Arc<Vec<crate::pictures::Picture>>, cx: &mut App) {
+        self.chat_pictures = pictures.clone();
+        for (model, _) in self.models.values() {
+            if let PaneModel::Plan(pane) = model {
+                pane.update(cx, |pane, cx| pane.set_chat_pictures(pictures.clone(), cx));
+            }
+        }
     }
 
     pub fn live_plans(&self) -> Option<&wack_core::plan::Plans> {
@@ -254,8 +273,10 @@ impl ChatPanes {
     /// Redraws the Canvas pane: a canvas changed, or a picture was drawn.
     pub fn refresh_canvas(&self, cx: &mut App) {
         for (model, _) in self.models.values() {
-            if let PaneModel::Canvas(pane) = model {
-                pane.update(cx, |pane, cx| pane.refresh(cx));
+            match model {
+                PaneModel::Canvas(pane) => pane.update(cx, |pane, cx| pane.refresh(cx)),
+                PaneModel::Plan(pane) => pane.update(cx, |pane, cx| pane.refresh_canvas_images(cx)),
+                _ => {}
             }
         }
     }
@@ -263,8 +284,10 @@ impl ChatPanes {
     /// Replaces the Canvas pane's state after a rewind or undo rewind restored a snapshot.
     pub fn reload_canvas(&self, cx: &mut App) {
         for (model, _) in self.models.values() {
-            if let PaneModel::Canvas(pane) = model {
-                pane.update(cx, |pane, cx| pane.reloaded(cx));
+            match model {
+                PaneModel::Canvas(pane) => pane.update(cx, |pane, cx| pane.reloaded(cx)),
+                PaneModel::Plan(pane) => pane.update(cx, |pane, cx| pane.refresh_canvas_images(cx)),
+                _ => {}
             }
         }
     }
@@ -368,6 +391,7 @@ impl ChatPanes {
                 PaneModel::Changes(pane) => pane.update(cx, |pane, cx| pane.set_folder(folder.clone(), cx)),
                 PaneModel::Build(pane) => pane.update(cx, |pane, _| pane.folder = folder.clone()),
                 PaneModel::Run(pane) => pane.update(cx, |pane, _| pane.folder = folder.clone()),
+                PaneModel::Plan(pane) => pane.update(cx, |pane, cx| pane.set_folder(folder.clone(), cx)),
                 _ => {}
             }
         }
@@ -432,8 +456,15 @@ impl ChatPanes {
                     let plans = self.plans.clone();
                     let selected = self.selected_plan;
                     let picked_live = self.selected_live_plan.clone();
+                    let image_ctx = PlanImageContext {
+                        folder: Some(folder),
+                        images: self.images.clone(),
+                        chat_pictures: self.chat_pictures.clone(),
+                        canvases: self.canvases.clone(),
+                        confine_to_cwd: false,
+                    };
                     PaneModel::Plan(cx.new(|cx| {
-                        let mut pane = PlanPane::new(live, plans, selected, cx);
+                        let mut pane = PlanPane::new(live, plans, selected, image_ctx, cx);
                         if let Some((plan, doc)) = picked_live {
                             pane.select_doc(&plan, &doc, cx);
                         }

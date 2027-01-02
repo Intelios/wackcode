@@ -58,11 +58,12 @@ const COLLABORATION: &str = "## Adaptive questioning and thinking-partner workfl
   - If `ask_user_question` returns cancelled, ask one concise plain-text question for high-impact gaps or state a low-risk default as an explicit assumption.
   - If `ask_user_question` reports that the user clicked **Finalize plan now** (wrap-up), stop questioning immediately, fold your recommended answers into `PLAN.md` as explicit assumptions, and submit with `plan_mode_complete`.";
 
-const VISUALS: &str = "## Visuals with Canvas
+const VISUALS: &str = "## Visuals and linked images
 
-- When spatial layout, UI hierarchy, state transitions, architecture boundaries, or side-by-side option comparisons are easier to judge by sight than prose, use WackCode's offline HTML `canvas` tool to sketch a diagram, interface mockup, or interactive comparison.
-- Distinguish required behavior from illustrative detail, keep simulated controls clearly separated from depicted UI, and inspect the render report.
-- Reference the canvas directly inside `PLAN.md` using a canvas link such as `[View layout mockup](canvas:<canvas-id>)` so clicking it in the Plan pane opens the Canvas pane.";
+- **Link existing images directly in the plan.** When an image already exists on disk (such as a mockup, game-engine viewport export, render, concept art, diagram, or screenshot), link it inline inside `PLAN.md` or a supporting doc using standard Markdown image syntax — e.g. `![HUD layout mockup](mockups/hud.png \"Optional caption\")` (relative to the project root, relative to the plan folder, or an absolute local path). The Plan pane renders the image inline with click-to-zoom lightbox and live refresh when the file changes on disk, while keeping the Markdown plain text with no embedded binary data.
+- **Reference chat pictures by `img:` id.** Pictures attached by the user, read with `read`, captured via `computer_snapshot` / `browser_screenshot`, or returned by MCP tools can also be linked inline with `![Viewport capture](img:<id> \"Optional caption\")` (using the `[Picture reference: img:…]` shown with the picture or found via `list_images`).
+- **Sketch new visuals with Canvas.** When spatial layout, UI hierarchy, state transitions, architecture boundaries, or side-by-side option comparisons are easier to judge by sight and no existing image fits, use WackCode's offline HTML `canvas` tool. Distinguish required behavior from illustrative detail, keep simulated controls clearly separated from depicted UI, and inspect the render report. Reference the canvas in `PLAN.md` as a clickable link (`[View layout mockup](canvas:<canvas-id>)`) or an inline preview (`![Layout mockup](canvas:<canvas-id>)`).
+- Never invent image paths or link remote web images (`http://` / `https://`) expecting them to render inline — remote image URLs remain plain links and are never fetched.";
 
 const STYLE_AND_COMPLETION: &str = "## Communication style and finalizing
 
@@ -134,6 +135,7 @@ mod tests {
         assert!(plan.starts_with("[WACKCODE PLAN MODE CONTRACT v2: PLAN]\n[WACKCODE PLAN MODE ACTIVE]\n# Plan Mode"));
         assert!(plan.contains("plan_write") && plan.contains("plan_edit") && plan.contains("read_plan") && plan.contains("plan_mode_complete"));
         assert!(plan.contains("canvas:<canvas-id>") && plan.contains("Finalize plan now"));
+        assert!(plan.contains("![HUD layout mockup](mockups/hud.png") && plan.contains("img:<id>"));
         assert_eq!(hash(&normal), NORMAL_HASH, "the Normal contract changed");
         assert_eq!(hash(&plan), hash(&contract(Contract::Plan)));
     }

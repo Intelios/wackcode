@@ -1,10 +1,11 @@
 //! Markdown in replies, parsed into the few shapes the transcript draws.
 //!
 //! CommonMark plus tables, strikethrough and task lists (pulldown-cmark). Raw HTML is shown as
-//! text, never interpreted. An image whose address is a picture reference (`![the page](img:3f2a…)`)
-//! or a local path leaves its paragraph and stands as a `Pictures` block where the model wrote it,
-//! with its alt text and caption: the transcript draws that picture of the conversation inline
-//! (`crate::pictures`). An image on the web reads as a link: nothing a reply names is fetched.
+//! text, never interpreted. An image whose address is a picture reference (`![the page](img:3f2a…)`),
+//! a local path (`docs/mockup.png`, `file:///…`), or a canvas reference (`canvas:…`) leaves its
+//! paragraph and stands as a `Pictures` block where the model wrote it, with its alt text and
+//! caption: the transcript and Plan pane draw that picture inline (`crate::pictures`). An image on
+//! the web reads as a link: nothing a reply or plan names is fetched.
 //! A reply is parsed again while it streams; an unfinished construct (an open code fence) simply
 //! parses as what it is so far.
 
@@ -137,9 +138,10 @@ pub fn parse(text: &str) -> Vec<Block> {
                     Tag::Emphasis => style.italic += 1,
                     Tag::Strong => style.bold += 1,
                     Tag::Strikethrough => style.strike += 1,
-                    // A picture of the conversation, by reference or by the path it was read from;
-                    // anything on the web stays a link (the app fetches nothing a reply names).
-                    Tag::Image { dest_url, title, .. } if !dest_url.contains("://") && !dest_url.starts_with("data:") => {
+                    // A picture of the conversation, a local file path (including `file://`), or a
+                    // canvas preview; anything on the web or `data:` stays out of image loading
+                    // (the app fetches nothing a reply or plan names).
+                    Tag::Image { dest_url, title, .. } if is_local_picture_ref(&dest_url) => {
                         let caption = if title.is_empty() { None } else { Some(title.to_string()) };
                         style.picture = Some(PictureRef { reference: dest_url.to_string(), alt: String::new(), caption });
                     }
@@ -273,6 +275,19 @@ pub fn parse(text: &str) -> Vec<Block> {
         }
     }
     done
+}
+
+/// Whether a Markdown image destination is a local/internal reference (relative or absolute path,
+/// `file://`, `img:`, or `canvas:`) rather than a remote URL or inline `data:` URI.
+fn is_local_picture_ref(dest_url: &str) -> bool {
+    let trimmed = dest_url.trim();
+    if trimmed.is_empty() || trimmed.starts_with("data:") {
+        return false;
+    }
+    if trimmed.starts_with("file://") {
+        return true;
+    }
+    !trimmed.contains("://")
 }
 
 /// Joins a slice of inline spans into plain text without formatting markers.
@@ -520,5 +535,20 @@ mod tests {
         assert!(blocks.iter().all(|block| !matches!(block, Block::Pictures(_))));
         let whole = parse("Look:\n\n![the page](img:3f2a9c01b4d7)");
         assert_eq!(whole.len(), 2);
+    }
+
+    #[test]
+    fn local_file_urls_spaced_paths_and_canvases_parse_as_pictures_while_web_and_data_stay_excluded() {
+        let blocks = parse(
+            "![HUD](file:///Users/you/Game/mockups/hud.png \"Main HUD\")\n\n\
+             ![Inventory](<docs/UI Mockups/inventory.png>)\n\n\
+             ![Board](canvas:hud-layout)\n\n\
+             ![Web](https://example.com/hud.png) ![Data](data:image/png;base64,AAAA)",
+        );
+        assert_eq!(blocks[0], Block::Pictures(vec![picture("file:///Users/you/Game/mockups/hud.png", "HUD", Some("Main HUD"))]));
+        assert_eq!(blocks[1], Block::Pictures(vec![picture("docs/UI Mockups/inventory.png", "Inventory", None)]));
+        assert_eq!(blocks[2], Block::Pictures(vec![picture("canvas:hud-layout", "Board", None)]));
+        let Block::Paragraph(spans) = &blocks[3] else { panic!("{blocks:?}") };
+        assert!(spans.iter().all(|span| span.picture.is_none()), "remote and data URLs must not become Block::Pictures");
     }
 }

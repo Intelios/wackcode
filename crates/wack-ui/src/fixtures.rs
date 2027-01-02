@@ -1767,6 +1767,190 @@ fn build_live_plan_store(tag: &str, status: wack_core::plan::PlanStatus, with_co
     (plans, slug)
 }
 
+const LIVE_IMAGES_PLAN_MD: &str = "\
+# Combat HUD & Quick-Wheel Redesign
+
+Replace the dense corner panels with a diegetic top compass, minimal bottom-left vitals cluster, and radial weapon wheel. Full input bindings and safe-area offsets live in [UI Spec](./ui-spec.md).
+
+## Viewport Mockup
+
+![Combat HUD mockup](mockups/hud_layout.png \"Compass bar, minimal vitals cluster, and radial quick-wheel exported from Godot\")
+
+The compass fades to 35% opacity outside combat while keeping objective beacons crisp at 1440p and 1080p.
+
+## Supporting Screens
+
+![Inventory grid mockup](mockups/inventory_grid.png) ![Skill wheel mockup](mockups/skill_wheel.png)
+
+## Pending Art Exports
+
+![Boss telegraph icon](mockups/boss_telegraph.png)
+";
+
+const LIVE_IMAGES_UI_SPEC_MD: &str = "\
+# UI Spec
+
+- Top compass safe margin: 28 px at 1080p (scaled linearly).
+- Vitals cluster: 220 × 44 px, anchored bottom-left inside the 5% overscan frame.
+- Radial quick-wheel: 180 px diameter, slow-motion time scale `0.25`.
+";
+
+fn write_hud_mockup_png(path: &std::path::Path) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let (w, h) = (960u32, 540u32);
+    let mut img = image::RgbaImage::from_fn(w, h, |x, y| {
+        let t = y as f32 / h as f32;
+        let horizon = (y as f32 - h as f32 * 0.56).abs() / (h as f32 * 0.56);
+        let glow = (1.0 - horizon).clamp(0.0, 1.0).powi(3);
+        let r = (18.0 + 26.0 * t + 72.0 * glow).min(255.0) as u8;
+        let g = (24.0 + 30.0 * t + 58.0 * glow).min(255.0) as u8;
+        let b = (42.0 + 28.0 * (1.0 - t) + 52.0 * glow).min(255.0) as u8;
+        // Subtle mountain silhouette near the horizon
+        let ridge_y = (h as f32 * 0.58)
+            - ((x as f32 * 0.011).sin() * 34.0 + (x as f32 * 0.027).cos() * 18.0).abs();
+        if (y as f32) > ridge_y && (y as f32) < h as f32 * 0.72 {
+            image::Rgba([14, 18, 28, 255])
+        } else if (y as f32) >= h as f32 * 0.72 {
+            image::Rgba([19, 23, 33, 255])
+        } else {
+            image::Rgba([r, g, b, 255])
+        }
+    });
+    let mut fill_rect = |x0: u32, y0: u32, rw: u32, rh: u32, colour: [u8; 4]| {
+        for y in y0..(y0 + rh).min(h) {
+            for x in x0..(x0 + rw).min(w) {
+                img.put_pixel(x, y, image::Rgba(colour));
+            }
+        }
+    };
+    // Top compass bar
+    fill_rect(280, 28, 400, 26, [22, 27, 40, 235]);
+    fill_rect(280, 28, 400, 2, [96, 128, 178, 200]);
+    for tick in (304..660).step_by(24) {
+        let tall = if tick == 480 { 12 } else { 6 };
+        let col = if tick == 480 { [244, 198, 92, 255] } else { [145, 165, 196, 200] };
+        fill_rect(tick, 34, 2, tall, col);
+    }
+    // Bottom-left vitals cluster (HP + Stamina)
+    fill_rect(36, 444, 260, 62, [18, 22, 34, 235]);
+    fill_rect(36, 444, 260, 2, [76, 92, 124, 210]);
+    fill_rect(50, 460, 216, 12, [46, 52, 68, 255]);
+    fill_rect(50, 460, 172, 12, [224, 86, 98, 255]);
+    fill_rect(50, 480, 186, 10, [46, 52, 68, 255]);
+    fill_rect(50, 480, 134, 10, [82, 206, 164, 255]);
+    // Bottom-right radial quick-wheel
+    let (cx, cy) = (846i32, 442i32);
+    for y in (cy - 64).max(0)..(cy + 65).min(h as i32) {
+        for x in (cx - 64).max(0)..(cx + 65).min(w as i32) {
+            let d = (((x - cx) * (x - cx) + (y - cy) * (y - cy)) as f32).sqrt();
+            if (26.0..=58.0).contains(&d) {
+                let angle = ((y - cy) as f32).atan2((x - cx) as f32);
+                let active = (-1.1..=-0.1).contains(&angle);
+                let col = if active { [112, 164, 246, 245] } else { [28, 34, 50, 235] };
+                img.put_pixel(x as u32, y as u32, image::Rgba(col));
+            } else if (58.0..=60.0).contains(&d) || (24.0..=26.0).contains(&d) {
+                img.put_pixel(x as u32, y as u32, image::Rgba([116, 136, 172, 220]));
+            }
+        }
+    }
+    let _ = img.save_with_format(path, image::ImageFormat::Png);
+}
+
+fn write_panel_mockup_png(path: &std::path::Path, accent: [u8; 4], radial: bool) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let (w, h) = (640u32, 400u32);
+    let mut img = image::RgbaImage::from_pixel(w, h, image::Rgba([20, 24, 34, 255]));
+    for x in 0..w {
+        img.put_pixel(x, 0, image::Rgba([62, 74, 98, 255]));
+        img.put_pixel(x, h - 1, image::Rgba([62, 74, 98, 255]));
+    }
+    if !radial {
+        // Inventory slot grid
+        for row in 0..4u32 {
+            for col in 0..6u32 {
+                let sx = 46 + col * 92;
+                let sy = 56 + row * 76;
+                let selected = row == 0 && col == 2;
+                let fill = if selected { accent } else { [34, 41, 58, 255] };
+                for y in sy..(sy + 60) {
+                    for x in sx..(sx + 76) {
+                        img.put_pixel(x, y, image::Rgba(fill));
+                    }
+                }
+            }
+        }
+    } else {
+        // Skill tree nodes
+        let nodes = [(320i32, 200i32), (180, 120), (460, 120), (180, 280), (460, 280), (320, 88)];
+        for (nx, ny) in nodes {
+            for y in (ny - 26).max(0)..(ny + 27).min(h as i32) {
+                for x in (nx - 26).max(0)..(nx + 27).min(w as i32) {
+                    let d = (((x - nx) * (x - nx) + (y - ny) * (y - ny)) as f32).sqrt();
+                    if d <= 24.0 {
+                        let col = if nx == 320 && ny == 200 { accent } else { [46, 56, 80, 255] };
+                        img.put_pixel(x as u32, y as u32, image::Rgba(col));
+                    }
+                }
+            }
+        }
+    }
+    let _ = img.save_with_format(path, image::ImageFormat::Png);
+}
+
+/// Plan Mode 2.0 living brief featuring linked local mockup images, an inline comment pinned to
+/// the mockup figure, an adjacent multi-image strip, and a missing-image fallback.
+pub fn live_plan_with_images() -> (Vec<Item>, wack_core::plan::Plans, String, std::path::PathBuf) {
+    let project_dir = std::env::temp_dir().join("wackcode-gallery-plan-images-project");
+    let _ = std::fs::remove_dir_all(&project_dir);
+    write_hud_mockup_png(&project_dir.join("mockups/hud_layout.png"));
+    write_panel_mockup_png(&project_dir.join("mockups/inventory_grid.png"), [108, 168, 248, 255], false);
+    write_panel_mockup_png(&project_dir.join("mockups/skill_wheel.png"), [164, 124, 248, 255], true);
+
+    let plan_dir = std::env::temp_dir().join("wackcode-gallery-plan-images");
+    let _ = std::fs::remove_dir_all(&plan_dir);
+    let plans = wack_core::plan::Plans::new(plan_dir);
+    let outcome = plans
+        .write_doc(
+            None,
+            Some(wack_core::plan::MAIN_DOC),
+            Some("Combat HUD & Quick-Wheel Redesign"),
+            LIVE_IMAGES_PLAN_MD,
+            true,
+            &[],
+        )
+        .expect("write PLAN.md images fixture");
+    let slug = outcome.plan_id;
+    let _ = plans.write_doc(Some(&slug), Some("ui-spec.md"), None, LIVE_IMAGES_UI_SPEC_MD, false, &[]);
+    let _ = plans.add_comment(
+        &slug,
+        wack_core::plan::CommentAnchor {
+            doc: "PLAN.md".into(),
+            section: Some("Viewport Mockup".into()),
+            block_index: 3,
+            excerpt: "[Image: Combat HUD mockup (mockups/hud_layout.png)]".into(),
+        },
+        "Shift the vitals cluster 16 px closer to the bottom-left safe margin.",
+    );
+
+    let mut conversation = Conversation::default();
+    let now = START + 95_000;
+    conversation.send("Plan the combat HUD redesign and link the Godot mockup exports in the plan.", now - 60_000);
+    call(&mut conversation, "read-hud", "read", json!({ "path": "mockups/hud_layout.png" }), Some("mockups/hud_layout.png is a picture, 960 × 540 pixels."), now - 48_000);
+    call(&mut conversation, "pw-hud", "plan_write", json!({ "doc": "PLAN.md", "content": LIVE_IMAGES_PLAN_MD }), Some("Created PLAN.md in plan combat-hud-quick-wheel-redesign."), now - 30_000);
+    conversation.apply(
+        &Event::Text(
+            "I drafted `PLAN.md` and `ui-spec.md` and linked the Godot HUD, inventory, and skill-wheel exports directly in the Plan pane beside us. Click any mockup to zoom in the lightbox, or comment directly on a figure.".into(),
+        ),
+        now - 4_000,
+    );
+    conversation.finish(&Ok(Outcome::Done), now);
+    (items(&conversation, &[], now), plans, slug, project_dir)
+}
+
 /// An in-progress Plan Mode 2.0 conversation with a living multi-doc plan and inline comments.
 pub fn live_plan_drafting() -> (Vec<Item>, wack_core::plan::Plans, String) {
     let (plans, slug) = build_live_plan_store("drafting", wack_core::plan::PlanStatus::Drafting, true);

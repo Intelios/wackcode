@@ -2110,7 +2110,7 @@ fn resolved<'a>(images: &'a [crate::pictures::ReplyImage], reference: &str, set:
 }
 
 /// The reply's distinct pictures in the order it first shows them: the lightbox's set.
-fn lightbox_set(images: &[crate::pictures::ReplyImage]) -> Vec<crate::pictures::Picture> {
+pub(crate) fn lightbox_set(images: &[crate::pictures::ReplyImage]) -> Vec<crate::pictures::Picture> {
     let mut out: Vec<crate::pictures::Picture> = Vec::new();
     for picture in images.iter().filter_map(|image| image.picture.clone()) {
         if !out.iter().any(|in_set| in_set.key == picture.key) {
@@ -2341,7 +2341,8 @@ pub(crate) fn block_view(
                     row = row.child(crate::pictures::Strip { pictures: resolved_pictures, key: format!("{key}-pictures").into(), align_end: false });
                 }
                 for reference in pictures.iter().filter(|reference| resolved(images, &reference.reference, set).and_then(|(image, _)| image.picture.as_ref()).is_none()) {
-                    row = row.child(crate::pictures::missing(&reference.reference, theme));
+                    let message = resolved(images, &reference.reference, set).and_then(|(image, _)| image.unavailable.as_deref());
+                    row = row.child(crate::pictures::missing_with(&reference.reference, message, theme));
                 }
                 row.into_any_element()
             }

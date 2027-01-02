@@ -31,6 +31,9 @@ const STRIP_HEIGHT: f32 = 72.;
 const STRIP_MOST: usize = 6;
 /// A thumbnail's long edge in pixels (drawn at a third of it, sharp on Retina).
 const THUMB_EDGE: u32 = 288;
+/// Cap full-size decoded textures on their long edge so 4K/8K local assets stay crisp on Retina
+/// and in Lightbox zoom without overflowing Metal's texture atlas.
+pub const MAX_FULL_EDGE: u32 = 2560;
 /// How many decoded pictures the cache keeps, of each size.
 const KEPT: usize = 96;
 
@@ -81,6 +84,29 @@ impl Picture {
         }
     }
 
+    /// One linked directly from a local file on disk (e.g. a mockup image in a Plan document).
+    /// `stamp` is `(modified_nanos, byte_len)` so overwriting the file produces a new cache key
+    /// and evicts stale decoded GPU textures cleanly.
+    pub fn of_local_file(
+        path: &std::path::Path,
+        stamp: (u64, u64),
+        dimensions: Option<(u32, u32)>,
+        label: Option<&str>,
+    ) -> Self {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        "local-file".hash(&mut hasher);
+        path.hash(&mut hasher);
+        stamp.hash(&mut hasher);
+        Self {
+            key: hasher.finish(),
+            id: None,
+            label: label.map(|label| label.to_string().into()),
+            data: Arc::new(String::new()),
+            original: Some(path.to_path_buf()),
+            dimensions,
+        }
+    }
+
     pub fn of_image(image: &Image) -> Self {
         Self::new(&image.data, image.label.as_deref(), image.id.as_deref())
     }
@@ -102,12 +128,43 @@ impl Picture {
         if let Some(prefix) = reference.strip_prefix("img:") {
             return prefix.len() >= 6 && self.id.as_deref().is_some_and(|id| id.starts_with(prefix));
         }
-        let path = reference.trim_start_matches("./");
+        let normalized = normalize_file_ref(reference);
+        let path = normalized.trim_start_matches("./");
         self.label.as_deref().is_some_and(|label| {
             let label = label.trim_start_matches("./");
             !path.is_empty() && (label == path || label.ends_with(&format!("/{path}")) || path.ends_with(&format!("/{label}")))
         })
     }
+}
+
+/// Decodes `%XX` UTF-8 escapes in a URL/path destination (e.g. `file:///…/UI%20Mockups/hud.png`).
+pub(crate) fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hi = (*bytes.get(index + 1)? as char).to_digit(16)?;
+            let lo = (*bytes.get(index + 2)? as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn normalize_file_ref(reference: &str) -> String {
+    let trimmed = reference.trim();
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+        if rest.starts_with('/') {
+            return percent_decode(rest).unwrap_or_else(|| rest.to_string());
+        }
+    }
+    percent_decode(trimmed).unwrap_or_else(|| trimmed.to_string())
 }
 
 /// Decoded pictures, thumbnails and full size apart. `None` marks one being decoded, or one that
@@ -199,7 +256,7 @@ fn decoded(picture: &Picture, full: bool, cx: &mut App) -> Option<Arc<RenderImag
             wack_core::images::decode(&data).ok()?
         };
         let picture = image::load_from_memory(&bytes).ok()?;
-        Some(Arc::new(crate::attachments::render_image(&picture, if full { u32::MAX } else { THUMB_EDGE })))
+        Some(Arc::new(crate::attachments::render_image(&picture, if full { MAX_FULL_EDGE } else { THUMB_EDGE })))
     });
     cx.spawn(async move |cx| {
         let made = decoding.await;
@@ -897,7 +954,16 @@ fn zoom_words(zoom: f32) -> String {
 
 /// A quiet line for a reply's picture reference nothing in the conversation answers to.
 pub fn missing(reference: &str, theme: &Theme) -> impl IntoElement {
-    div().typography(Type::Small).text_color(theme.text_faint).child(format!("Picture {reference} isn't in this chat."))
+    missing_with(reference, None, theme)
+}
+
+/// Like [`missing`], with an optional custom reason (used by the Plan pane for local files).
+pub fn missing_with(reference: &str, reason: Option<&str>, theme: &Theme) -> impl IntoElement {
+    let text = match reason {
+        Some(message) if !message.is_empty() => message.to_string(),
+        _ => format!("Picture {reference} isn't in this chat."),
+    };
+    div().typography(Type::Small).text_color(theme.text_faint).child(text)
 }
 
 /// A picture a reply shows where it wrote it, resolved against the conversation. `picture` is
@@ -908,6 +974,8 @@ pub struct ReplyImage {
     pub alt: String,
     pub caption: Option<String>,
     pub picture: Option<Picture>,
+    /// Optional custom message shown when `picture` is `None`.
+    pub unavailable: Option<SharedString>,
 }
 
 impl ReplyImage {
@@ -915,7 +983,13 @@ impl ReplyImage {
     pub fn resolved(reference: &crate::markdown::PictureRef, pictures: &[Picture]) -> Self {
         // The newest matching picture wins: a file read again after it changed shows as it is.
         let picture = pictures.iter().rev().find(|picture| picture.answers_to(&reference.reference)).cloned();
-        Self { reference: reference.reference.clone(), alt: reference.alt.clone(), caption: reference.caption.clone(), picture }
+        Self {
+            reference: reference.reference.clone(),
+            alt: reference.alt.clone(),
+            caption: reference.caption.clone(),
+            picture,
+            unavailable: None,
+        }
     }
 }
 
@@ -947,7 +1021,7 @@ impl RenderOnce for Figure {
 
 fn figure(image: &ReplyImage, pictures: Arc<Vec<Picture>>, index: usize, key: &str, theme: &Theme, cx: &mut App) -> gpui::AnyElement {
     let Some(picture) = image.picture.clone() else {
-        return missing(&image.reference, theme).into_any_element();
+        return missing_with(&image.reference, image.unavailable.as_deref(), theme).into_any_element();
     };
     let decoded = full(&picture, cx).or_else(|| thumb(&picture, cx));
     let aspect = decoded
@@ -972,6 +1046,7 @@ fn figure(image: &ReplyImage, pictures: Arc<Vec<Picture>>, index: usize, key: &s
         .id(SharedString::from(format!("{key}-figure")))
         .flex_none()
         .w(px(width))
+        .max_w_full()
         .h(px(height))
         .rounded(px(12.))
         .overflow_hidden()
@@ -985,16 +1060,17 @@ fn figure(image: &ReplyImage, pictures: Arc<Vec<Picture>>, index: usize, key: &s
             window.dispatch_action(Box::new(OpenPicture { pictures: pictures.clone(), index }), cx);
         });
     if let Some(decoded) = decoded {
-        frame = frame.child(img(decoded).size_full().rounded(px(12.)).object_fit(ObjectFit::Cover));
+        frame = frame.child(img(decoded).size_full().rounded(px(12.)).object_fit(ObjectFit::Contain));
     }
     div()
+        .max_w_full()
         .flex()
         .flex_col()
         .items_start()
         .gap(px(6.))
         .child(frame)
         .when_some(image.caption.as_ref().filter(|caption| !caption.trim().is_empty()), |figure, caption| {
-            figure.child(div().w(px(width)).typography(Type::Small).text_color(theme.text_dim).child(caption.clone()))
+            figure.child(div().w(px(width)).max_w_full().typography(Type::Small).text_color(theme.text_dim).child(caption.clone()))
         })
         .tag("figure")
         .into_any_element()
@@ -1035,8 +1111,21 @@ mod tests {
         assert!(!picture.answers_to("img:000000000000"));
         let read = Picture::new("BBBB", Some("assets/banner.png"), Some("0123456789abcdef"));
         assert!(read.answers_to("banner.png") && read.answers_to("./assets/banner.png") && read.answers_to("/repo/assets/banner.png"));
+        assert!(read.answers_to("file:///repo/assets/banner.png"));
         assert!(!read.answers_to("other.png") && !read.answers_to("anner.png"));
         assert_eq!(picture.key, Picture::new("AAAA", None, None).key, "the key follows the data");
+    }
+
+    #[test]
+    fn local_file_picture_key_changes_when_file_stamp_changes() {
+        let path = std::path::Path::new("/tmp/game/mockups/hud.png");
+        let a = Picture::of_local_file(path, (1000, 512), Some((1280, 720)), Some("mockups/hud.png"));
+        let b = Picture::of_local_file(path, (2000, 512), Some((1280, 720)), Some("mockups/hud.png"));
+        let c = Picture::of_local_file(path, (1000, 600), Some((1280, 720)), Some("mockups/hud.png"));
+        assert_ne!(a.key, b.key, "mtime change must invalidate cached GPU texture");
+        assert_ne!(a.key, c.key, "size change must invalidate cached GPU texture");
+        assert_eq!(a.original.as_deref(), Some(path));
+        assert_eq!(a.dimensions, Some((1280, 720)));
     }
 
     #[test]

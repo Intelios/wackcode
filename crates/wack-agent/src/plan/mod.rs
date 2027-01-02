@@ -668,7 +668,7 @@ impl Tool for WritePlan {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: PLAN_WRITE.into(),
-            description: "Create or replace `PLAN.md` (the canonical living plan) or a supporting Markdown document (such as `research.md`, `limitations.md`, or `decisions.md`) inside this chat's named plan folder. Only available while Plan mode is active; creating `PLAN.md` opens the Plan pane automatically. Prefer `plan_edit` for incremental updates to an existing document.".into(),
+            description: "Create or replace `PLAN.md` (the canonical living plan) or a supporting Markdown document (such as `research.md`, `limitations.md`, or `decisions.md`) inside this chat's named plan folder. Only available while Plan mode is active; creating `PLAN.md` opens the Plan pane automatically. Standard Markdown image links to local files (`![alt](path/to/image.png)`), chat pictures (`![alt](img:<id>)`), or canvases (`![alt](canvas:<id>)`) render inline in the Plan pane without embedding binary data. Prefer `plan_edit` for incremental updates to an existing document.".into(),
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -762,7 +762,7 @@ impl Tool for EditPlan {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: PLAN_EDIT.into(),
-            description: "Make targeted edits to `PLAN.md` or a supporting document in the active plan folder, delete a supporting document, rename the plan title, or resolve user comments. Only available while Plan mode is active. Refuses if the document was modified externally since you last read it (call `read_plan` first to preserve user edits).".into(),
+            description: "Make targeted edits to `PLAN.md` or a supporting document in the active plan folder, delete a supporting document, rename the plan title, or resolve user comments. Only available while Plan mode is active. Standard Markdown image links (`![alt](path/to/image.png)`, `![alt](img:<id>)`, `![alt](canvas:<id>)`) render inline in the Plan pane. Refuses if the document was modified externally since you last read it (call `read_plan` first to preserve user edits).".into(),
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,

@@ -1971,6 +1971,21 @@ pub fn all() -> Vec<Scene> {
             },
         },
         Scene {
+            name: "plan-images",
+            description: "Plan Mode living brief with linked local mockup images, inline image comment, multi-image strip, and missing-image fallback.",
+            size: size(px(1180.), px(1080.)),
+            build: |_, cx| plan_images_scene(None, cx),
+        },
+        Scene {
+            name: "plan-images-backdrop",
+            description: "Plan Mode living brief with linked local mockup images over a backdrop.",
+            size: size(px(1180.), px(1080.)),
+            build: |_, cx| {
+                let picture = over(fixtures::backdrop(wack_core::Texture::None), cx);
+                plan_images_scene(Some(picture), cx)
+            },
+        },
+        Scene {
             name: "plan-review-multi-doc",
             description: "Finalized multi-doc Plan Mode 2.0 awaiting review: compact PlanCard with 3-doc badge beside the live Plan side pane.",
             size: WINDOW,
@@ -3668,6 +3683,59 @@ fn plan_living_brief_scene(backdrop: Option<crate::backdrop::Picture>, cx: &mut 
                 composer,
             },
             fixtures::strip(Some("Crash-safe composer drafts")),
+        )
+        .with_panes(panes, false);
+        match backdrop {
+            Some(picture) => shell.with_backdrop(picture),
+            None => shell,
+        }
+    })
+    .into()
+}
+
+/// Plan Mode 2.0 living brief featuring linked local mockup images, an inline comment pinned to
+/// a mockup figure, an adjacent multi-image strip, and a missing-image fallback.
+fn plan_images_scene(backdrop: Option<crate::backdrop::Picture>, cx: &mut App) -> AnyView {
+    let mode = wack_core::AgentMode::Plan;
+    cx.new(|cx| {
+        let (items, plans, slug, project_dir) = fixtures::live_plan_with_images();
+        let mut layout = Layout::default();
+        let id = layout.open(PaneKind::Plan);
+        layout.right_width = Some(620.);
+        let mut panes = ChatPanes::new(layout, project_dir.clone());
+        panes.set_live_plans(plans.clone());
+        let image_ctx = crate::panes::PlanImageContext { folder: Some(project_dir), ..Default::default() };
+        panes.insert(
+            id,
+            PaneModel::Plan(cx.new(|cx| {
+                crate::panes::PlanPane::fixture_live_with_images(
+                    plans,
+                    Some(slug.clone()),
+                    Some("PLAN.md".into()),
+                    false,
+                    false,
+                    image_ctx,
+                    cx,
+                )
+            })),
+            cx,
+        );
+        let composer = ComposerData {
+            chat_area: false,
+            archived: None,
+            mode,
+            plan_comments: Some((1, slug, "PLAN.md".into())),
+            ..fixtures::composer_after_turn(Input::Drawn { text: None, placeholder: crate::app::placeholder(mode, false).into() })
+        };
+        let shell = Shell::showing_tabs(
+            fixtures::sidebar(Selected::Finished),
+            Screen::Chat {
+                title: "Combat HUD & Quick-Wheel".into(),
+                project: fixtures::project(),
+                body: Body::Items(items),
+                composer,
+            },
+            fixtures::strip(Some("Combat HUD & Quick-Wheel")),
         )
         .with_panes(panes, false);
         match backdrop {

@@ -454,6 +454,8 @@ impl ChatSession {
         panes.set_canvases(canvases.clone());
         let plans_watch = watch_plans(&plans, cx);
         panes.set_live_plans(plans.clone());
+        panes.set_images(wack_core::images::Images::for_session(session_path));
+        panes.set_chat_pictures(std::sync::Arc::new(conversation.pictures.clone()), cx);
         let list = ListState::new(0, ListAlignment::Top, px(800.));
         list.set_follow_mode(FollowMode::Tail);
         let mut chat = Self {
@@ -681,6 +683,7 @@ impl ChatSession {
             Job::Attached { text, command, images } => {
                 let pictures = images.iter().map(crate::pictures::Picture::of_image).collect();
                 self.conversation.send_pictures(text, command.clone(), pictures, now_millis());
+                self.panes.set_chat_pictures(std::sync::Arc::new(self.conversation.pictures.clone()), cx);
             }
             Job::Compact(_) => self.conversation.begin_compaction(),
             Job::Wake => self.conversation.wake(now_millis()),
@@ -1121,6 +1124,7 @@ impl ChatSession {
         self.panes.refresh_agents(cx);
         self.conversation = conversation;
         self.conversation.agents = self.agent_rows();
+        self.panes.set_chat_pictures(std::sync::Arc::new(self.conversation.pictures.clone()), cx);
         self.comment_drafts = self.canvases.drafts();
         self.plan_comment_drafts = self.plans.drafts();
         self.panes.reload_plan(cx);
@@ -1318,6 +1322,7 @@ impl ChatSession {
         let now = now_millis();
         let mut from = self.conversation.entries.len().saturating_sub(1);
         let (awaiting_before, plan_before) = (self.conversation.awaiting, self.conversation.plan.clone());
+        let pictures_before = self.conversation.pictures.len();
         let mode_before = plan_before.mode;
         let mut finished = None;
         let mut refresh_changes = false;
@@ -1426,6 +1431,9 @@ impl ChatSession {
             }
         }
         self.refresh_from(from);
+        if self.conversation.pictures.len() != pictures_before {
+            self.panes.set_chat_pictures(std::sync::Arc::new(self.conversation.pictures.clone()), cx);
+        }
         if plan_changed {
             self.sync_plan_pane(new_proposal, cx);
         }
